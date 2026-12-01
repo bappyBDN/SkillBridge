@@ -2,7 +2,6 @@ import { useMemo, useState } from "react";
 import { api } from "./api.js";
 import { captureFrame } from "./useCameraAnalysis.js";
 
-const LANGUAGE_LABEL = { "bn-BD": "বাংলা", "en-US": "English" };
 
 function desktopBrowser() {
   if (typeof navigator === "undefined") return false;
@@ -148,12 +147,8 @@ export default function InterviewPrecheck({
         <div>
           <span className="eyebrow">Before the first question</span>
           <h2>Check your setup</h2>
-          <p>
-            {invite?.job_title || "Interview"} · {LANGUAGE_LABEL[invite?.language] || "English"} ·{" "}
-            {String(level).replaceAll("_", " ")} proctoring
-          </p>
+          <p>{String(level).replaceAll("_", " ")} proctoring · about 2 minutes</p>
         </div>
-        <button type="button" className="btn ghost sm" onClick={onCancel}>Close</button>
       </header>
 
       {!desktopBrowser() && level !== "light" && level !== "off" && (

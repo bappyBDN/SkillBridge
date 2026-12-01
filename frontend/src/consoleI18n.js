@@ -42,7 +42,7 @@ export const CONSOLE = {
       analytics: "Analytics",
       team: "Team",
       settings: "Settings",
-      security: "Security & MFA",
+      security: "Security",
       identity: "CV identity review",
       overview: "Overview",
       notAvailable: "Unavailable",
@@ -79,7 +79,7 @@ export const CONSOLE = {
         privacy: "Privacy & compliance",
         quality: "Fairness & quality",
         audit: "Audit trail",
-        security: "Security & MFA",
+        security: "Security",
       },
       desc: {
         users: "Manage account access with reason-coded status changes.",
@@ -243,7 +243,7 @@ export const CONSOLE = {
         analytics: "Analytics",
         team: "Team",
         settings: "Company settings",
-        security: "Security & MFA",
+        security: "Security",
       },
       onboarding: {
         kicker: "Company workspace · Setup",

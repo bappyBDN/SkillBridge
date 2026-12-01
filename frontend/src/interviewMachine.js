@@ -9,6 +9,8 @@
  *    countdown finishes. No-speech for 20s never advances.
  *  - The 5-second silence countdown is cancellable by "keep_speaking".
  *  - The 3-minute hard cap forces submission; a warning appears at 2:30.
+ *  - After the AI finishes reading, READY gives the candidate 2 seconds before
+ *    the microphone opens (like a person pausing before you answer).
  *
  * No React, timers or browser APIs here: the hook owns effects, tests call
  * reduce() directly with an explicit `now`.
@@ -17,6 +19,7 @@
 export const PHASES = Object.freeze({
   IDLE: "idle",
   ASKING: "asking",
+  READY: "ready",
   LISTENING: "listening",
   CONFIRM: "confirm",
   SUBMITTING: "submitting",
@@ -24,6 +27,7 @@ export const PHASES = Object.freeze({
   ERROR: "error",
 });
 
+export const READY_MS = 2000;
 export const SILENCE_MS = 6000;
 export const COUNTDOWN_MS = 5000;
 export const NO_SPEECH_MS = 20000;
@@ -45,6 +49,7 @@ export function initialInterviewState() {
     countdownRemaining: 0,
     countdownEndsAt: null,
     countdownReason: null,
+    readyEndsAt: null,
     error: null,
     notice: "",
     finished: false,
@@ -100,6 +105,10 @@ function listening(state, now) {
   };
 }
 
+function ready(state, now) {
+  return { ...state, phase: PHASES.READY, readyEndsAt: now + READY_MS };
+}
+
 function enterConfirm(state, now, reason) {
   return {
     ...state,
@@ -112,6 +121,11 @@ function enterConfirm(state, now, reason) {
 }
 
 function tick(state, now, blocked = false) {
+  if (state.phase === PHASES.READY) {
+    // A proctor overlay holds the hand-over; the candidate is never rushed.
+    if (blocked) return { ...state, readyEndsAt: now + READY_MS };
+    return now >= Number(state.readyEndsAt ?? now) ? listening(state, now) : state;
+  }
   if (state.phase === PHASES.LISTENING) {
     const started = Number(state.answerStartedAt ?? now);
     const elapsed = Math.max(0, now - started);
@@ -172,11 +186,16 @@ export function reduce(state, event) {
     case "tts_end":
     case "skip_reading":
       if (state.phase !== PHASES.ASKING) return state;
-      return listening(state, now);
+      return ready(state, now);
 
     case "tts_unavailable":
       if (state.phase !== PHASES.ASKING) return state;
-      return { ...listening(state, now), ttsUnavailable: true };
+      return { ...ready(state, now), ttsUnavailable: true };
+
+    // The candidate may start right away instead of waiting out READY.
+    case "answer_now":
+      if (state.phase !== PHASES.READY) return state;
+      return listening(state, now);
 
     // Live preview/analyser noise only counts while the microphone is on.
     case "speech_detected":

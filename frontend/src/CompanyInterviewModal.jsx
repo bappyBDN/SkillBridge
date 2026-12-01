@@ -20,7 +20,9 @@ export default function CompanyInterviewModal({ application, onClose, onSaved })
     deadline_days: 1,
     language: "en-US",
     topics_count: 5,
-    max_questions: 10,
+    max_questions: 12,
+    proctoring_level: "standard",
+    gaze_enabled: true,
   });
   const [custom, setCustom] = useState([]);
 
@@ -224,25 +226,40 @@ export default function CompanyInterviewModal({ application, onClose, onSaved })
                     </select>
                   </label>
                   <label>
-                    Main topics
-                    <input
-                      type="number"
-                      min="1"
-                      max="8"
-                      value={ai.topics_count}
-                      onChange={(e) => setField("topics_count", Number(e.target.value))}
-                    />
+                    Proctoring
+                    <select
+                      value={ai.proctoring_level}
+                      onChange={(e) => setField("proctoring_level", e.target.value)}
+                    >
+                      <option value="standard">Standard: camera + full screen (recommended)</option>
+                      <option value="strict">Strict: standard + screen sharing</option>
+                      <option value="light">Light: browser events only, no camera</option>
+                      <option value="off">Off</option>
+                    </select>
                   </label>
-                  <label>
-                    Max questions (incl. follow-ups)
+                  <label className="ci-check">
                     <input
-                      type="number"
-                      min="6"
-                      max="15"
-                      value={ai.max_questions}
-                      onChange={(e) => setField("max_questions", Number(e.target.value))}
+                      type="checkbox"
+                      checked={ai.gaze_enabled}
+                      disabled={ai.proctoring_level === "off" || ai.proctoring_level === "light"}
+                      onChange={(e) => setField("gaze_enabled", e.target.checked)}
                     />
+                    Gaze check (can be turned off per candidate as an accommodation)
                   </label>
+                </div>
+                <div className="ci-structure">
+                  <strong>12 questions, asked in this order</strong>
+                  <ol>
+                    <li>1 introduction (“Please introduce yourself”)</li>
+                    <li>3 questions about this job circular</li>
+                    <li>3 questions about the candidate&apos;s own CV</li>
+                    <li>3 fundamentals of the role</li>
+                    <li>2 critical-thinking scenarios</li>
+                  </ol>
+                  <p className="cr-footnote">
+                    Flags are advisory and reviewed by a person; the candidate sees the proctoring
+                    level before starting. Your own must-ask questions are added on top.
+                  </p>
                 </div>
 
                 <div className="ci-custom-head">

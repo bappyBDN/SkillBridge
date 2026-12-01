@@ -48,6 +48,7 @@ export default function AdminInterviews() {
   const [decisionBusy, setDecisionBusy] = useState("");
   const [notice, setNotice] = useState("");
   const [tab, setTab] = useState("interview");
+  const [aiBusy, setAiBusy] = useState("");
 
   const loadQueue = useCallback(async () => {
     setQueueStatus("loading");
@@ -124,6 +125,29 @@ export default function AdminInterviews() {
       setDetailError(e?.message || "The turn could not be saved.");
     } finally {
       setTurnBusy("");
+    }
+  };
+
+  const runAi = async (kind) => {
+    if (aiBusy) return;
+    setAiBusy(kind);
+    setDetailError("");
+    setNotice("");
+    try {
+      if (kind === "evaluate") {
+        const result = await api(`/admin/interviews/${selectedId}/ai-evaluate`, { method: "POST" });
+        setNotice(result.status === "done"
+          ? "AI draft marks refreshed. They are suggestions only; your marks decide."
+          : "The AI provider is unavailable. Please mark the answers yourself.");
+      } else {
+        const result = await api(`/admin/interviews/${selectedId}/accept-ai-marks`, { method: "POST" });
+        setNotice(`${result.filled} AI draft mark(s) copied into your marks. Adjust any you disagree with.`);
+      }
+      await loadDetail(selectedId);
+    } catch (e) {
+      setDetailError(e?.message || "The AI draft action failed.");
+    } finally {
+      setAiBusy("");
     }
   };
 
@@ -279,10 +303,10 @@ export default function AdminInterviews() {
                   {detail.plan_source && (
                     <p className="cr-footnote">
                       Questions:{" "}
-                      {detail.plan_source === "ai"
-                        ? detail.plan_cv_used
+                      {detail.plan_source === "ai" || detail.plan_source === "mixed"
+                        ? `${detail.plan_cv_used
                           ? "AI-planned from the candidate's CV and the job"
-                          : "AI-planned from the job (no CV on file)"
+                          : "AI-planned from the job (no CV on file)"}${detail.plan_provider ? ` · written by ${detail.plan_provider === "deepseek" ? "DeepSeek (Groq fallback)" : detail.plan_provider}` : ""}${detail.plan_source === "mixed" ? " · some sections from templates" : ""}`
                         : detail.plan_source === "cv_template"
                           ? "CV-based templates (AI planner was unavailable)"
                           : "job-based templates (AI planner unavailable, no CV on file)"}
@@ -328,6 +352,42 @@ export default function AdminInterviews() {
                 </p>
               )}
 
+              <section className="ai-score-panel" aria-label="Scores">
+                <div className="ai-score-box">
+                  <span>AI draft score</span>
+                  <strong>{detail.ai_score == null ? "—" : `${detail.ai_score}%`}</strong>
+                  <small>
+                    {detail.ai_eval_status === "done"
+                      ? "Advisory only — never shown to the company"
+                      : detail.ai_eval_status === "unavailable"
+                        ? "AI provider unavailable — mark by hand"
+                        : "Created when the interview is opened"}
+                  </small>
+                </div>
+                <div className="ai-score-box human">
+                  <span>{detail.final_score != null ? "Final score (released)" : "Your score so far"}</span>
+                  <strong>
+                    {detail.final_score != null
+                      ? `${detail.final_score}%`
+                      : detail.human_score == null ? "—" : `${detail.human_score}%`}
+                  </strong>
+                  <small>Average of your 1–5 marks. This is what the company sees.</small>
+                </div>
+                {editable && (
+                  <div className="ai-score-actions">
+                    <button type="button" className="cr-outline-btn" disabled={Boolean(aiBusy)}
+                            onClick={() => runAi("evaluate")}>
+                      {aiBusy === "evaluate" ? "Evaluating…" : "Re-run AI draft"}
+                    </button>
+                    <button type="button" className="cr-outline-btn"
+                            disabled={Boolean(aiBusy) || detail.ai_eval_status !== "done"}
+                            onClick={() => runAi("accept")}>
+                      {aiBusy === "accept" ? "Copying…" : "Use AI drafts for unmarked answers"}
+                    </button>
+                  </div>
+                )}
+              </section>
+
               <ol className="ai-review-turns">
                 {detail.turns.map((turn) => {
                   const draft = turnDraft(turn);
@@ -337,7 +397,7 @@ export default function AdminInterviews() {
                       <div className="ai-review-turn-head">
                         <strong>Q{turn.turn_no}</strong>
                         <span className="ci-source">
-                          {SOURCE_LABEL[turn.source] || String(turn.source).replaceAll("_", " ")}
+                          {turn.section_label || SOURCE_LABEL[turn.source] || String(turn.source).replaceAll("_", " ")}
                         </span>
                         <span className="cr-footnote">
                           Asked {stamp(turn.asked_at)} · Answered {stamp(turn.answered_at)} ·{" "}
@@ -370,9 +430,15 @@ export default function AdminInterviews() {
                                 <p>{turn.original_transcript}</p>
                               </details>
                             )}
+                          {turn.ai_mark != null && (
+                            <div className="ai-draft-box">
+                              <span className="ai-draft-mark">AI draft {turn.ai_mark} / 5</span>
+                              <span>{turn.ai_rationale}</span>
+                            </div>
+                          )}
                           <div className="ai-review-mark-row">
                             <label>
-                              Human mark (optional)
+                              Your mark
                               <select
                                 value={draft.mark}
                                 onChange={(e) =>
@@ -435,8 +501,9 @@ export default function AdminInterviews() {
                 <div className="ai-review-decision">
                   <h3>Review decision</h3>
                   <p className="cr-footnote">
-                    Approve releases the Q/A pairs, your marks and notes to the company. A redo
-                    is allowed once. No score is generated by AI.
+                    Approve releases the Q/A pairs, your marks, the final score and your note to
+                    the company. Answers you did not mark take the AI draft mark when you approve.
+                    A redo is allowed once.
                   </p>
                   <label>
                     Reason / note (required for redo or reject)

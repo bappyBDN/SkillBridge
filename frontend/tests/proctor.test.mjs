@@ -26,6 +26,7 @@ function listening() {
     { type: "question_loaded", question: QUESTION, now: T0 },
   );
   state = reduce(state, { type: "tts_end", now: T0 });
+  state = reduce(state, { type: "answer_now", now: T0 });
   return reduce(state, { type: "speech_detected", now: T0 + 1000 });
 }
 

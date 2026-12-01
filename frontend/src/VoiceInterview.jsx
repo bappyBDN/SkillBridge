@@ -20,13 +20,9 @@ import {
 } from "./interviewMachine.js";
 
 const LANGUAGE_LABEL = { "bn-BD": "বাংলা", "en-US": "English" };
-const SOURCE_LABEL = {
-  opening: "Opening question",
-  follow_up: "Follow-up",
-  company_custom: "Company question",
-};
 const ACTIVE_PHASES = [
   PHASES.ASKING,
+  PHASES.READY,
   PHASES.LISTENING,
   PHASES.CONFIRM,
   PHASES.SUBMITTING,
@@ -104,6 +100,12 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
   const [audioMode, setAudioMode] = useState(invite?.audio_mode || "transcript_only");
   const [now, setNow] = useState(() => Date.now());
   const [ttsNotice, setTtsNotice] = useState("");
+  // Live call transcript (this candidate's own questions and answers).
+  const [history, setHistory] = useState([]);
+  // The next question starts by itself unless the candidate asked for a pause.
+  const [holdNext, setHoldNext] = useState(false);
+  const [confirmLeave, setConfirmLeave] = useState(false);
+  const transcriptEndRef = useRef(null);
 
   const transcriptRef = useRef("");
   const startedRef = useRef(false);
@@ -137,6 +139,7 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
         setStage("error");
         return;
       }
+      setHistory(Array.isArray(data.history) ? data.history : []);
       machine.loadQuestion(data.question, {
         questionCount: data.progress?.asked || data.question.turn_no,
         maxQuestions: data.progress?.max || maxQuestions,
@@ -297,6 +300,18 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
       try {
         const data = await api(`/interviews/${inviteId}/answer`, { method: "POST", form });
         if (cancelled) return;
+        const asked = state.question;
+        setHistory((items) => [
+          ...items.filter((item) => item.turn_no !== asked?.turn_no),
+          {
+            turn_no: asked?.turn_no,
+            question: asked?.text || "",
+            section: asked?.section || "",
+            asked_at: asked?.asked_at,
+            answered_at: answeredAt / 1000,
+            answer: data.answer?.transcript || transcriptRef.current || "",
+          },
+        ]);
         onFinished?.();
         machine.submitted({
           finished: Boolean(data.finished),
@@ -321,6 +336,20 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
   useEffect(() => {
     if (state.phase === PHASES.ERROR && state.error) setServerError("");
   }, [state.phase, state.error]);
+
+  // Like a real call: after an answer is saved the interviewer moves on by
+  // itself after a short beat, unless the candidate pressed Pause.
+  useEffect(() => {
+    if (stage !== "interview" || state.phase !== PHASES.IDLE || !state.question) return undefined;
+    if (holdNext || proctor.blocked) return undefined;
+    const timer = setTimeout(() => machine.startQuestion(), 1200);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stage, state.phase, questionId, holdNext, proctor.blocked]);
+
+  useEffect(() => {
+    transcriptEndRef.current?.scrollIntoView?.({ block: "end", behavior: "smooth" });
+  }, [history.length, questionId, recognition.transcript, state.phase]);
 
   const completePrecheck = useCallback(async ({ baseline: base, baselineShot, cameraUnavailable: camOff }) => {
     setBusy(true);
@@ -387,7 +416,9 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
   const phaseLabel = useMemo(() => {
     switch (state.phase) {
       case PHASES.ASKING:
-        return "Reading the question";
+        return "Speaking…";
+      case PHASES.READY:
+        return "Your turn next";
       case PHASES.LISTENING:
         return "Listening — the AI is silent";
       case PHASES.CONFIRM:
@@ -407,7 +438,7 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
 
   return (
     <div className="vi-overlay" role="dialog" aria-modal="true" aria-labelledby="vi-title">
-      <div className="vi-shell">
+      <div className={"vi-shell" + (stage === "interview" ? " is-call" : "")}>
         <header className="vi-head">
           <div>
             <span className="eyebrow">Voice AI interview</span>
@@ -552,107 +583,93 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
         )}
 
         {stage === "interview" && (
-          <>
-            {needsCamera && (
-              <SelfView
-                videoRef={videoRef}
-                stream={camera.stream}
-                live={camera.live}
-                metrics={analysis.metrics}
-                analysing={!analysis.unavailable && !cameraUnavailable}
-                loading={analysis.loading}
-                onRestore={() => camera.start()}
-              />
-            )}
-            {proctor.blocked && proctor.overlay && (
-              <div className="vi-proctor-overlay" role="alertdialog" aria-modal="true"
-                   aria-labelledby="vi-proctor-title">
-                <div className="vi-proctor-card">
-                  <span className="vi-proctor-icon" aria-hidden="true">!</span>
-                  <h2 id="vi-proctor-title">{proctor.overlay.title}</h2>
-                  <p>{proctor.notice || "The interview view is paused. The AI stays silent; recording and the answer timer continue."}</p>
-                  <div className="vi-actions vi-center-row">
-                    {proctor.overlay.reason === "fullscreen_exit" && (
-                      <button type="button" className="btn" onClick={() => proctor.enterFullscreen()}>
-                        Return to full screen
-                      </button>
-                    )}
-                    {proctor.overlay.reason === "camera_lost" && (
-                      <button type="button" className="btn" onClick={() => camera.start()}>
-                        Restore camera
-                      </button>
-                    )}
-                    {proctor.overlay.reason === "screen_share_stopped" && (
-                      <button type="button" className="btn" onClick={() => proctor.startScreenShare()}>
-                        Share entire screen again
-                      </button>
-                    )}
-                    {proctor.overlay.reason === "second_tab" && (
-                      <button type="button" className="btn" onClick={proctor.claimTab}>
-                        Use this tab
-                      </button>
-                    )}
-                  </div>
-                  <p className="cr-footnote">
-                    This is an advisory event for human review. It does not fail you or change your answers.
-                  </p>
-                </div>
-              </div>
-            )}
-            <div className="vi-progress" aria-label={`Question ${questionNo} of ${maxNo}`}>
-              <div className="vi-progress-bar">
-                <span style={{ width: `${Math.min(100, (questionNo / Math.max(1, maxNo)) * 100)}%` }} />
-              </div>
-              <span>
-                Question {questionNo} of {maxNo}
-              </span>
-            </div>
-
-            <p className="vi-phase" aria-live="polite">
-              {phaseLabel}
-            </p>
-
-            {remaining <= 0 && (
-              <p className="vi-error" role="alert">
-                The deadline has passed. Answers you already submitted are kept; unfinished
-                questions can no longer be answered.
-              </p>
-            )}
-
-            {state.question && (
-              <article className="vi-question-card">
-                <span className="vi-source">
-                  {SOURCE_LABEL[state.question.kind] || "Question"}
+          <div className="vc-call">
+            <section className="vc-stage" aria-label="Interview call">
+              <div className="vc-topbar">
+                <span className={"vc-live" + (state.phase === PHASES.FINISHED ? " done" : "")}>
+                  <i aria-hidden="true" />
+                  {state.phase === PHASES.FINISHED ? "Interview complete" : "Interview in progress"}
                 </span>
-                <p className="vi-question">{state.question.text}</p>
-              </article>
-            )}
-
-            {ttsNotice && (
-              <p className="vi-note" role="status">
-                {ttsNotice}
-              </p>
-            )}
-
-            {state.phase === PHASES.ASKING && (
-              <div className="vi-actions vi-center-row">
-                <button type="button" className="btn ghost" onClick={skipReading}>
-                  Skip reading
-                </button>
+                <span className="vc-progress-chip">
+                  Question {Math.min(questionNo, maxNo) || 1} of {maxNo}
+                </span>
+                <span className={remaining > 0 ? "vc-chip" : "vc-chip bad"}>
+                  {remaining > 0 ? `${formatRemaining(remaining)} left` : "Deadline passed"}
+                </span>
               </div>
-            )}
 
-            {(state.phase === PHASES.LISTENING || state.phase === PHASES.CONFIRM) && (
-              <section className="vi-answer" aria-label="Your answer">
-                <div className="vi-mic-row">
-                  <span
-                    className={
-                      "vi-mic " +
-                      (state.phase === PHASES.LISTENING ? "on" : "warn")
-                    }
-                    aria-hidden="true"
-                  >
-                    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="2">
+              <div className={"vc-ai-tile phase-" + state.phase}>
+                <AiInterviewerAvatar
+                  speaking={state.phase === PHASES.ASKING}
+                  listening={state.phase === PHASES.LISTENING || state.phase === PHASES.CONFIRM}
+                />
+                <div className="vc-ai-name">
+                  <strong>AI Interviewer</strong>
+                  <span aria-live="polite">{phaseLabel}</span>
+                </div>
+                {state.question && state.phase !== PHASES.FINISHED && (
+                  <p className="vc-caption" aria-live="polite">
+                    {state.question.section && SECTION_NAME[state.question.section] && (
+                      <span className="vc-caption-tag">{SECTION_NAME[state.question.section]}</span>
+                    )}
+                    {state.question.text}
+                  </p>
+                )}
+                {state.phase === PHASES.READY && (
+                  <div className="vc-ready" role="status">
+                    <span>Your turn in</span>
+                    <strong>{Math.max(1, Math.ceil(((state.readyEndsAt || now) - now) / 1000))}</strong>
+                    <button type="button" className="btn sm" onClick={machine.answerNow}>
+                      Answer now
+                    </button>
+                  </div>
+                )}
+                {state.phase === PHASES.SUBMITTING && (
+                  <div className="vc-ready" role="status">
+                    <div className="vi-spinner" aria-hidden="true" />
+                    <span>Saving your answer…</span>
+                  </div>
+                )}
+                {state.phase === PHASES.IDLE && state.question && holdNext && (
+                  <div className="vc-ready" role="status">
+                    <span>Paused. The deadline still applies.</span>
+                    <button type="button" className="btn sm" onClick={() => { setHoldNext(false); machine.startQuestion(); }}>
+                      Continue interview
+                    </button>
+                  </div>
+                )}
+                {state.phase === PHASES.FINISHED && (
+                  <div className="vc-finished" aria-live="polite">
+                    <div className="vi-done-mark" aria-hidden="true">✓</div>
+                    <h2>Thank you, that was the last question</h2>
+                    <p>
+                      Your answers are saved. A human reviewer checks the interview before the
+                      company sees anything.
+                    </p>
+                    <button type="button" className="btn" onClick={exit}>
+                      Back to my workspace
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {needsCamera && (
+                <SelfView
+                  videoRef={videoRef}
+                  stream={camera.stream}
+                  live={camera.live}
+                  floating={proctor.blocked}
+                  metrics={analysis.metrics}
+                  analysing={!analysis.unavailable && !cameraUnavailable}
+                  loading={analysis.loading}
+                  onRestore={() => camera.start()}
+                />
+              )}
+
+              {(state.phase === PHASES.LISTENING || state.phase === PHASES.CONFIRM) && (
+                <div className="vc-answer-bar" aria-label="Your answer">
+                  <span className={"vi-mic " + (state.phase === PHASES.LISTENING ? "on" : "warn")} aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2">
                       <rect x="9" y="2" width="6" height="12" rx="3" />
                       <path d="M5 10a7 7 0 0 0 14 0M12 19v3" />
                     </svg>
@@ -664,27 +681,30 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
                       return <span key={index} style={{ transform: `scaleY(${value})` }} />;
                     })}
                   </div>
-                  <span className={"vi-timer" + (warning ? " warn" : "")}>
-                    {formatClock(elapsed)}
-                  </span>
+                  <span className={"vi-timer" + (warning ? " warn" : "")}>{formatClock(elapsed)}</span>
+                  {state.phase === PHASES.LISTENING ? (
+                    <button type="button" className="btn sm" onClick={machine.submitNow}>
+                      Done answering
+                    </button>
+                  ) : (
+                    <button type="button" className="btn sm" onClick={machine.keepSpeaking}>
+                      Keep speaking ({Math.ceil(state.countdownRemaining / 1000)}s)
+                    </button>
+                  )}
                 </div>
-                <p className="vi-live-transcript" aria-live="polite">
-                  {recognition.transcript || (recorder.active ? "Speak now…" : "Starting your microphone…")}
-                </p>
-                {!recognition.supported && (
-                  <p className="vi-note">
-                    Live transcript preview is unavailable in this browser. Your answer is
-                    still recorded and transcribed after you submit.
+              )}
+
+              <div className="vc-notices">
+                {remaining <= 0 && (
+                  <p className="vi-error" role="alert">
+                    The deadline has passed. Answers you already submitted are kept.
                   </p>
                 )}
+                {ttsNotice && <p className="vi-note" role="status">{ttsNotice}</p>}
                 {recorder.error && (
                   <div className="vi-error" role="alert">
                     <span>{recorder.error}</span>
-                    <button
-                      type="button"
-                      className="btn ghost sm"
-                      onClick={() => recorder.start()}
-                    >
+                    <button type="button" className="btn ghost sm" onClick={() => recorder.start()}>
                       Try microphone again
                     </button>
                   </div>
@@ -692,103 +712,194 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
                 {state.wakePrompt && (
                   <div className="vi-wake" role="status">
                     <strong>Still there?</strong>
-                    <span>No speech detected yet. Take your time — nothing is submitted automatically.</span>
+                    <span>No speech detected yet. Take your time; nothing is submitted automatically.</span>
                     <button type="button" className="btn ghost sm" onClick={machine.stillHere}>
                       I&apos;m here
                     </button>
                   </div>
                 )}
-                {warning && elapsed < HARD_CAP_MS && (
+                {warning && elapsed < HARD_CAP_MS && (state.phase === PHASES.LISTENING || state.phase === PHASES.CONFIRM) && (
                   <p className="vi-warning" role="status">
                     Thirty seconds left. Your answer is submitted at three minutes.
                   </p>
                 )}
-                {state.phase === PHASES.LISTENING ? (
-                  <div className="vi-actions vi-center-row">
-                    <button type="button" className="btn" onClick={machine.submitNow}>
-                      Done / Submit answer
-                    </button>
-                  </div>
-                ) : (
-                  <div className="vi-confirm" role="status">
-                    <p>
-                      Submitting in{" "}
-                      <strong>{Math.ceil(state.countdownRemaining / 1000)}s</strong>…
-                    </p>
-                    <button type="button" className="btn" onClick={machine.keepSpeaking}>
-                      Tap to keep speaking
+                {state.phase === PHASES.ERROR && (
+                  <div className="vi-error" role="alert">
+                    <span>{state.error || "Your answer was not saved. Check your connection."}</span>
+                    <button type="button" className="btn ghost sm" onClick={machine.retry}>
+                      Retry saving
                     </button>
                   </div>
                 )}
-              </section>
-            )}
+              </div>
 
-            {state.phase === PHASES.SUBMITTING && (
-              <section className="vi-panel vi-center" aria-live="polite">
-                <div className="vi-spinner" aria-hidden="true" />
-                <p>Saving your answer…</p>
-              </section>
-            )}
+              <nav className="vc-controls" aria-label="Call controls">
+                <button
+                  type="button"
+                  className={"vc-ctrl" + (holdNext ? " active" : "")}
+                  onClick={() => setHoldNext((value) => !value)}
+                  disabled={state.phase === PHASES.FINISHED}
+                  title={holdNext ? "Resume after this answer" : "Pause after this answer"}
+                  aria-pressed={holdNext}
+                >
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
+                    {holdNext ? <path d="M8 5v14l11-7z" /> : <path d="M7 5h3v14H7zM14 5h3v14h-3z" />}
+                  </svg>
+                  <span>{holdNext ? "Resume" : "Pause"}</span>
+                </button>
+                <span className={"vc-ctrl" + (state.phase === PHASES.LISTENING ? " on" : "")} title="Microphone">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                    <rect x="9" y="2" width="6" height="12" rx="3" />
+                    <path d="M5 10a7 7 0 0 0 14 0M12 19v3" />
+                  </svg>
+                  <span>{state.phase === PHASES.LISTENING ? "Mic on" : "Mic off"}</span>
+                </span>
+                {state.phase === PHASES.ASKING ? (
+                  <button type="button" className="vc-ctrl primary" onClick={skipReading} title="Skip reading">
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
+                      <path d="M5 5l9 7-9 7zM15 5h3v14h-3z" />
+                    </svg>
+                    <span>Skip reading</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="vc-ctrl primary"
+                    onClick={state.phase === PHASES.READY ? machine.answerNow : machine.submitNow}
+                    disabled={state.phase !== PHASES.LISTENING && state.phase !== PHASES.READY}
+                    title={state.phase === PHASES.READY ? "Answer now" : "Done answering"}
+                  >
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
+                      <path d="M3 10h2v4H3zM7 7h2v10H7zM11 4h2v16h-2zM15 7h2v10h-2zM19 10h2v4h-2z" />
+                    </svg>
+                    <span>{state.phase === PHASES.READY ? "Answer now" : "Done"}</span>
+                  </button>
+                )}
+                <span className={"vc-ctrl" + (needsCamera && camera.live ? " on" : "")} title="Camera">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                    <rect x="2" y="6" width="14" height="12" rx="2" />
+                    <path d="M16 10l6-3v10l-6-3z" />
+                  </svg>
+                  <span>{needsCamera ? (camera.live ? "Camera on" : "Camera off") : "No camera"}</span>
+                </span>
+                {confirmLeave ? (
+                  <span className="vc-leave-confirm" role="alertdialog" aria-label="Leave the interview?">
+                    <span>Leave now? You can resume before the deadline.</span>
+                    <button type="button" className="btn sm danger" onClick={exit}>Leave</button>
+                    <button type="button" className="btn ghost sm" onClick={() => setConfirmLeave(false)}>Stay</button>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="vc-ctrl end"
+                    onClick={() => (state.phase === PHASES.FINISHED ? exit() : setConfirmLeave(true))}
+                    title="Leave interview"
+                  >
+                    <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true">
+                      <path d="M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08a.996.996 0 0 1 0-1.41C3.34 8.78 7.46 7 12 7s8.66 1.78 11.71 4.67c.18.18.29.43.29.71 0 .28-.11.53-.29.71l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.11-.7-.28a11.27 11.27 0 0 0-2.67-1.85.996.996 0 0 1-.56-.9v-3.1C15.15 9.25 13.6 9 12 9z" />
+                    </svg>
+                    <span>Leave</span>
+                  </button>
+                )}
+              </nav>
+            </section>
 
-            {state.phase === PHASES.IDLE && state.question && (
-              <section className="vi-paused" aria-live="polite">
-                <p>{state.notice || "You can pause here. The deadline still applies."}</p>
-                <div className="vi-actions vi-center-row">
-                  <button type="button" className="btn" onClick={machine.startQuestion}>
-                    Start question
-                  </button>
-                  <button type="button" className="btn ghost" onClick={exit}>
-                    Pause &amp; come back later
-                  </button>
-                </div>
-              </section>
-            )}
-
-            {state.phase === PHASES.ERROR && (
-              <section className="vi-panel vi-center" role="alert">
-                <h2>Your answer was not saved</h2>
-                <p>{state.error || "Check your connection and try again."}</p>
-                <div className="vi-actions">
-                  <button type="button" className="btn" onClick={machine.retry}>
-                    Retry saving
-                  </button>
-                  <button type="button" className="btn ghost" onClick={exit}>
-                    Close
-                  </button>
-                </div>
-              </section>
-            )}
-
-            {state.phase === PHASES.FINISHED && (
-              <section className="vi-panel vi-center" aria-live="polite">
-                <div className="vi-done-mark" aria-hidden="true">
-                  ✓
-                </div>
-                <h2>All questions answered</h2>
-                <p>
-                  Your interview is submitted for human review. The AI did not score or judge
-                  your answers.
+            <aside className="vc-transcript" aria-label="Transcript">
+              <header>
+                <h2>Transcript</h2>
+                <span>{history.length} of {maxNo} answered</span>
+              </header>
+              <ol className="vc-messages">
+                {history.map((item) => (
+                  <li key={`turn-${item.turn_no}`} className="vc-pair">
+                    <TranscriptMessage who="ai" at={item.asked_at} text={item.question} />
+                    <TranscriptMessage
+                      who="me"
+                      at={item.answered_at}
+                      text={item.answer || "(No speech was captured for this answer.)"}
+                    />
+                  </li>
+                ))}
+                {state.question && state.phase !== PHASES.FINISHED && !history.some((item) => item.turn_no === state.question.turn_no) && (
+                  <li className="vc-pair current">
+                    <TranscriptMessage who="ai" at={state.question.asked_at} text={state.question.text} />
+                    {(state.phase === PHASES.LISTENING || state.phase === PHASES.CONFIRM || state.phase === PHASES.SUBMITTING) && (
+                      <TranscriptMessage
+                        who="me"
+                        live
+                        text={recognition.transcript || (recorder.active ? "Listening…" : "Starting your microphone…")}
+                      />
+                    )}
+                  </li>
+                )}
+              </ol>
+              <div ref={transcriptEndRef} />
+              {!recognition.supported && (
+                <p className="vi-note">
+                  Live captions are unavailable in this browser. Your answer is still recorded and
+                  transcribed after you submit.
                 </p>
-                <div className="vi-actions">
-                  <button type="button" className="btn" onClick={exit}>
-                    Back to my workspace
-                  </button>
-                </div>
-                <CandidateInterviewFlags inviteId={inviteId} />
-              </section>
-            )}
-
-            <footer className="vi-foot">
-              <span>
+              )}
+              {state.phase === PHASES.FINISHED && <CandidateInterviewFlags inviteId={inviteId} />}
+              <footer className="vc-transcript-foot">
                 {audioMode === "stored"
                   ? "Audio is recorded and stored privately."
-                  : "Transcript-only mode: audio storage is not configured on this deployment."}
-              </span>
-              <span>Retention: {retentionDays} days</span>
-            </footer>
-          </>
+                  : "Transcript-only mode: audio is not stored."}{" "}
+                Kept for {retentionDays} days.
+              </footer>
+            </aside>
+          </div>
         )}
       </div>
+    </div>
+  );
+}
+
+const SECTION_NAME = {
+  intro: "Introduction",
+  job: "About the role",
+  cv: "Your experience",
+  fundamental: "Fundamentals",
+  critical: "Critical thinking",
+  custom: "Company question",
+};
+
+function clockTime(seconds) {
+  if (!seconds) return "";
+  try {
+    return new Date(Number(seconds) * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  } catch {
+    return "";
+  }
+}
+
+function TranscriptMessage({ who, text, at, live = false }) {
+  return (
+    <div className={"vc-msg " + who + (live ? " live" : "")}>
+      <span className="vc-msg-avatar" aria-hidden="true">{who === "ai" ? "AI" : "You"}</span>
+      <div>
+        <div className="vc-msg-meta">
+          <strong>{who === "ai" ? "AI Interviewer" : "You"}</strong>
+          {live ? <em>speaking…</em> : <time>{clockTime(at)}</time>}
+        </div>
+        <p>{text}</p>
+      </div>
+    </div>
+  );
+}
+
+/** An honest, animated AI presence (not a fake human face). */
+function AiInterviewerAvatar({ speaking, listening }) {
+  return (
+    <div className={"vc-avatar" + (speaking ? " speaking" : "") + (listening ? " listening" : "")} aria-hidden="true">
+      <span className="vc-ring r1" />
+      <span className="vc-ring r2" />
+      <span className="vc-ring r3" />
+      <span className="vc-core">
+        <svg viewBox="0 0 48 48" width="56" height="56" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round">
+          <path d="M14 24h2M19 18v12M24 13v22M29 18v12M34 24h-2" />
+        </svg>
+      </span>
     </div>
   );
 }
@@ -798,7 +909,7 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
  * feeds on-device analysis (frames never leave the browser). It sits above the
  * proctoring overlays so the candidate can always see their own face.
  */
-function SelfView({ videoRef, stream, live, metrics, analysing, loading, onRestore }) {
+function SelfView({ videoRef, stream, live, floating = false, metrics, analysing, loading, onRestore }) {
   // Attach the stream directly so the face stays visible even when on-device
   // analysis is unavailable (model failed to load, slow device).
   useEffect(() => {
@@ -822,11 +933,12 @@ function SelfView({ videoRef, stream, live, metrics, analysing, loading, onResto
   }
   const lighting = metrics?.lighting;
   return (
-    <aside className={"vi-selfview" + (live ? "" : " is-off")} aria-label="Your camera">
+    <aside className={"vi-selfview" + (live ? "" : " is-off") + (floating ? " is-floating" : "")} aria-label="Your camera">
       <video ref={videoRef} autoPlay muted playsInline className="vi-selfview-video" />
       {!live && (
         <div className="vi-selfview-off">
           <strong>Camera is off</strong>
+          <span className="vi-selfview-you">You</span>
           <button type="button" className="btn sm" onClick={onRestore}>Turn camera on</button>
         </div>
       )}

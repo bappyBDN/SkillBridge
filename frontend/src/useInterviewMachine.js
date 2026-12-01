@@ -43,6 +43,9 @@ export default function useInterviewMachine(blocked = false) {
   const ttsUnavailable = useCallback(() => {
     dispatch({ type: "tts_unavailable", now: Date.now() });
   }, []);
+  const answerNow = useCallback(() => {
+    dispatch({ type: "answer_now", now: Date.now() });
+  }, []);
   const markSpeech = useCallback(() => {
     dispatch({ type: "speech_detected", now: Date.now() });
   }, []);
@@ -73,6 +76,7 @@ export default function useInterviewMachine(blocked = false) {
     finishReading,
     skipReading,
     ttsUnavailable,
+    answerNow,
     markSpeech,
     submitNow,
     keepSpeaking,

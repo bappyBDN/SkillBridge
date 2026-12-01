@@ -26,6 +26,37 @@ export default function CompanyInterviewResult({ applicationId, interview }) {
   const [result, setResult] = useState(null);
   const [status, setStatus] = useState("idle");
   const [error, setError] = useState("");
+  const [deciding, setDeciding] = useState("");
+  const [rejectOpen, setRejectOpen] = useState(false);
+  const [reason, setReason] = useState("");
+  const [decisionError, setDecisionError] = useState("");
+
+  const decide = async (decision) => {
+    if (deciding) return;
+    if (decision === "reject" && reason.trim().length < 3) {
+      setDecisionError("Please add a short reason for the rejection.");
+      return;
+    }
+    setDeciding(decision);
+    setDecisionError("");
+    try {
+      await api(`/company/applications/${applicationId}/interview/decision`, {
+        method: "POST",
+        body: { decision, reason: reason.trim() },
+      });
+      setResult((current) => ({
+        ...current,
+        company_decision: decision,
+        company_decision_reason: reason.trim(),
+        company_decision_at: Date.now() / 1000,
+      }));
+      setRejectOpen(false);
+    } catch (e) {
+      setDecisionError(e?.message || "The decision could not be saved.");
+    } finally {
+      setDeciding("");
+    }
+  };
 
   useEffect(() => {
     setResult(null);
@@ -117,6 +148,55 @@ export default function CompanyInterviewResult({ applicationId, interview }) {
 
           {status === "ready" && result && (
             <div className="ci-result-body">
+              <div className="ci-score-card">
+                <div className="ci-score-value">
+                  <strong>{result.final_score == null ? "—" : `${Math.round(result.final_score)}%`}</strong>
+                  <span>Interview score</span>
+                </div>
+                <div className="ci-score-text">
+                  <p>
+                    Set by a human platform reviewer: each answer is marked 1–5 and the score is
+                    the average. {(result.turns || []).length} questions answered.
+                  </p>
+                  {result.reviewer_note && <p className="ci-admin-note">Reviewer: {result.reviewer_note}</p>}
+                </div>
+                <div className="ci-decision">
+                  {result.company_decision ? (
+                    <span className={"status-pill " + (result.company_decision === "accept" ? "status-valid" : "status-invalid")}>
+                      {result.company_decision === "accept" ? "Accepted — moved to interview stage" : "Rejected"}
+                    </span>
+                  ) : rejectOpen ? (
+                    <div className="ci-reject-form">
+                      <label>
+                        Reason (shared in your hiring record, not with the candidate)
+                        <textarea rows="2" maxLength={2000} value={reason}
+                                  onChange={(e) => setReason(e.target.value)} />
+                      </label>
+                      <div className="ci-decision-actions">
+                        <button type="button" className="btn danger sm" disabled={Boolean(deciding)}
+                                onClick={() => decide("reject")}>
+                          {deciding === "reject" ? "Saving…" : "Confirm reject"}
+                        </button>
+                        <button type="button" className="btn ghost sm" onClick={() => setRejectOpen(false)}>
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="ci-decision-actions">
+                      <button type="button" className="btn sm" disabled={Boolean(deciding)}
+                              onClick={() => decide("accept")}>
+                        {deciding === "accept" ? "Saving…" : "Accept candidate"}
+                      </button>
+                      <button type="button" className="btn ghost sm" disabled={Boolean(deciding)}
+                              onClick={() => setRejectOpen(true)}>
+                        Reject
+                      </button>
+                    </div>
+                  )}
+                  {decisionError && <p className="ci-error" role="alert">{decisionError}</p>}
+                </div>
+              </div>
               {result.integrity && (
                 <div className="ci-integrity" role="status">
                   <span className={
@@ -133,8 +213,8 @@ export default function CompanyInterviewResult({ applicationId, interview }) {
                     Confirmed flags: {result.integrity.confirmed_flags ?? 0}
                   </span>
                   <p className="cr-footnote">
-                    Advisory human-review label only. The AI never scored, judged or failed the
-                    candidate, and no images or raw events are shared with your organisation.
+                    Advisory human-review label for interview integrity. It never changed the
+                    answers or the score, and no images or raw events are shared with your organisation.
                   </p>
                   {(result.integrity.reviewer_notes || []).map((note, index) => (
                     <p key={index} className="ci-admin-note">Reviewer note: {note}</p>
@@ -142,8 +222,8 @@ export default function CompanyInterviewResult({ applicationId, interview }) {
                 </div>
               )}
               <p className="cr-footnote">
-                Human marks and notes are shown as entered by the platform reviewer. The AI
-                never scored or judged this interview.
+                Marks and notes are the platform reviewer&apos;s final decision. An AI draft may have
+                helped the reviewer, but only human-approved marks are shown here.
               </p>
               {result.audio_mode === "transcript_only" && (
                 <p className="cr-footnote">
@@ -155,7 +235,7 @@ export default function CompanyInterviewResult({ applicationId, interview }) {
                   <li key={turn.turn_id} className="ci-turn">
                     <div className="ci-turn-head">
                       <strong>Q{turn.turn_no}</strong>
-                      <span className="ci-source">{String(turn.source).replaceAll("_", " ")}</span>
+                      <span className="ci-source">{turn.section_label || String(turn.source).replaceAll("_", " ")}</span>
                       <span className="ci-turn-time">{stamp(turn.asked_at)}</span>
                     </div>
                     <p className="ci-question">{turn.question}</p>
@@ -171,7 +251,7 @@ export default function CompanyInterviewResult({ applicationId, interview }) {
                       {turn.answer_ms ? (
                         <span>{Math.round(turn.answer_ms / 1000)}s answer</span>
                       ) : null}
-                      {turn.admin_mark != null && <span>Human mark: {turn.admin_mark}/5</span>}
+                      {turn.admin_mark != null && <span className="ci-mark">Mark: {turn.admin_mark}/5</span>}
                     </div>
                     {turn.admin_note && <p className="ci-admin-note">Reviewer note: {turn.admin_note}</p>}
                     {turn.audio_url && (

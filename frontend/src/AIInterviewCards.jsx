@@ -112,9 +112,18 @@ export default function AIInterviewCards({ onOpen, refreshKey = 0 }) {
                   </dd>
                 </div>
               </dl>
+              {open && (
+                <p className="ai-invite-note">
+                  {invite.proctoring_level === "off"
+                    ? "No proctoring for this interview."
+                    : invite.proctoring_level === "light"
+                      ? "Light proctoring: tab switches and copy/paste are noted. No camera."
+                      : `${invite.proctoring_level === "strict" ? "Strict" : "Standard"} proctoring: your camera stays on (analysed on your device), full screen is required${invite.proctoring_level === "strict" ? " and you share your screen" : ""}. Snapshots are saved only if a flag fires; flags are reviewed by a person.`}
+                </p>
+              )}
               {invite.status === "submitted" || invite.status === "in_review" ? (
                 <p className="ai-invite-note">
-                  Your answers are waiting for a human reviewer. No AI score exists.
+                  Your answers are waiting for a human reviewer.
                 </p>
               ) : invite.status === "approved" ? (
                 <p className="ai-invite-note">The company can now read your interview.</p>
@@ -124,7 +133,8 @@ export default function AIInterviewCards({ onOpen, refreshKey = 0 }) {
                 </p>
               ) : (
                 <p className="ai-invite-note">
-                  You can pause between questions and resume until the deadline.
+                  A video-call style interview: the AI asks 12 questions out loud and you answer by
+                  speaking. You can pause between questions and resume until the deadline.
                 </p>
               )}
               <div className="ai-invite-actions">

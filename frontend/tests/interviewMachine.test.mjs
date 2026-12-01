@@ -8,6 +8,7 @@ import {
   NO_SPEECH_MS,
   PHASES,
   SILENCE_MS,
+  READY_MS,
   canStartInterview,
   deadlineRemaining,
   formatRemaining,
@@ -39,7 +40,8 @@ function asking(now = T0) {
 }
 
 function listening(now = T0) {
-  return reduce(asking(now), { type: "tts_end", now });
+  const ready = reduce(asking(now), { type: "tts_end", now });
+  return reduce(ready, { type: "answer_now", now });
 }
 
 function speak(state, now) {
@@ -74,11 +76,27 @@ test("ASKING keeps the microphone off and ignores speech", () => {
   assert.equal(after.phase, PHASES.ASKING, "ASKING has no listening clock");
 });
 
-test("TTs end enters LISTENING and starts the answer clock", () => {
-  const state = reduce(asking(), { type: "tts_end", now: T0 + 4000 });
+test("TTS end gives a 2-second READY hand-over, then LISTENING starts the clock", () => {
+  const ready = reduce(asking(), { type: "tts_end", now: T0 + 4000 });
+  assert.equal(ready.phase, PHASES.READY);
+  const noisy = reduce(ready, { type: "speech_detected", now: T0 + 4500 });
+  assert.equal(noisy.speechDetected, false, "microphone stays off during READY");
+  const early = reduce(ready, { type: "tick", now: T0 + 4000 + READY_MS - 1 });
+  assert.equal(early.phase, PHASES.READY);
+  const state = reduce(ready, { type: "tick", now: T0 + 4000 + READY_MS });
   assert.equal(state.phase, PHASES.LISTENING);
-  assert.equal(state.answerStartedAt, T0 + 4000);
+  assert.equal(state.answerStartedAt, T0 + 4000 + READY_MS);
   assert.equal(state.speechDetected, false);
+});
+
+test("the candidate can answer immediately; an overlay holds READY", () => {
+  const ready = reduce(asking(), { type: "tts_end", now: T0 });
+  const now = reduce(ready, { type: "answer_now", now: T0 + 300 });
+  assert.equal(now.phase, PHASES.LISTENING);
+  const held = reduce(ready, { type: "tick", now: T0 + 5000, blocked: true });
+  assert.equal(held.phase, PHASES.READY, "a proctor overlay never hands over the turn");
+  const stray = reduce(listening(), { type: "answer_now", now: T0 + 100 });
+  assert.equal(stray.phase, PHASES.LISTENING);
 });
 
 test("silence after speech opens a cancellable 5-second countdown", () => {

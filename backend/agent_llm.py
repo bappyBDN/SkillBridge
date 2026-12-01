@@ -46,12 +46,20 @@ def complete_json(
     max_tokens: int = 1500,
     timeout_seconds: int = 25,
     complexity: str = "simple",
+    attempt_timeout: float = 20,
+    keys_per_provider: int = 1,
+    extra_fallbacks: tuple = (),
 ) -> dict:
     """Call the provider chain and return parsed JSON.
 
     Returns ``{"provider", "model", "data", "usage"}``. Raises
     ``AgentLLMUnavailable`` when no provider is configured, every attempt fails,
     or the spend budget is exhausted.
+
+    ``attempt_timeout`` caps one HTTP attempt, ``keys_per_provider`` lets a
+    provider with several keys (e.g. a rate-limited Groq key) try the next one,
+    and ``extra_fallbacks`` appends providers that have a key configured even
+    when AI_PROVIDER_FALLBACKS does not list them.
     """
     safe_user = _redact(payload)
     tokens_in = _tokens(system) + _tokens(safe_user)
@@ -63,10 +71,13 @@ def complete_json(
             order = _provider_order()
         except Exception as exc:
             raise AgentLLMUnavailable("AI provider configuration is invalid.") from exc
+    for provider in extra_fallbacks:
+        if provider in PROVIDERS and provider not in order and get_provider_keys(provider):
+            order = list(order) + [provider]
 
     budget_skipped = False
     for provider in order:
-        for api_key in get_provider_keys(provider)[:1]:
+        for api_key in get_provider_keys(provider)[:max(1, int(keys_per_provider))]:
             remaining = deadline - time.monotonic()
             if remaining < 1:
                 break
@@ -104,7 +115,7 @@ def complete_json(
                 # Reserve -> call -> settle (usage recorded before parsing).
                 response, usage = metered_post(
                     provider, model, url, headers=headers, payload=body,
-                    timeout=min(20, remaining), purpose="agent_" + str(complexity)[:20],
+                    timeout=min(float(attempt_timeout), remaining), purpose="agent_" + str(complexity)[:20],
                     max_tokens_out=max_tokens,
                 )
                 response.raise_for_status()
