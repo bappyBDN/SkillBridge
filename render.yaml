@@ -26,6 +26,9 @@ services:
       # Neon connection string. Set in the Render dashboard (never commit it).
       - key: DATABASE_URL
         sync: false
+      # Google OAuth Web client ID (enables "Sign in with Google"). Set in the dashboard.
+      - key: GOOGLE_CLIENT_ID
+        sync: false
       - key: RETEST_COOLDOWN_HOURS
         value: "336"
       - key: MAX_ATTEMPTS_90D

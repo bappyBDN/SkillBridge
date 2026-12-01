@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useId, useState, useCallback, useRef, Component } from "react";
 import { api, getToken, sendExitBeacon, setToken } from "./api.js";
+import GoogleSignIn from "./GoogleSignIn.jsx";
 import { LangCtx, LangSetCtx, useT, useSetLang, useLangValue } from "./i18n.js";
 import CandidateProfileWorkspace from "./CandidateProfileWorkspace.jsx";
 import Avatar, { useAvatar } from "./Avatar.jsx";
@@ -1148,6 +1149,23 @@ function Landing({ onAuthed }) {
                   <span>→</span>
                 </button>
               </form>
+              {!mfaChallenge && (
+                <GoogleSignIn
+                  role={f.role}
+                  mode={mode}
+                  disabled={busy}
+                  onError={setErr}
+                  onResult={(r) => {
+                    setErr(null);
+                    if (r.mfa_required) {
+                      setMfaChallenge(r.challenge);
+                      return;
+                    }
+                    setToken(r.token);
+                    onAuthed();
+                  }}
+                />
+              )}
               <div className="sb-auth-switch">
                 {isRegister ? L.switchHave : L.switchNew}{" "}
                 <button

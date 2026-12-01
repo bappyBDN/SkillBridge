@@ -299,6 +299,10 @@ summary { cursor: pointer; font-weight: 600; margin: .4rem 0; }
 .sb-auth-note{position:relative;margin-top:14px;text-align:center;color: var(--ds-text-muted);font-size:12px}
 .sb-auth-note span{color: #946b2b;margin-right:5px}
 .sb-auth-form .err{font-size:12px;margin:4px 0 9px}
+.sb-google{margin:14px 0 4px}
+.sb-google-divider{display:flex;align-items:center;gap:10px;margin:0 0 12px;color:#7a8c86;font-size:12px;font-weight:650}
+.sb-google-divider::before,.sb-google-divider::after{content:"";flex:1;height:1px;background:#e0e8e3}
+.sb-google-button{display:flex;justify-content:center;min-height:44px}
 .sb-forgot-link{display:inline-block;margin:-4px 0 12px;color:#126b5b;font-size:12px;font-weight:750;text-decoration:none}
 .sb-forgot-link:hover{text-decoration:underline}
 

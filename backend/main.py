@@ -334,10 +334,12 @@ def init_db():
         for column, definition in {
             "email_verified": "REAL", "mfa_secret": "TEXT",
             "mfa_enabled": "INTEGER NOT NULL DEFAULT 0",
-            "mfa_recovery": "TEXT", "updated": "REAL",
+            "mfa_recovery": "TEXT", "updated": "REAL", "google_sub": "TEXT",
         }.items():
             if column not in user_columns:
                 c.execute(f"ALTER TABLE users ADD COLUMN {column} {definition}")
+        # One local account per Google identity; NULLs (password-only users) never collide.
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub)")
 
         # CV identity signal (SB-004).
         if DATABASE_URL:
@@ -833,6 +835,12 @@ class Login(BaseModel):
     password: str
 
 
+class GoogleLogin(BaseModel):
+    credential: str = Field(min_length=20, max_length=4096)
+    # Only used when the Google identity has no account yet.
+    role: str = "candidate"
+
+
 class MfaCode(BaseModel):
     code: str = Field(min_length=6, max_length=32)
 
@@ -1056,6 +1064,84 @@ def login(b: Login, request: Request):
         return {"mfa_required": True, "challenge": _mfa_challenge(u["id"])}
     token = make_token(u["id"])
     return {"token": token, "email_verified": _is_verified(u)}
+
+
+# ------------------------------------------------------------------ Google sign-in
+# The browser gets an ID token from Google Identity Services and posts it here;
+# the backend verifies signature, audience, issuer and expiry before trusting
+# any claim. GOOGLE_CLIENT_ID may list several OAuth client IDs, comma-separated.
+GOOGLE_CLIENT_IDS = [c.strip() for c in os.getenv("GOOGLE_CLIENT_ID", "").split(",") if c.strip()]
+
+
+def _verify_google_credential(credential: str) -> dict:
+    """Return the verified ID-token claims, or raise ValueError."""
+    from google.auth.transport import requests as google_requests
+    from google.oauth2 import id_token as google_id_token
+
+    claims = google_id_token.verify_oauth2_token(credential, google_requests.Request(), GOOGLE_CLIENT_IDS)
+    if claims.get("iss") not in ("accounts.google.com", "https://accounts.google.com"):
+        raise ValueError("wrong issuer")
+    return claims
+
+
+@app.get("/api/auth/providers")
+def auth_providers():
+    return {"google_client_id": GOOGLE_CLIENT_IDS[0] if GOOGLE_CLIENT_IDS else None}
+
+
+@app.post("/api/auth/google")
+def login_google(b: GoogleLogin, request: Request):
+    if not GOOGLE_CLIENT_IDS:
+        raise HTTPException(404, "Google sign-in is not configured on this deployment.")
+    ip_key = f"google:ip:{_client_ip(request)}"
+    throttle_check(ip_key)
+    try:
+        claims = _verify_google_credential(b.credential)
+    except Exception:
+        throttle_fail(ip_key)
+        audit(None, "login_google_failed")
+        raise HTTPException(401, "Google sign-in could not be verified. Please try again.")
+    email = (claims.get("email") or "").strip().lower()
+    sub = str(claims.get("sub") or "")
+    if not sub or not email or claims.get("email_verified") not in (True, "true"):
+        throttle_fail(ip_key)
+        raise HTTPException(401, "Your Google account email is not verified.")
+    throttle_reset(ip_key)
+
+    now = time.time()
+    u = one("SELECT * FROM users WHERE google_sub=?", (sub,))
+    created = False
+    if not u:
+        u = one("SELECT * FROM users WHERE email=?", (email,))
+        if u:
+            # Link Google to the existing account. If the address was never
+            # verified, whoever set its password may not own the mailbox, so
+            # that password and its sessions stop working (pre-hijack defence).
+            if not _is_verified(u):
+                run("UPDATE users SET pw_hash='', salt=NULL WHERE id=?", (u["id"],))
+                revoke_all_sessions(u["id"])
+            run("UPDATE users SET google_sub=?, email_verified=COALESCE(email_verified, ?) WHERE id=?",
+                (sub, now, u["id"]))
+            audit(u["id"], "google_linked")
+        else:
+            if b.role not in ("candidate", "company"):
+                raise HTTPException(422, "Role must be candidate or company")
+            name = (claims.get("name") or email.split("@")[0]).strip()[:80]
+            # No local password: the account signs in with Google (or sets a
+            # password later through the reset flow).
+            uid = run(
+                "INSERT INTO users(email,name,salt,pw_hash,created,email_verified,google_sub) VALUES (?,?,NULL,'',?,?,?)",
+                (email, name, now, now, sub),
+            )
+            run("INSERT INTO user_roles(user_id,role) VALUES (?,?)", (uid, b.role))
+            audit(uid, "register_google", b.role)
+            created = True
+        u = one("SELECT * FROM users WHERE id=?", (u["id"] if u else uid,))
+    audit(u["id"], "login_google")
+    if int(u["mfa_enabled"] or 0):
+        return {"mfa_required": True, "challenge": _mfa_challenge(u["id"])}
+    return {"token": make_token(u["id"], create_session(u["id"], request)),
+            "email_verified": True, "created": created}
 
 
 @app.post("/api/auth/mfa/verify")
