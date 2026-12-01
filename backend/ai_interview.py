@@ -27,6 +27,7 @@ from typing import List, Literal, Optional
 
 import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 import main
@@ -2078,6 +2079,151 @@ def _public_proctor(invite: dict) -> dict:
         "shot_retention_days": INTEGRITY.shot_retention_days(),
         "rules": INTEGRITY.public_rules(),
     }
+
+
+# --------------------------------------------------------------------------- spoken questions
+#
+# The AI interviewer reads each question with a real AI voice (Gemini TTS).
+# Only the question text the platform generated is sent; no candidate data.
+# Audio is generated on demand and kept briefly in memory (never stored), and
+# the browser falls back to its built-in voice when this is unavailable.
+
+TTS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
+_TTS_CACHE: "dict[str, tuple[float, bytes, str]]" = {}
+_TTS_CACHE_SECONDS = 1800
+_TTS_CACHE_MAX = 64
+
+
+def _tts_settings() -> dict:
+    return {
+        "model": os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts").strip() or "gemini-3.8-flash-tts",
+        "voice": os.getenv("GEMINI_TTS_VOICE", "Kore").strip() or "Kore",
+        "enabled": os.getenv("AI_INTERVIEW_TTS", "true").strip().lower() not in {"0", "false", "no", "off"},
+    }
+
+
+def _tts_audio(payload: dict) -> Optional[tuple]:
+    """Return (bytes, mime) from an interactions response, or None."""
+    for step in payload.get("steps") or []:
+        for part in (step or {}).get("content") or []:
+            if isinstance(part, dict) and part.get("type") == "audio" and part.get("data"):
+                try:
+                    return base64.b64decode(part["data"]), str(part.get("mime_type") or "audio/wav")
+                except (ValueError, TypeError):
+                    return None
+    return None
+
+
+def synthesize_speech(text: str, language: str = "en-US") -> Optional[tuple]:
+    """Synthesize the interviewer's line. Returns (bytes, mime) or None."""
+    from ai_providers import get_provider_keys
+
+    settings = _tts_settings()
+    text = _clean(text, 900)
+    if not settings["enabled"] or not text:
+        return None
+    style = ("a warm, calm, professional job interviewer speaking clearly at a natural pace"
+             if not language.startswith("bn") else
+             "a warm, calm, professional job interviewer speaking clear Bangla at a natural pace")
+    body = {
+        "model": settings["model"],
+        "input": [{"type": "user_input", "content": [{
+            "type": "text", "text": text,
+            "annotations": [{"type": "speech_metadata", "style": style}],
+        }]}],
+        "response_format": {"type": "audio"},
+        "generation_config": {"speech_config": [{"voice": settings["voice"]}]},
+    }
+    for api_key in get_provider_keys("gemini")[:2]:
+        try:
+            response = httpx.post(TTS_URL, headers={"x-goog-api-key": api_key}, json=body, timeout=40)
+            if response.status_code != 200:
+                continue
+            audio = _tts_audio(response.json())
+            if audio and len(audio[0]) > 1000:
+                return audio
+        except Exception:  # noqa: BLE001 - never log provider bodies or keys
+            continue
+    return None
+
+
+def _speech_key(text: str, language: str) -> str:
+    import hashlib
+    settings = _tts_settings()
+    raw = "|".join([settings["model"], settings["voice"], language, _clean(text, 900)])
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _cached_text_speech(text: str, language: str) -> Optional[tuple]:
+    now = _now()
+    key = _speech_key(text, language)
+    hit = _TTS_CACHE.get(key)
+    if hit and now - hit[0] < _TTS_CACHE_SECONDS:
+        return hit[1], hit[2]
+    audio = synthesize_speech(text, language)
+    if audio:
+        if len(_TTS_CACHE) >= _TTS_CACHE_MAX:
+            oldest = min(_TTS_CACHE, key=lambda item: _TTS_CACHE[item][0])
+            _TTS_CACHE.pop(oldest, None)
+        _TTS_CACHE[key] = (now, audio[0], audio[1])
+    return audio
+
+
+def _cached_speech(turn: dict, language: str) -> Optional[tuple]:
+    return _cached_text_speech(turn["question_text"], language)
+
+
+def _peek_next_question(invite: dict, session: dict) -> str:
+    """The question the structured plan will ask next (no side effects)."""
+    plan = _json_load(session.get("plan_json"), {})
+    topics = plan.get("topics") or []
+    if not plan.get("structured") or not topics:
+        return ""
+    turns = _turns(session["id"])
+    if not turns:
+        return topics[0]["question"]
+    last_index = int(turns[-1].get("topic_index") or 0)
+    # Assume the current question gets answered: a must-ask due now comes first.
+    due = _next_must(plan, turns, last_index)
+    if due:
+        return due["text"]
+    if last_index + 1 < len(topics):
+        return topics[last_index + 1]["question"]
+    optional = _optional_custom(plan, turns)
+    return optional["text"] if optional else ""
+
+
+@router.post("/api/interviews/{invite_id}/speech/prefetch")
+def interview_speech_prefetch(invite_id: str, user=Depends(main.current_user)):
+    """Pre-generate the NEXT question's voice while the candidate answers, so
+    it plays without a pause. Best effort; a miss just generates on demand."""
+    invite = _candidate_invite(user, invite_id)
+    session = _session_for(invite_id)
+    if not session or invite["status"] not in {"invited", "in_progress"}:
+        return {"prefetched": False}
+    _rate_limit(f"tts-prefetch:{user['id']}", 30, 600)
+    text = _peek_next_question(invite, session)
+    if not text:
+        return {"prefetched": False}
+    return {"prefetched": bool(_cached_text_speech(text, invite["language"]))}
+
+
+@router.get("/api/interviews/{invite_id}/turns/{turn_id}/speech")
+def interview_question_speech(invite_id: str, turn_id: str, user=Depends(main.current_user)):
+    """The current question spoken by the AI interviewer (audio/wav)."""
+    invite = _candidate_invite(user, invite_id)
+    session = _session_for(invite_id)
+    if not session:
+        raise HTTPException(404, "Interview not found")
+    turn = main.one("SELECT * FROM ai_interview_turns WHERE id=? AND session_id=?", (turn_id, session["id"]))
+    if not turn:
+        raise HTTPException(404, "Question not found")
+    _rate_limit(f"tts:{user['id']}", 40, 600)
+    audio = _cached_speech(dict(turn), invite["language"])
+    if not audio:
+        raise HTTPException(503, "tts_unavailable")
+    return Response(content=audio[0], media_type=audio[1],
+                    headers={"Cache-Control": "private, max-age=1800"})
 
 
 @router.get("/api/interviews/{invite_id}/proctor/config")

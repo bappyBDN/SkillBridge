@@ -49,9 +49,13 @@ export default function useSpeechSynthesis() {
     (lang) => {
       const wanted = normaliseLang(lang);
       const prefix = wanted.slice(0, 2);
+      // Prefer natural / neural voices (Edge "Online (Natural)", Chrome "Google").
+      const quality = (voice) =>
+        /natural|neural|online/i.test(voice.name) ? 2 : /google/i.test(voice.name) ? 1 : 0;
+      const pick = (list) => list.sort((a, b) => quality(b) - quality(a))[0] || null;
       return (
-        voices.find((voice) => normaliseLang(voice.lang) === wanted) ||
-        voices.find((voice) => normaliseLang(voice.lang).startsWith(prefix)) ||
+        pick(voices.filter((voice) => normaliseLang(voice.lang) === wanted)) ||
+        pick(voices.filter((voice) => normaliseLang(voice.lang).startsWith(prefix))) ||
         null
       );
     },
@@ -79,7 +83,12 @@ export default function useSpeechSynthesis() {
         };
         try {
           const synth = window.speechSynthesis;
+          // A stuck earlier utterance or a paused engine silently blocks new
+          // speech in Chrome; clear it before reading the next question.
+          if (synth.speaking || synth.pending) synth.cancel();
+          synth.resume();
           const utterance = new window.SpeechSynthesisUtterance(clean);
+          utterance.volume = 1;
           utterance.lang = lang || "en-US";
           const voice = voiceFor(lang);
           if (voice) utterance.voice = voice;

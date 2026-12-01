@@ -1011,3 +1011,76 @@ def test_inviting_moves_the_application_into_review(monkeypatch):
     owner, _cid, _candidate, _jid, aid = _company_setup()
     _create_invite(owner, aid)
     assert main.one("SELECT status FROM applications WHERE id=?", (aid,))["status"] == "in_review"
+
+
+
+# --------------------------------------------------------------------------- spoken questions
+
+
+def test_question_speech_is_served_to_the_candidate_only(monkeypatch):
+    monkeypatch.setattr(ai_interview, "_llm_json", _fake_llm())
+    owner, _cid, candidate, _jid, aid = _company_setup()
+    invite_id = _create_invite(owner, aid).json()["invite_id"]
+    _consent(candidate, invite_id)
+    question = _start(candidate, invite_id).json()["question"]
+    spoken = []
+
+    def fake_tts(text, language="en-US"):
+        spoken.append((text, language))
+        return b"RIFF" + bytes(2000), "audio/wav"
+
+    monkeypatch.setattr(ai_interview, "synthesize_speech", fake_tts)
+    ai_interview._TTS_CACHE.clear()
+    url = f"/api/interviews/{invite_id}/turns/{question['turn_id']}/speech"
+    first = client.get(url, headers=headers(candidate))
+    assert first.status_code == 200 and first.headers["content-type"] == "audio/wav"
+    assert first.content.startswith(b"RIFF")
+    assert spoken == [(question["text"], "en-US")]  # only the question text is sent
+    client.get(url, headers=headers(candidate))
+    assert len(spoken) == 1, "repeat plays come from the short in-memory cache"
+
+    stranger = user()
+    assert client.get(url, headers=headers(stranger)).status_code == 404
+    assert client.get(url, headers=headers(owner)).status_code in (403, 404)
+
+
+def test_question_speech_unavailable_lets_the_browser_voice_take_over(monkeypatch):
+    monkeypatch.setattr(ai_interview, "_llm_json", _fake_llm())
+    owner, _cid, candidate, _jid, aid = _company_setup()
+    invite_id = _create_invite(owner, aid).json()["invite_id"]
+    _consent(candidate, invite_id)
+    question = _start(candidate, invite_id).json()["question"]
+    monkeypatch.setattr(ai_interview, "synthesize_speech", lambda text, language="en-US": None)
+    ai_interview._TTS_CACHE.clear()
+    response = client.get(f"/api/interviews/{invite_id}/turns/{question['turn_id']}/speech",
+                          headers=headers(candidate))
+    assert response.status_code == 503 and response.json()["detail"] == "tts_unavailable"
+
+
+def test_tts_response_parsing():
+    import base64
+    payload = {"steps": [{"type": "model_output", "content": [
+        {"type": "audio", "mime_type": "audio/wav", "data": base64.b64encode(b"RIFFdata").decode()}]}]}
+    assert ai_interview._tts_audio(payload) == (b"RIFFdata", "audio/wav")
+    assert ai_interview._tts_audio({"steps": []}) is None
+
+
+
+def test_next_question_voice_is_prefetched_while_the_candidate_answers(monkeypatch):
+    monkeypatch.setattr(ai_interview, "_llm_json", _fake_llm())
+    owner, _cid, candidate, _jid, aid = _company_setup()
+    invite_id = _create_invite(owner, aid).json()["invite_id"]
+    _consent(candidate, invite_id)
+    first = _start(candidate, invite_id).json()["question"]
+    spoken = []
+    monkeypatch.setattr(ai_interview, "synthesize_speech",
+                        lambda text, language="en-US": spoken.append(text) or (bytes(2000), "audio/wav"))
+    ai_interview._TTS_CACHE.clear()
+
+    prefetched = client.post(f"/api/interviews/{invite_id}/speech/prefetch", headers=headers(candidate))
+    assert prefetched.status_code == 200 and prefetched.json()["prefetched"] is True
+    nxt = _answer(candidate, invite_id, first["turn_id"]).json()["question"]
+    assert spoken == [nxt["text"]], "the prefetch voiced exactly the next question"
+    played = client.get(f"/api/interviews/{invite_id}/turns/{nxt['turn_id']}/speech", headers=headers(candidate))
+    assert played.status_code == 200
+    assert len(spoken) == 1, "the next question plays from the prefetch cache"
