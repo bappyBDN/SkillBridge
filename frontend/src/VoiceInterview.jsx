@@ -553,8 +553,16 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
 
         {stage === "interview" && (
           <>
-            {needsCamera && !cameraUnavailable && (
-              <video ref={videoRef} autoPlay muted playsInline className="vi-analysis-video" />
+            {needsCamera && (
+              <SelfView
+                videoRef={videoRef}
+                stream={camera.stream}
+                live={camera.live}
+                metrics={analysis.metrics}
+                analysing={!analysis.unavailable && !cameraUnavailable}
+                loading={analysis.loading}
+                onRestore={() => camera.start()}
+              />
             )}
             {proctor.blocked && proctor.overlay && (
               <div className="vi-proctor-overlay" role="alertdialog" aria-modal="true"
@@ -782,5 +790,52 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
         )}
       </div>
     </div>
+  );
+}
+
+/**
+ * Always-visible camera self-view for the whole interview. The same <video>
+ * feeds on-device analysis (frames never leave the browser). It sits above the
+ * proctoring overlays so the candidate can always see their own face.
+ */
+function SelfView({ videoRef, stream, live, metrics, analysing, loading, onRestore }) {
+  // Attach the stream directly so the face stays visible even when on-device
+  // analysis is unavailable (model failed to load, slow device).
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !stream) return;
+    if (video.srcObject !== stream) {
+      video.srcObject = stream;
+      video.muted = true;
+      video.playsInline = true;
+      video.play().catch(() => {});
+    }
+  }, [videoRef, stream]);
+  const faces = metrics?.face_count;
+  let face = { cls: "", text: loading ? "Starting face check…" : "Face check off" };
+  if (analysing && metrics) {
+    face = faces === 1
+      ? { cls: "ok", text: "Face visible" }
+      : faces > 1
+        ? { cls: "bad", text: "More than one face" }
+        : { cls: "bad", text: "Face not visible" };
+  }
+  const lighting = metrics?.lighting;
+  return (
+    <aside className={"vi-selfview" + (live ? "" : " is-off")} aria-label="Your camera">
+      <video ref={videoRef} autoPlay muted playsInline className="vi-selfview-video" />
+      {!live && (
+        <div className="vi-selfview-off">
+          <strong>Camera is off</strong>
+          <button type="button" className="btn sm" onClick={onRestore}>Turn camera on</button>
+        </div>
+      )}
+      <div className="vi-selfview-status" aria-live="polite">
+        <span className={live ? "ok" : "bad"}>{live ? "● Live" : "● Off"}</span>
+        {live && <span className={face.cls}>{face.text}</span>}
+        {live && analysing && lighting === "low" && <span className="warn">Too dark</span>}
+        {live && analysing && lighting === "bright" && <span className="warn">Too bright</span>}
+      </div>
+    </aside>
   );
 }

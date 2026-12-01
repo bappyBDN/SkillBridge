@@ -276,6 +276,18 @@ export default function AdminInterviews() {
                     Submitted {stamp(detail.submitted_at)} · {detail.turns.length} turns ·
                     audio mode: {String(detail.audio_mode).replaceAll("_", " ")}
                   </p>
+                  {detail.plan_source && (
+                    <p className="cr-footnote">
+                      Questions:{" "}
+                      {detail.plan_source === "ai"
+                        ? detail.plan_cv_used
+                          ? "AI-planned from the candidate's CV and the job"
+                          : "AI-planned from the job (no CV on file)"
+                        : detail.plan_source === "cv_template"
+                          ? "CV-based templates (AI planner was unavailable)"
+                          : "job-based templates (AI planner unavailable, no CV on file)"}
+                    </p>
+                  )}
                 </div>
                 <span
                   className={

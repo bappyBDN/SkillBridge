@@ -796,3 +796,78 @@ def test_session_retention_removes_proctor_rows_and_flags_are_exported(monkeypat
                         (session["id"],))
     assert not main.one("SELECT session_id FROM ai_interview_calibration WHERE session_id=?",
                         (session["id"],))
+
+
+# --------------------------------------------------------------------------- CV-grounded plan
+
+
+def _cv_profile(candidate_id):
+    main.run("UPDATE users SET name=? WHERE id=?", ("Samira Rahman", candidate_id))
+    main.run(
+        """INSERT INTO candidate_profiles(user_id,headline,summary,experience,projects,skills,updated)
+           VALUES (?,?,?,?,?,?,?)""",
+        (candidate_id, "Backend developer", "Samira Rahman builds APIs. Call 01711-000000.",
+         json.dumps([{"title": "Backend Engineer", "company": "Acme Logistics",
+                      "description": "Built the shipment tracking API in Django. Contact samira@example.com",
+                      "technologies": ["Django", "PostgreSQL"]}]),
+         json.dumps([{"name": "Route Planner", "description": "Optimised delivery routes",
+                      "technologies": ["Python", "OR-Tools"]}]),
+         json.dumps([{"name": "Python"}, {"name": "SQL"}]),
+         time.time()),
+    )
+
+
+def test_plan_payload_carries_redacted_cv_profile(monkeypatch):
+    owner, _cid, candidate, _jid, aid = _company_setup()
+    _cv_profile(candidate)
+    seen = {}
+
+    def fake(system, payload, **kwargs):
+        if system == ai_interview.PLAN_SYSTEM:
+            seen["payload"] = payload
+            return {"topics": PLAN}
+        return {"action": "next_topic", "question": "", "focus": ""}
+
+    monkeypatch.setattr(ai_interview, "_llm_json", fake)
+    invite_id = _create_invite(owner, aid).json()["invite_id"]
+    _consent(candidate, invite_id)
+    assert _start(candidate, invite_id).status_code == 200
+    profile = seen["payload"]["candidate_profile"]
+    assert profile["experience"][0]["title"] == "Backend Engineer"
+    assert profile["experience"][0]["company"] == "Acme Logistics"
+    assert profile["projects"][0]["name"] == "Route Planner"
+    assert "Python" in profile["skills"]
+    dumped = json.dumps(seen["payload"])
+    # PII never reaches the LLM.
+    assert "Samira" not in dumped and "samira@example.com" not in dumped and "01711" not in dumped
+
+
+def test_llm_outage_falls_back_to_cv_grounded_questions(monkeypatch):
+    owner, _cid, candidate, jid, aid = _company_setup()
+    _cv_profile(candidate)
+    main.run("UPDATE jobs SET skills=? WHERE id=?", (json.dumps(["Python", "Docker"]), jid))
+    monkeypatch.setattr(ai_interview, "_llm_json", _fake_llm(fail=True))
+    invite_id = _create_invite(owner, aid).json()["invite_id"]
+    _consent(candidate, invite_id)
+    started = _start(candidate, invite_id)
+    assert started.status_code == 200, started.text
+    session = main.one("SELECT plan_json FROM ai_interview_sessions WHERE invite_id=?", (invite_id,))
+    plan = json.loads(session["plan_json"])
+    assert plan["source"] == "cv_template" and plan["cv_used"] is True
+    questions = " ".join(t["question"] for t in plan["topics"])
+    assert "Backend Engineer at Acme Logistics" in questions
+    assert "Route Planner" in questions
+    assert "Your profile lists Python, which this role needs" in questions
+    assert "Samira" not in questions
+
+
+def test_llm_outage_without_cv_uses_job_questions(monkeypatch):
+    owner, _cid, candidate, _jid, aid = _company_setup()
+    monkeypatch.setattr(ai_interview, "_llm_json", _fake_llm(fail=True))
+    invite_id = _create_invite(owner, aid).json()["invite_id"]
+    _consent(candidate, invite_id)
+    assert _start(candidate, invite_id).status_code == 200
+    plan = json.loads(main.one("SELECT plan_json FROM ai_interview_sessions WHERE invite_id=?",
+                               (invite_id,))["plan_json"])
+    assert plan["source"] == "job_template" and plan["cv_used"] is False
+    assert plan["topics"]

@@ -268,6 +268,8 @@ A company can shortlist an applicant and choose **Manual / Zoom** (meeting link,
 | Candidate | `GET /api/interviews`, `POST /api/interviews/{id}/consent`, `/start`, `/answer` (multipart) |
 | Admin | `GET /api/admin/interviews`, `GET/PATCH .../{id}`, `POST .../{id}/decision` |
 
+**Questions from the real CV.** At session start one LLM call plans the opening questions from the job and the candidate's own profile: experience (title, company, description, technologies), projects, confirmed skills, headline/summary and the redacted CV text. Every value is passed through `engine.redact` first, so names, emails and phone numbers never reach the LLM. If the provider is unavailable or returns invalid output twice, deterministic CV-based questions are used ("You worked as Backend Engineer at Acme… what did you personally build?", project and matched-skill questions), then job-based ones when there is no CV. The admin review shows where the questions came from (`plan_source`: `ai`, `cv_template`, `job_template`).
+
 The answer endpoint is rate-limited, caps uploads at 5 MB, checks the audio container signature and ignores any client-supplied question text.
 
 **Configuration** (all documented in `.env.example`)
@@ -290,6 +292,8 @@ AI interviews can run at `off`, `light` (browser events), `standard` (+ camera a
 - Tab visibility, window focus, copy/cut/paste, context menu, PrintScreen, F12 and developer-tools shortcuts are logged only — never claimed to be fully preventable.
 - Keyboard Lock (`navigator.keyboard.lock(["Escape"])`) is best-effort and Chromium-only; MDN marks it experimental and it requires HTTPS + transient user activation + fullscreen.
 - Second-tab detection uses `BroadcastChannel` and logs `second_tab`; no forced close.
+
+**Camera self-view.** At standard/strict levels the candidate sees their own face for the whole interview in a mirrored corner preview with live chips (Live, Face visible / Face not visible / More than one face, Too dark / Too bright). It stays on top of the "return to full screen" and "camera lost" overlays, works even when the face model cannot load, and is the same `<video>` the on-device analysis reads; nothing is recorded.
 
 **On-device camera analysis.** MediaPipe `FaceLandmarker` from `@mediapipe/tasks-vision` runs at ~2.5 fps (slower when frames are expensive, paused when the tab is hidden). It derives face count, head yaw/pitch relative to calibration and gaze from blendshape coefficients; no video is recorded or uploaded. A JPEG snapshot is captured only when a medium/high flag fires. If the model cannot load, a camera is absent or the gaze blendshapes are unavailable, `camera_analysis_unavailable` is recorded and browser-event proctoring continues.
 
