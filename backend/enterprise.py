@@ -8,7 +8,7 @@ from main import (current_user, one, allr, run, audit, QBYID, db, DATABASE_URL,
                   COOLDOWN_HOURS, MAX_ATTEMPTS_90D, profile_skill_entries,
                   attempt_evaluations, upsert_answer_evaluation,
                   recompute_attempt_scores, evaluation_view, require_verified_email,
-                  IS_PRODUCTION, MFA_REQUIRED_ROLES, revoke_all_sessions)
+                  IS_PRODUCTION, MFA_ENABLED, MFA_REQUIRED_ROLES, revoke_all_sessions)
 import engine as E
 from ai_providers import normalize_project
 from content import RESOURCES, JOB, TAXONOMY
@@ -37,8 +37,10 @@ def role_of(user):
 def require_role(user, *roles):
     if role_of(user) not in roles:
         raise HTTPException(403, "This action is not allowed for your account role")
-    # AUTH-04: privileged roles must use MFA on a production deployment.
-    if IS_PRODUCTION and role_of(user) in MFA_REQUIRED_ROLES and not user.get("_mfa_verified"):
+    # AUTH-04: when two-step verification is switched on (MFA_ENABLED),
+    # privileged roles must use it on a production deployment.
+    if (MFA_ENABLED and IS_PRODUCTION and role_of(user) in MFA_REQUIRED_ROLES
+            and not user.get("_mfa_verified")):
         raise HTTPException(403, "mfa_enrollment_required")
 
 def company_for(user):

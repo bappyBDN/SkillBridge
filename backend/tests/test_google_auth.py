@@ -153,3 +153,19 @@ def test_google_only_account_sets_first_password_then_signs_in_manually(monkeypa
                         json={"current_password": "", "new_password": "An0ther-Passw0rd-2026"})
     assert again.status_code == 401
     main.run("DELETE FROM auth_throttle")
+
+
+def test_admin_and_company_owner_endpoints_skip_mfa_gate_when_mfa_is_off(monkeypatch):
+    import enterprise
+    monkeypatch.setattr(enterprise, "IS_PRODUCTION", True)
+    for role in ("admin", "company_owner"):
+        user = {"id": -1, "_mfa_verified": False}
+        monkeypatch.setattr(enterprise, "role_of", lambda u, r=role: r)
+        monkeypatch.setattr(enterprise, "MFA_ENABLED", False)
+        enterprise.require_role(user, role)  # no mfa_enrollment_required
+        monkeypatch.setattr(enterprise, "MFA_ENABLED", True)
+        try:
+            enterprise.require_role(user, role)
+            raise AssertionError("expected mfa_enrollment_required")
+        except main.HTTPException as exc:
+            assert exc.detail == "mfa_enrollment_required"
