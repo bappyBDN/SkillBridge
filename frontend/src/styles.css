@@ -1777,6 +1777,8 @@ body.exam-live .candidate-page > .journey-content{padding:0;border:0;background:
 .sec-codes{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
 .sec-codes code{padding:5px 9px;border-radius:7px;background:#f2f6f4;border:1px solid #dde7e2;font-size:.72rem}
 .sec-panel .card{padding:18px}
+.sec-panel .card + .card{margin-top:14px}
+.sec-ok{margin:0;color:#1f7a5c;font-size:.8rem;font-weight:650}
 .sec-panel .ad-table{margin-top:12px}
 .sec-panel .ad-table td .sec-badge{margin-left:8px}
 .ad-pill{display:inline-flex;padding:3px 8px;border-radius:999px;background:#eef1ef;color:#5d6f68;font-size:12px;font-weight:750;text-transform:uppercase;letter-spacing:.04em}

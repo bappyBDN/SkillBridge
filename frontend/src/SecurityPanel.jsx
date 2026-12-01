@@ -139,6 +139,8 @@ export default function SecurityPanel({ S, email }) {
         </div>
       )}
 
+      {status && <PasswordCard hasPassword={status.has_password !== false} onSaved={load} />}
+
       <div className="card">
         <div className="sec-row">
           <div>
@@ -297,5 +299,105 @@ export default function SecurityPanel({ S, email }) {
         </table>
       </div>
     </section>
+  );
+}
+
+/**
+ * Set or change the account password. Accounts created or recovered through
+ * Google sign-in have no password yet, so they only choose a new one.
+ */
+function PasswordCard({ hasPassword, onSaved }) {
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [toast, setToast] = useState("");
+  const mismatch = Boolean(confirm) && confirm !== next;
+
+  const save = async (e) => {
+    e.preventDefault();
+    setError("");
+    setToast("");
+    if (next !== confirm) {
+      setError("The new passwords do not match.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const r = await api("/auth/change-password", {
+        method: "POST",
+        body: { current_password: hasPassword ? current : "", new_password: next },
+      });
+      setToast(hasPassword ? r.message || "Password updated." : "Password set. You can now sign in with your email and password.");
+      setCurrent("");
+      setNext("");
+      setConfirm("");
+      onSaved?.();
+    } catch (x) {
+      setError(x.message || "Could not save the password.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="card">
+      <div className="sec-row">
+        <div>
+          <strong>Password</strong>
+          <small>
+            {hasPassword
+              ? "Change the password you use with your email address."
+              : "This account signs in with Google only. Set a password to also sign in with your email address."}
+          </small>
+        </div>
+        <span className={"sec-badge" + (hasPassword ? " on" : "")}>{hasPassword ? "Set" : "Not set"}</span>
+      </div>
+      <form className="sec-form" onSubmit={save}>
+        {hasPassword && (
+          <label>
+            Current password
+            <input
+              type="password"
+              value={current}
+              onChange={(e) => setCurrent(e.target.value)}
+              required
+              autoComplete="current-password"
+            />
+          </label>
+        )}
+        <label>
+          New password
+          <input
+            type="password"
+            value={next}
+            onChange={(e) => setNext(e.target.value)}
+            required
+            minLength={8}
+            maxLength={128}
+            autoComplete="new-password"
+          />
+        </label>
+        <label>
+          Confirm new password
+          <input
+            type="password"
+            value={confirm}
+            onChange={(e) => setConfirm(e.target.value)}
+            required
+            autoComplete="new-password"
+          />
+          {mismatch && <small className="err">The new passwords do not match.</small>}
+        </label>
+        {error && <p className="err" role="alert">{error}</p>}
+        {toast && <p className="sec-ok" role="status">✓ {toast}</p>}
+        <div className="row">
+          <button className="btn" disabled={busy || mismatch}>
+            {busy ? "…" : hasPassword ? "Change password" : "Set password"}
+          </button>
+        </div>
+      </form>
+    </div>
   );
 }

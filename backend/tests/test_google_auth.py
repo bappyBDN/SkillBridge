@@ -122,3 +122,23 @@ def test_mfa_still_required_for_google_sign_in(monkeypatch):
     main.run("UPDATE users SET mfa_enabled=1, mfa_secret='JBSWY3DPEHPK3PXP' WHERE email=?", (email,))
     body = sign_in().json()
     assert body["mfa_required"] is True and "token" not in body
+
+
+def test_google_only_account_sets_first_password_then_signs_in_manually(monkeypatch):
+    email = uuid.uuid4().hex + "@gmail.com"
+    google(monkeypatch, claims_for(email))
+    token = sign_in().json()["token"]
+    headers = {"Authorization": "Bearer " + token}
+    assert client.get("/api/auth/mfa/status", headers=headers).json()["has_password"] is False
+
+    r = client.post("/api/auth/change-password", headers=headers,
+                    json={"current_password": "", "new_password": PASSWORD})
+    assert r.status_code == 200, r.text
+    assert client.get("/api/auth/mfa/status", headers=headers).json()["has_password"] is True
+    assert client.post("/api/auth/login", json={"email": email, "password": PASSWORD}).status_code == 200
+
+    # Once a password exists, changing it requires the current one again.
+    again = client.post("/api/auth/change-password", headers=headers,
+                        json={"current_password": "", "new_password": "An0ther-Passw0rd-2026"})
+    assert again.status_code == 401
+    main.run("DELETE FROM auth_throttle")

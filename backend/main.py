@@ -864,7 +864,8 @@ class ResetPassword(BaseModel):
 
 
 class ChangePassword(BaseModel):
-    current_password: str
+    # Empty only for accounts that have no password yet (Google sign-in).
+    current_password: str = ""
     new_password: str = Field(min_length=8, max_length=128)
 
 
@@ -1205,10 +1206,15 @@ def mfa_disable(b: Login, u=Depends(current_user)):
     return {"enabled": False}
 
 
+def _has_password(u) -> bool:
+    return bool((u["pw_hash"] or "").strip())
+
+
 @app.get("/api/auth/mfa/status")
 def mfa_status(u=Depends(current_user)):
     return {
         "email": u["email"],
+        "has_password": _has_password(u),
         "enabled": bool(int(u["mfa_enabled"] or 0)),
         "required": mfa_required_for(u),
         "roles": sorted(_user_roles(u["id"])),
@@ -1270,10 +1276,15 @@ def resend_verification(u=Depends(current_user)):
 
 @app.post("/api/auth/change-password")
 def change_password(b: ChangePassword, u=Depends(current_user)):
-    """Change a signed-in user's password after verifying the current one."""
+    """Change a signed-in user's password after verifying the current one.
+
+    Accounts without a password (created or recovered through Google sign-in)
+    set their first password here; there is no current password to check."""
     key = f"change-password:user:{u['id']}"
     throttle_check(key)
-    ok, _ = verify_pw(u, b.current_password)
+    ok = not _has_password(u)
+    if not ok:
+        ok, _ = verify_pw(u, b.current_password)
     if not ok:
         throttle_fail(key)
         audit(u["id"], "password_change_failed")

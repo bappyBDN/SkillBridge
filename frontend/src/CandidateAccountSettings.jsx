@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "./api.js";
 import { useT } from "./i18n.js";
 
@@ -19,6 +19,13 @@ export default function CandidateAccountSettings({ st, onEditProfile }) {
   const [resetNotice, setResetNotice] = useState("");
   const [resetLink, setResetLink] = useState("");
   const mismatch = Boolean(confirmPassword) && confirmPassword !== newPassword;
+  // Google-only accounts have no password yet; they set one without a current password.
+  const [hasPassword, setHasPassword] = useState(true);
+  useEffect(() => {
+    api("/auth/mfa/status")
+      .then((s) => setHasPassword(s.has_password !== false))
+      .catch(() => {});
+  }, []);
 
   const changePassword = async (event) => {
     event.preventDefault();
@@ -32,9 +39,10 @@ export default function CandidateAccountSettings({ st, onEditProfile }) {
     try {
       const result = await api("/auth/change-password", {
         method: "POST",
-        body: { current_password: currentPassword, new_password: newPassword },
+        body: { current_password: hasPassword ? currentPassword : "", new_password: newPassword },
       });
       setToast(result.message || t("settingsPasswordUpdated"));
+      setHasPassword(true);
       setCurrentPassword("");
       setNewPassword("");
       setConfirmPassword("");
@@ -99,11 +107,16 @@ export default function CandidateAccountSettings({ st, onEditProfile }) {
       <div className="card">
         <div className="sec-row">
           <div>
-            <strong>{t("settingsChangePassword")}</strong>
-            <small>{t("settingsChangePasswordHelp")}</small>
+            <strong>{hasPassword ? t("settingsChangePassword") : "Set a password"}</strong>
+            <small>
+              {hasPassword
+                ? t("settingsChangePasswordHelp")
+                : "You signed up with Google. Set a password to also sign in with your email address."}
+            </small>
           </div>
         </div>
         <form className="sec-form" onSubmit={changePassword}>
+          {hasPassword && (
           <label>
             {t("settingsCurrentPassword")}
             <input
@@ -115,6 +128,7 @@ export default function CandidateAccountSettings({ st, onEditProfile }) {
               aria-label={t("settingsCurrentPassword")}
             />
           </label>
+          )}
           <label>
             {t("settingsNewPassword")}
             <input
