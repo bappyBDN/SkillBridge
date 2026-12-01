@@ -115,7 +115,18 @@ def test_linking_unverified_account_keeps_password_and_verifies_email(monkeypatc
     assert main.one("SELECT email_verified FROM users WHERE email=?", (email,))["email_verified"]
 
 
+def test_mfa_off_by_default_google_and_password_sign_in_skip_codes(monkeypatch):
+    email = uuid.uuid4().hex + "@gmail.com"
+    google(monkeypatch, claims_for(email))
+    sign_in()
+    main.run("UPDATE users SET mfa_enabled=1, mfa_secret='JBSWY3DPEHPK3PXP' WHERE email=?", (email,))
+    body = sign_in().json()
+    assert body.get("token") and "mfa_required" not in body
+    assert client.post("/api/auth/mfa/enroll", json={"email": email, "password": "x"}).status_code == 404
+
+
 def test_mfa_still_required_for_google_sign_in(monkeypatch):
+    monkeypatch.setattr(main, "MFA_ENABLED", True)
     email = uuid.uuid4().hex + "@gmail.com"
     google(monkeypatch, claims_for(email))
     sign_in()

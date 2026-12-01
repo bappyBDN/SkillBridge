@@ -155,8 +155,9 @@ def test_mismatched_cv_requires_an_explicit_confirmation():
     assert review is not None
 
 
-def test_mfa_enrolment_activates_and_requires_the_code_at_login():
+def test_mfa_enrolment_activates_and_requires_the_code_at_login(monkeypatch):
     import security as SEC
+    monkeypatch.setattr(main, "MFA_ENABLED", True)
 
     _register("mfa@example.com")
     headers = _headers(_token("mfa@example.com"))

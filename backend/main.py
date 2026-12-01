@@ -43,6 +43,9 @@ CONSENT_VERSION = "r0-2"
 ENVIRONMENT = (os.getenv("ENV") or os.getenv("ENVIRONMENT") or "development").strip().lower()
 IS_PRODUCTION = ENVIRONMENT in {"production", "prod", "live"}
 SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_SECONDS", str(7 * 86400)))
+# Two-step verification (TOTP) is off unless MFA_ENABLED=true. When off, no
+# sign-in path asks for a code and no role is forced to enrol.
+MFA_ENABLED = os.getenv("MFA_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
 MFA_REQUIRED_ROLES = {
     role.strip()
     for role in os.getenv("MFA_REQUIRED_ROLES", "admin,company_owner").split(",")
@@ -626,7 +629,7 @@ def _roles_requiring_mfa(u) -> set[str]:
 
 def mfa_required_for(u) -> bool:
     """MFA is mandatory for privileged roles in production (SB-003 / AUTH-04)."""
-    if not MFA_REQUIRED_ROLES or not IS_PRODUCTION:
+    if not MFA_ENABLED or not MFA_REQUIRED_ROLES or not IS_PRODUCTION:
         return False
     return bool(_roles_requiring_mfa(u))
 
@@ -660,7 +663,7 @@ def current_user(authorization: Optional[str] = Header(None)):
             raise HTTPException(403, "account_suspended")
     except sqlite3.OperationalError:
         pass  # Admin schema may not have been initialised during an early migration.
-    if IS_PRODUCTION and not data.get("mfa") and mfa_required_for(u):
+    if MFA_ENABLED and IS_PRODUCTION and not data.get("mfa") and mfa_required_for(u):
         if int(u["mfa_enabled"] or 0):
             raise HTTPException(403, "mfa_required")
     payload = dict(u)
@@ -874,7 +877,14 @@ def _smtp_configured() -> bool:
     return bool(os.getenv("SMTP_HOST") and os.getenv("SMTP_FROM"))
 
 
-def _send_email(to: str, subject: str, body: str) -> bool:
+def _email_verification_required() -> bool:
+    """Confirm new addresses by email only when asked to. SMTP alone (used for
+    password reset) does not change sign-up, which verifies automatically."""
+    flag = os.getenv("REQUIRE_EMAIL_VERIFICATION", "false").strip().lower() in {"1", "true", "yes", "on"}
+    return flag and _smtp_configured()
+
+
+def _send_email(to: str, subject: str, body: str, html: Optional[str] = None) -> bool:
     """Send transactional mail. Returns False when no transport is configured."""
     if not _smtp_configured():
         log.warning("SMTP is not configured; transactional mail to %s was not sent", to)
@@ -886,6 +896,8 @@ def _send_email(to: str, subject: str, body: str) -> bool:
     message["To"] = to
     message["Subject"] = subject
     message.set_content(body)
+    if html:
+        message.add_alternative(html, subtype="html")
     try:
         port = int(os.getenv("SMTP_PORT", "587"))
         with smtplib.SMTP(os.environ["SMTP_HOST"], port, timeout=15) as smtp:
@@ -927,19 +939,32 @@ def _issue_password_reset(uid, email: str) -> str:
         (hashlib.sha256(token.encode()).hexdigest(), uid, now, now + 3600))
     base = os.getenv("APP_BASE_URL", "").rstrip("/")
     link = f"{base}/#/reset-password?token={token}" if base else f"reset-password?token={token}"
+    safe_link = link.replace("&", "&amp;").replace('"', "&quot;")
     _send_email(
         email,
         "Reset your TalentForge password",
         "We received a request to reset your TalentForge password.\n\n"
         f"Choose a new password within one hour:\n{link}\n\n"
         "If you did not request this, you can ignore this message. Your password has not changed.",
+        html=(
+            '<div style="font-family:Arial,Helvetica,sans-serif;max-width:520px;margin:0 auto;padding:24px;color:#1f3631">'
+            '<h2 style="margin:0 0 12px">Reset your TalentForge password</h2>'
+            "<p>We received a request to reset the password for your TalentForge account.</p>"
+            f'<p style="margin:24px 0"><a href="{safe_link}" style="background:#1f7a66;color:#ffffff;'
+            'padding:12px 22px;border-radius:8px;text-decoration:none;font-weight:bold">Choose a new password</a></p>'
+            "<p>This link works once and expires in one hour.</p>"
+            '<p style="color:#5b6f69;font-size:13px">If the button does not work, copy this address into your browser:<br>'
+            f'<span style="word-break:break-all">{safe_link}</span></p>'
+            '<p style="color:#5b6f69;font-size:13px">If you did not request this, ignore this email. Your password has not changed.</p>'
+            "</div>"
+        ),
     )
     return token
 
 
 def _registration_result(uid, email: str, role: str) -> dict:
-    """Verify the address when possible, otherwise mark it verified and say so."""
-    if _smtp_configured():
+    """Verify the address when required, otherwise mark it verified and say so."""
+    if _email_verification_required():
         token = _issue_verification(uid, email)
         result = {
             "ok": True,
@@ -949,7 +974,7 @@ def _registration_result(uid, email: str, role: str) -> dict:
         if not IS_PRODUCTION:
             result["verification_token"] = token
         return result
-    # No mail transport: local development, CI and judged demos keep working.
+    # Verification not required: the address is accepted as entered.
     run("UPDATE users SET email_verified=? WHERE id=?", (time.time(), uid))
     result = {
         "ok": True,
@@ -979,7 +1004,7 @@ def register(b: Reg, request: Request):
         audit(None, "register_duplicate_email")
         return {
             "ok": True,
-            "email_verification": "sent" if _smtp_configured() else "auto",
+            "email_verification": "sent" if _email_verification_required() else "auto",
             "message": "If that address can be used, we have emailed next steps. You can also sign in.",
         }
     if not IS_PRODUCTION:
@@ -1061,7 +1086,7 @@ def login(b: Login, request: Request):
     if needs_rehash:
         rehash_password(u["id"], b.password)
     audit(u["id"], "login")
-    if int(u["mfa_enabled"] or 0):
+    if MFA_ENABLED and int(u["mfa_enabled"] or 0):
         return {"mfa_required": True, "challenge": _mfa_challenge(u["id"])}
     token = make_token(u["id"])
     return {"token": token, "email_verified": _is_verified(u)}
@@ -1137,10 +1162,15 @@ def login_google(b: GoogleLogin, request: Request):
             created = True
         u = one("SELECT * FROM users WHERE id=?", (u["id"] if u else uid,))
     audit(u["id"], "login_google")
-    if int(u["mfa_enabled"] or 0):
+    if MFA_ENABLED and int(u["mfa_enabled"] or 0):
         return {"mfa_required": True, "challenge": _mfa_challenge(u["id"])}
     return {"token": make_token(u["id"], create_session(u["id"], request)),
             "email_verified": True, "created": created}
+
+
+def _require_mfa_feature():
+    if not MFA_ENABLED:
+        raise HTTPException(404, "Two-step verification is turned off on this deployment.")
 
 
 @app.post("/api/auth/mfa/verify")
@@ -1160,6 +1190,7 @@ def mfa_verify(b: MfaChallenge, request: Request):
 @app.post("/api/auth/mfa/enroll")
 def mfa_enroll(b: Login, request: Request):
     """Start MFA enrolment. Requires the password, so it is safe before sign-in."""
+    _require_mfa_feature()
     email = b.email.strip().lower()
     key = f"mfa-enroll:ip:{_client_ip(request)}"
     throttle_check(key)
@@ -1183,6 +1214,7 @@ def mfa_enroll(b: Login, request: Request):
 
 @app.post("/api/auth/mfa/activate")
 def mfa_activate(b: MfaChallenge, request: Request):
+    _require_mfa_feature()
     data = _read_challenge(b.challenge)
     u = one("SELECT * FROM users WHERE id=?", (data["uid"],))
     if not u or not _check_mfa_code(dict(u), b.code):
@@ -1215,7 +1247,8 @@ def mfa_status(u=Depends(current_user)):
     return {
         "email": u["email"],
         "has_password": _has_password(u),
-        "enabled": bool(int(u["mfa_enabled"] or 0)),
+        "available": MFA_ENABLED,
+        "enabled": MFA_ENABLED and bool(int(u["mfa_enabled"] or 0)),
         "required": mfa_required_for(u),
         "roles": sorted(_user_roles(u["id"])),
         "recovery_codes_remaining": len(json.loads(u["mfa_recovery"] or "[]")) if u["mfa_recovery"] else 0,
@@ -1270,7 +1303,7 @@ def resend_verification(u=Depends(current_user)):
         return {"ok": True, "verified": True}
     token = _issue_verification(u["id"], u["email"])
     audit(u["id"], "verification_resent")
-    return {"ok": True, "email_verification": "sent" if _smtp_configured() else "auto",
+    return {"ok": True, "email_verification": "sent" if _email_verification_required() else "auto",
             **({} if IS_PRODUCTION else {"verification_token": token})}
 
 

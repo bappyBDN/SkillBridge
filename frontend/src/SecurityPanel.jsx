@@ -141,6 +141,7 @@ export default function SecurityPanel({ S, email }) {
 
       {status && <PasswordCard hasPassword={status.has_password !== false} onSaved={load} />}
 
+      {status?.available !== false && (
       <div className="card">
         <div className="sec-row">
           <div>
@@ -255,6 +256,7 @@ export default function SecurityPanel({ S, email }) {
           </form>
         )}
       </div>
+      )}
 
       <div className="card">
         <div className="sec-row">
