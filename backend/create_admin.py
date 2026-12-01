@@ -10,6 +10,9 @@ Non-interactive (CI / provisioning):
     python create_admin.py --email you@example.com --name "Your Name" --password '...'
 
     python create_admin.py --email you@example.com --name "Your Name" --promote
+
+Recover an existing admin (reset password, optionally drop a lost authenticator):
+    python create_admin.py --email you@example.com --password '...' [--disable-mfa]
 """
 import getpass
 import os
@@ -58,6 +61,12 @@ def main():
     if existing:
         if promote or (password is not None):
             user_id = existing["id"]
+            if password is not None:
+                if len(password) < 8:
+                    raise SystemExit("Use a password with at least 8 characters.")
+                # Reset the password on the existing account (account recovery).
+                run("UPDATE users SET pw_hash=?, salt=NULL WHERE id=?", (hash_pw(password), user_id))
+                print("Password reset for the existing account.")
         else:
             print(f"Found existing account: {existing['name']} ({email})")
             confirm = input("Promote this account to Super Admin? Type PROMOTE: ").strip()
@@ -83,6 +92,15 @@ def main():
             "INSERT INTO users(email,name,salt,pw_hash,created) VALUES (?,?,?,?,?)",
             (email, name, salt, hash_pw(password, salt), time.time()),
         )
+
+    # The operator chose this address, so treat it as verified.
+    run("UPDATE users SET email_verified=COALESCE(email_verified, ?) WHERE id=?", (time.time(), user_id))
+    if "--disable-mfa" in sys.argv:
+        # Recovery when the authenticator app is lost; re-enrol from Security settings.
+        run("UPDATE users SET mfa_enabled=0, mfa_secret=NULL, mfa_recovery=NULL WHERE id=?", (user_id,))
+        print("Two-factor authentication disabled for this account.")
+    # Clear sign-in lockouts left by earlier failed attempts.
+    run("DELETE FROM auth_throttle WHERE key=?", (f"login:email:{email}",))
 
     run(
         """INSERT INTO user_roles(user_id,role) VALUES (?, 'admin')

@@ -1114,12 +1114,10 @@ def login_google(b: GoogleLogin, request: Request):
     if not u:
         u = one("SELECT * FROM users WHERE email=?", (email,))
         if u:
-            # Link Google to the existing account. If the address was never
-            # verified, whoever set its password may not own the mailbox, so
-            # that password and its sessions stop working (pre-hijack defence).
-            if not _is_verified(u):
-                run("UPDATE users SET pw_hash='', salt=NULL WHERE id=?", (u["id"],))
-                revoke_all_sessions(u["id"])
+            # Link Google to the existing account. Google has proven the mailbox,
+            # so the address becomes verified. The existing password is never
+            # touched: accounts provisioned out of band (create_admin.py, seeds)
+            # are unverified but legitimate, and must keep password sign-in.
             run("UPDATE users SET google_sub=?, email_verified=COALESCE(email_verified, ?) WHERE id=?",
                 (sub, now, u["id"]))
             audit(u["id"], "google_linked")

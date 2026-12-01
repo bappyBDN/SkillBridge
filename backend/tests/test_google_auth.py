@@ -99,17 +99,20 @@ def test_links_existing_verified_account_and_keeps_password(monkeypatch):
     assert client.post("/api/auth/login", json={"email": email, "password": PASSWORD}).status_code == 200
 
 
-def test_linking_unverified_account_disables_squatters_password_and_sessions(monkeypatch):
+def test_linking_unverified_account_keeps_password_and_verifies_email(monkeypatch):
+    # Admins created by create_admin.py have no email_verified timestamp; a
+    # Google sign-in must never lock them out of password sign-in.
     email = uuid.uuid4().hex + "@example.com"
-    client.post("/api/auth/register", json={"email": email, "name": "Squatter", "password": PASSWORD})
+    client.post("/api/auth/register", json={"email": email, "name": "Provisioned Admin", "password": PASSWORD})
     main.run("UPDATE users SET email_verified=NULL WHERE email=?", (email,))
-    squatter = client.post("/api/auth/login", json={"email": email, "password": PASSWORD}).json()["token"]
+    existing = client.post("/api/auth/login", json={"email": email, "password": PASSWORD}).json()["token"]
     google(monkeypatch, claims_for(email))
     r = sign_in()
     assert r.status_code == 200
-    assert me(squatter).status_code == 401
-    assert client.post("/api/auth/login", json={"email": email, "password": PASSWORD}).status_code == 401
+    assert me(existing).status_code == 200
     assert me(r.json()["token"]).status_code == 200
+    assert client.post("/api/auth/login", json={"email": email, "password": PASSWORD}).status_code == 200
+    assert main.one("SELECT email_verified FROM users WHERE email=?", (email,))["email_verified"]
 
 
 def test_mfa_still_required_for_google_sign_in(monkeypatch):
