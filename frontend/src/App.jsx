@@ -941,8 +941,8 @@ function Landing({ onAuthed }) {
             </div>
             <div>
               <b>{H.footLegal}</b>
-              <a href="#legal">{H.footPrivacy}</a>
-              <a href="#legal">{H.footTerms}</a>
+              <a href="/privacy.html">{H.footPrivacy}</a>
+              <a href="/terms.html">{H.footTerms}</a>
             </div>
           </div>
         </div>
