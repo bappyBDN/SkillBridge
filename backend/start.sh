@@ -48,14 +48,32 @@ seed_question_bank() {
   echo "[start] GraphRAG question seed completed."
 }
 
-if [ "${SEED_QUESTION_BANK_ON_BOOT:-true}" = "true" ]; then
-  seed_question_bank
-elif question_bank_empty; then
-  echo "[start] active question bank is empty; seeding once."
-  seed_question_bank
-else
-  echo "[start] question bank already populated; seed skipped (SEED_QUESTION_BANK_ON_BOOT=false)."
-fi
+run_question_bank_seed() {
+  if [ "${SEED_QUESTION_BANK_ON_BOOT:-true}" = "true" ]; then
+    seed_question_bank
+  elif question_bank_empty; then
+    echo "[start] active question bank is empty; seeding once."
+    seed_question_bank
+  else
+    echo "[start] question bank already populated; seed skipped (SEED_QUESTION_BANK_ON_BOOT=false)."
+  fi
+}
+
+# Wait until this container's own API answers /api/health (liveness, no DB).
+wait_for_api() {
+  python - "$1" <<'PY'
+import sys, time, urllib.request
+url = "http://127.0.0.1:%s/api/health" % sys.argv[1]
+deadline = time.time() + 900
+while time.time() < deadline:
+    try:
+        urllib.request.urlopen(url, timeout=3)
+        sys.exit(0)
+    except Exception:
+        time.sleep(2)
+sys.exit(1)
+PY
+}
 
 PORT="${PORT:-8000}"
 # Each worker is a separate process with its own DB pool and its own copy of the
@@ -66,6 +84,23 @@ WORKERS="${WEB_CONCURRENCY:-1}"
 # through a trusted proxy (Render's router, the compose nginx). The app's
 # IP-based controls use TRUSTED_PROXY_HOPS, not this setting.
 FORWARDED_ALLOW_IPS="${FORWARDED_ALLOW_IPS:-127.0.0.1}"
+
+# The seed runs AFTER the server is listening, never before it. Each seed step
+# imports main (schema checks: hundreds of statements), which against a remote
+# database (e.g. Neon in another region) takes minutes and kept the port closed
+# until platform startup probes gave up (Cloud Run: "Container failed to become
+# healthy"). SEED_QUESTION_BANK_BLOCKING=true restores the old order.
+if [ "${SEED_QUESTION_BANK_BLOCKING:-false}" = "true" ]; then
+  run_question_bank_seed
+else
+  (
+    if wait_for_api "$PORT"; then
+      run_question_bank_seed
+    else
+      echo "[start] API did not become healthy; question bank seed skipped."
+    fi
+  ) &
+fi
 
 echo "[start] starting uvicorn on 0.0.0.0:${PORT} (workers=${WORKERS})"
 exec uvicorn serve:app --host 0.0.0.0 --port "${PORT}" --workers "${WORKERS}" \
