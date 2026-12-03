@@ -50,3 +50,63 @@ test("reset form blocks mismatched passwords before calling the API", async ({ p
   expect(resetCalls).toBe(0);
   expect(errors).toEqual([]);
 });
+
+// Two-step sign-in (MFA) and email verification are not part of the product
+// (user decision): account settings show password and sessions only.
+async function candidateSettings(page, user) {
+  const errors = [];
+  const calls = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.addInitScript(() => {
+    localStorage.setItem("sb_token", "account-test-token");
+    localStorage.setItem("sb_lang", "en");
+    window.requestIdleCallback = () => 0;
+    window.cancelIdleCallback = () => {};
+  });
+  await page.route("**/api/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname.replace(/^\/api/, "");
+    let body = null;
+    try { body = request.postDataJSON(); } catch { body = null; }
+    calls.push({ path, method: request.method(), body });
+    const ok = (json, status = 200) => route.fulfill({ json, status });
+    if (path === "/enterprise/me") return ok({ role: "candidate", user });
+    if (path === "/state") return ok({ user, consented: true, from_profile: true, has_cv: true, confirmed: [], passports: [], attempts: [] });
+    if (path === "/candidate/profile/status") return ok({ status: "confirmed" });
+    if (path === "/auth/change-password") return ok({ ok: true });
+    if (path.startsWith("/auth/mfa")) return ok({ detail: "mfa_removed" }, 404);
+    return ok({ items: [] });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).filter({ visible: true }).first().click();
+  await expect(page.getByRole("heading", { name: "Account & privacy", exact: true })).toBeVisible();
+  return { errors, calls };
+}
+
+test("account settings have no two-step sign-in or email-verification prompts", async ({ page }) => {
+  const { errors, calls } = await candidateSettings(page, { name: "Sadia Rahman", email: "sadia@example.test", has_password: true });
+  await expect(page.getByText(/two-step|two-factor|TOTP|authenticator|recovery code/i)).toHaveCount(0);
+  await expect(page.getByText(/verify your email|email not verified|verification email/i)).toHaveCount(0);
+  await page.getByLabel("Current password", { exact: true }).fill("Str0ng-Passw0rd-2026");
+  await page.getByLabel("New password", { exact: true }).fill("N3w-Str0ng-Passw0rd-2027");
+  await page.getByLabel("Confirm new password", { exact: true }).fill("N3w-Str0ng-Passw0rd-2027");
+  await page.getByRole("button", { name: "Save password" }).click();
+  await expect(page.getByText("Password updated. Other signed-in devices were signed out.")).toBeVisible();
+  expect(calls.some((call) => call.path.startsWith("/auth/mfa"))).toBe(false);
+  expect(errors).toEqual([]);
+});
+
+test("Google-only accounts set a first password without a current password", async ({ page }) => {
+  const { errors, calls } = await candidateSettings(page, { name: "Sadia Rahman", email: "sadia@example.test", has_password: false });
+  await expect(page.getByText("Set a password", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Current password", { exact: true })).toHaveCount(0);
+  await page.getByLabel("New password", { exact: true }).fill("N3w-Str0ng-Passw0rd-2027");
+  await page.getByLabel("Confirm new password", { exact: true }).fill("Different-Passw0rd-2027");
+  await expect(page.getByLabel("Confirm new password", { exact: true })).toHaveAttribute("aria-invalid", "true");
+  await page.getByLabel("Confirm new password", { exact: true }).fill("N3w-Str0ng-Passw0rd-2027");
+  await page.getByRole("button", { name: "Save password" }).click();
+  await expect.poll(() => calls.find((call) => call.path === "/auth/change-password")?.body)
+    .toEqual({ current_password: "", new_password: "N3w-Str0ng-Passw0rd-2027" });
+  expect(calls.some((call) => call.path.startsWith("/auth/mfa"))).toBe(false);
+  expect(errors).toEqual([]);
+});

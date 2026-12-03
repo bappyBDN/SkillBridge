@@ -91,7 +91,18 @@ def _rate_limit() -> int:
 
 
 def _check_rate(key: str) -> None:
-    """Simple in-process sliding window (per token / per stdio user)."""
+    """Per token / per stdio user limit (NFR-09).
+
+    Uses the shared database-backed fixed-window limiter (``main.rate_limit``)
+    so the limit holds across workers and instances. Falls back to the
+    in-process sliding window only if the database limiter is unavailable.
+    """
+    try:
+        _main().rate_limit("mcp:" + key, _rate_limit(), int(_RATE_WINDOW_SECONDS))
+        return
+    except Exception as exc:
+        if getattr(exc, "status_code", None) == 429:
+            raise ValueError("rate_limited") from exc
     now = time.monotonic()
     with _rate_lock:
         hits = [t for t in _rate_hits.get(key, []) if now - t < _RATE_WINDOW_SECONDS]

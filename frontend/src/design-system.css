@@ -297,7 +297,7 @@ body { font-family: var(--ds-font-sans); color: var(--ds-text); background: var(
   font-size: var(--ds-text-sm); font-weight: var(--ds-weight-medium); box-shadow: var(--ds-shadow-xs); text-decoration: none; white-space: nowrap;
 }
 :is(.candidate-shell, .cr-app, .ad-app, .cr-onboard, .skill-credential, .wrap) :is(.btn.ghost, .cr-outline-btn, .ad-refresh, .ad-modal-actions > button:not(.ad-modal-confirm), .ad-pager button, .ad-mini-btn):hover:not(:disabled),
-.btn.ghost:hover:not(:disabled) { background: var(--ds-n-50); border-color: var(--ds-n-400); color: var(--ds-text); }
+.btn.ghost:hover:not(:disabled) { background: var(--ds-n-50); border-color: var(--ds-border-control-hover); color: var(--ds-text); }
 /* Ghost / text */
 :is(.cr-text-btn, .link, .welcome-link) { min-height: 32px; font-size: var(--ds-text-sm); font-weight: var(--ds-weight-medium); color: var(--ds-accent-text); background: none; border: 0; }
 .cr-text-btn:hover:not(:disabled), .link:hover { color: var(--ds-brand-800); text-decoration: underline; text-underline-offset: 3px; }
@@ -329,7 +329,7 @@ body { font-family: var(--ds-font-sans); color: var(--ds-text); background: var(
   transition: border-color var(--ds-duration-fast) var(--ds-ease), box-shadow var(--ds-duration-fast) var(--ds-ease);
 }
 :is(.candidate-shell, .cr-app, .ad-app, .cr-onboard, .wrap, .sb-auth) textarea { min-height: 88px; }
-:is(.candidate-shell, .cr-app, .ad-app, .cr-onboard, .wrap, .sb-auth) :is(input, select, textarea):hover:not(:disabled):not(:focus) { border-color: var(--ds-n-400); }
+:is(.candidate-shell, .cr-app, .ad-app, .cr-onboard, .wrap, .sb-auth) :is(input, select, textarea):hover:not(:disabled):not(:focus) { border-color: var(--ds-border-control-hover); }
 :is(.candidate-shell, .cr-app, .ad-app, .cr-onboard, .wrap, .sb-auth) :is(input:not([type=checkbox]):not([type=radio]):not([type=file]), select, textarea):focus {
   border-color: var(--ds-brand-500); box-shadow: 0 0 0 3px var(--ds-brand-100); outline: none;
 }
@@ -596,3 +596,53 @@ p.err { padding: var(--ds-space-2) var(--ds-space-3); border: 1px solid var(--ds
 /* Status pills are inline-block so ::first-letter can sentence-case raw status values. */
 :is(.ad-pill, .cr-status, .cr-stage, .status-pill) { display: inline-block; line-height: 18px; }
 :is(.ad-pill, .cr-status, .cr-stage, .status-pill)::first-letter { text-transform: uppercase; }
+
+/* ---- 23. Non-text contrast for form controls (A11Y-04, WCAG 1.4.11) ------
+   Legacy stylesheets give inputs near-white borders (#e1e9e7 is 1.23:1).
+   This rule outranks them (specificity 0,6,3) and sets only the colour, so
+   borderless controls (search fields, editor chrome) stay borderless and the
+   focus ring from each component still applies. */
+html body :is(input:not([type=checkbox]):not([type=radio]):not([type=file]):not([type=range]):not([type=color]):not([type=hidden]), select, textarea):not(:focus):not(:disabled):not([aria-invalid="true"]) {
+  border-color: var(--ds-border-control);
+}
+html body :is(input:not([type=checkbox]):not([type=radio]):not([type=file]):not([type=range]):not([type=color]):not([type=hidden]), select, textarea):hover:not(:focus):not(:disabled):not([aria-invalid="true"]) {
+  border-color: var(--ds-border-control-hover);
+}
+html body :is(input[type=checkbox], input[type=radio]) { accent-color: var(--ds-brand-600); }
+
+/* ---- 24. Bangla typography (UI-09) ---------------------------------------
+   Latin tracking breaks Bengali conjuncts and matras, and Bengali glyphs need
+   more vertical room than Latin text. */
+:lang(bn):not(code):not(kbd):not(pre):not(.mono) { letter-spacing: normal !important; }
+html:lang(bn) body { line-height: 1.65; }
+:lang(bn) :is(p, li, dd, td, label, small, .muted, .note) { line-height: 1.65; }
+:lang(bn) :is(h1, h2, h3, h4) { line-height: 1.35; }
+:lang(bn) :is(button, .btn, .status-pill, .ad-pill, .cr-status, .chip) { line-height: 1.45; }
+
+/* ---- 25. Touch devices (BRW-18) ------------------------------------------
+   iOS zooms into inputs under 16px, and touch targets need about 44px.
+   Inline text buttons are exempt (WCAG 2.5.8 inline exception). The live exam
+   room keeps its own compact layout (exams require a desktop device). */
+@media (pointer: coarse) {
+  :root { --ds-control-sm: 44px; --ds-control-md: 44px; }
+  html body:not(.exam-live) :is(input:not([type=checkbox]):not([type=radio]):not([type=file]):not([type=range]):not([type=color]):not([type=hidden]), select, textarea) {
+    font-size: 16px;
+  }
+  html body:not(.exam-live) :is(button, .btn, a.btn, [role="button"], [role="option"], [role="tab"], select, input:not([type=checkbox]):not([type=radio]):not([type=file]):not([type=range]):not([type=color]):not([type=hidden])):not(.link):not(.cr-text-btn):not(.text-danger):not(.sb-inline-btn) {
+    min-height: 44px;
+  }
+  html body:not(.exam-live) :is(.cr-icon-btn, .tf-icon-btn, .ad-bell-btn, .sb-bell-btn, .ws-search-trigger, .ws-command-input button, .cr-toast button, .cr-error-banner button, .ws-mobile-brand, [aria-label][class*="close"]) {
+    min-width: 44px;
+  }
+  html body:not(.exam-live) :is(.text-danger, .cr-text-btn, .link) { min-height: 24px; padding-block: 4px; }
+  html body:not(.exam-live) :is(input[type=checkbox], input[type=radio]) { width: 22px; height: 22px; }
+}
+
+/* ---- 26. Small component additions -------------------------------------- */
+fieldset.preference-options { border: 0; padding: 0; margin-inline: 0; min-width: 0; }
+.profile-unsaved { color: var(--ds-warning-text, #8a5a00); font-weight: var(--ds-weight-semibold); }
+/* WorkspaceSearch results are listbox options (A11Y-07), not buttons. */
+.ws-command-results [role="listbox"] { display: grid; gap: 2px; }
+.ws-command-option { display: flex; align-items: center; gap: 12px; padding: 12px; width: 100%; border-radius: var(--ds-radius-md); color: var(--ds-text-secondary); cursor: pointer; font: var(--ds-weight-medium) var(--ds-text-base) var(--ds-font-sans); }
+.ws-command-option svg:last-child { margin-left: auto; }
+.ws-command-option.is-selected, .ws-command-option:hover { background: var(--ds-brand-50); color: var(--ds-brand-700); }

@@ -34,7 +34,7 @@ if not os.getenv("DB_PATH") and not os.getenv("DATABASE_URL") and os.getenv("SKI
     except ImportError:
         pass
 
-from main import hash_pw, one, run
+from main import email_fingerprint, hash_pw, one, run
 from enterprise import ensure_admin_console_schema
 
 
@@ -96,11 +96,14 @@ def main():
     # The operator chose this address, so treat it as verified.
     run("UPDATE users SET email_verified=COALESCE(email_verified, ?) WHERE id=?", (time.time(), user_id))
     if "--disable-mfa" in sys.argv:
-        # Recovery when the authenticator app is lost; re-enrol from Security settings.
+        # Two-step verification is permanently off platform-wide; this only
+        # clears stale columns left from when it existed.
         run("UPDATE users SET mfa_enabled=0, mfa_secret=NULL, mfa_recovery=NULL WHERE id=?", (user_id,))
-        print("Two-factor authentication disabled for this account.")
-    # Clear sign-in lockouts left by earlier failed attempts.
-    run("DELETE FROM auth_throttle WHERE key=?", (f"login:email:{email}",))
+        print("Cleared any stored two-step verification data for this account.")
+    # Clear sign-in lockouts left by earlier failed attempts: the legacy
+    # per-email key and every per-(email, IP) key (SEC-17).
+    run("DELETE FROM auth_throttle WHERE key=? OR key LIKE ?",
+        (f"login:email:{email}", f"login:email-ip:{email_fingerprint(email)}:%"))
 
     run(
         """INSERT INTO user_roles(user_id,role) VALUES (?, 'admin')

@@ -6,8 +6,11 @@ import {
   SILENCE_MS,
   reduce,
 } from "../src/interviewMachine.js";
+import { readFile } from "node:fs/promises";
 import {
   analysisDelayMs,
+  bindProctorListeners,
+  clipboardHandlers,
   isGazeSuppressed,
   proctorOverlay,
 } from "../src/proctorLogic.js";
@@ -125,4 +128,80 @@ test("proctor overlay appears for fullscreen exit, camera loss, strict share and
   assert.equal(proctorOverlay({
     level: "strict", fullscreenActive: true, cameraLive: true, shareLive: true,
   }), null);
+});
+
+// ---------------------------------------------------------------- FUNC-02
+
+function fakeTarget() {
+  const listeners = [];
+  return {
+    listeners,
+    addEventListener(type, handler, capture) {
+      listeners.push({ type, handler, capture: Boolean(capture) });
+    },
+    removeEventListener(type, handler, capture) {
+      const index = listeners.findIndex((item) => item.type === type
+        && item.handler === handler && item.capture === Boolean(capture));
+      if (index >= 0) listeners.splice(index, 1);
+    },
+  };
+}
+
+test("proctor listeners are removed by the same reference (no leak)", () => {
+  const doc = fakeTarget();
+  const win = fakeTarget();
+  const reported = [];
+  const report = (type) => reported.push(type);
+  const handlers = {
+    fullscreen() {}, visibility() {}, blur() {}, focus() {}, keydown() {}, pagehide() {},
+    ...clipboardHandlers(report),
+  };
+  const unbind = bindProctorListeners(doc, win, handlers);
+  assert.deepEqual(doc.listeners.map((item) => item.type).sort(),
+    ["contextmenu", "copy", "cut", "fullscreenchange", "keydown", "paste", "visibilitychange"]);
+  assert.deepEqual(win.listeners.map((item) => item.type).sort(), ["blur", "focus", "pagehide"]);
+  assert.ok(doc.listeners.find((item) => item.type === "copy").capture, "clipboard uses capture");
+
+  // The registered clipboard handlers report the right event types.
+  doc.listeners.find((item) => item.type === "copy").handler();
+  doc.listeners.find((item) => item.type === "contextmenu").handler();
+  assert.deepEqual(reported, ["copy", "context_menu"]);
+
+  unbind();
+  assert.equal(doc.listeners.length, 0, "every document listener is removed");
+  assert.equal(win.listeners.length, 0, "every window listener is removed");
+  unbind(); // idempotent
+});
+
+test("re-running the proctor effect never accumulates listeners", () => {
+  const doc = fakeTarget();
+  const win = fakeTarget();
+  const report = () => {};
+  for (let run = 0; run < 5; run += 1) {
+    const unbind = bindProctorListeners(doc, win, { ...clipboardHandlers(report), blur() {} });
+    assert.equal(doc.listeners.length, 4);
+    assert.equal(win.listeners.length, 1);
+    unbind();
+  }
+  assert.equal(doc.listeners.length + win.listeners.length, 0);
+});
+
+test("useProctor binds through bindProctorListeners, reports leaving on pagehide, no leave prompt", async () => {
+  const source = await readFile(new URL("../src/useProctor.js", import.meta.url), "utf8");
+  assert.ok(/bindProctorListeners\(document, window/.test(source));
+  assert.ok(!/addEventListener\(\s*["']beforeunload/.test(source), "no beforeunload listener in useProctor");
+  assert.ok(/pagehide/.test(source) && /keepalive:\s*true/.test(source), "pagehide + keepalive report");
+  assert.ok(!/log\(["']copy["']\)/.test(source), "no per-call handler factories");
+});
+
+test("a proctor overlay holds the READY hand-over (no auto recording)", () => {
+  let state = reduce(
+    { ...requireState(), phase: PHASES.IDLE },
+    { type: "question_loaded", question: QUESTION, now: T0 },
+  );
+  state = reduce(state, { type: "tts_end", now: T0 });
+  assert.equal(state.phase, PHASES.READY);
+  const held = reduce(state, { type: "tick", now: T0 + 30000, blocked: true });
+  assert.equal(held.phase, PHASES.READY);
+  assert.equal(reduce(held, { type: "tick", now: T0 + 90000, blocked: true }).phase, PHASES.READY);
 });

@@ -301,3 +301,40 @@ test("flat honesty_status / publication_stage fields from /api/state are recogni
   assert.equal(hasAssessmentNotification(attempt({ honesty_status: "rejected", honesty_reason: "x" })), true);
   assert.equal(isHonestyRejected(attempt({ honesty_status: "approved" })), false);
 });
+
+/* ---------- unsaved-changes guard (FUNC-12) ---------- */
+import { confirmDiscardUnsaved, hasUnsavedChanges, setUnsavedChanges } from "../src/unsavedChanges.js";
+
+test("navigation is only questioned while an editor has unsaved changes", () => {
+  const previousWindow = globalThis.window;
+  const listeners = new Map();
+  let asked = 0;
+  let answer = false;
+  globalThis.window = {
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    removeEventListener: (type) => listeners.delete(type),
+    confirm: () => { asked += 1; return answer; },
+  };
+  try {
+    assert.equal(hasUnsavedChanges(), false);
+    assert.equal(confirmDiscardUnsaved("leave?"), true);
+    assert.equal(asked, 0);
+
+    setUnsavedChanges("profile", true);
+    assert.equal(hasUnsavedChanges(), true);
+    assert.ok(listeners.has("beforeunload"), "reloads and tab closes are guarded");
+    assert.equal(confirmDiscardUnsaved("leave?"), false);
+    assert.equal(hasUnsavedChanges(), true, "cancelling keeps the edits");
+
+    answer = true;
+    assert.equal(confirmDiscardUnsaved("leave?"), true);
+    assert.equal(hasUnsavedChanges(), false, "discarding clears every flag");
+    assert.equal(listeners.has("beforeunload"), false);
+
+    setUnsavedChanges("profile", true);
+    setUnsavedChanges("profile", false);
+    assert.equal(hasUnsavedChanges(), false, "saving clears the flag");
+  } finally {
+    globalThis.window = previousWindow;
+  }
+});

@@ -1,0 +1,101 @@
+name: backup
+# Nightly logical backup of the production PostgreSQL database (NFR-18).
+# Restore checklist and retention policy: docs/OPERATIONS.md section 5.
+#
+# Repository secrets (Settings -> Secrets and variables -> Actions):
+#   BACKUP_DATABASE_URL            read-only connection string (falls back to DATABASE_URL)
+#   BACKUP_ENCRYPTION_PASSPHRASE   required; dumps contain PII and are never stored unencrypted
+#   BACKUP_S3_BUCKET               optional; when set the encrypted dump goes to S3/R2
+#   BACKUP_S3_ACCESS_KEY_ID        \
+#   BACKUP_S3_SECRET_ACCESS_KEY     > required with BACKUP_S3_BUCKET
+#   BACKUP_S3_ENDPOINT_URL         optional (Cloudflare R2, MinIO, ...)
+#   BACKUP_S3_REGION               optional (default auto)
+# Without a database URL or passphrase the job skips cleanly (forks, new repos).
+# Without S3 secrets the encrypted dump is kept as a 14-day workflow artifact.
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backup
+  cancel-in-progress: false
+
+jobs:
+  pg-dump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      DB_URL: ${{ secrets.BACKUP_DATABASE_URL || secrets.DATABASE_URL }}
+      PASSPHRASE: ${{ secrets.BACKUP_ENCRYPTION_PASSPHRASE }}
+      S3_BUCKET: ${{ secrets.BACKUP_S3_BUCKET }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.BACKUP_S3_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.BACKUP_S3_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: ${{ secrets.BACKUP_S3_REGION || 'auto' }}
+      S3_ENDPOINT_URL: ${{ secrets.BACKUP_S3_ENDPOINT_URL }}
+      # pg_dump must be at least the server's major version (Neon runs 16/17).
+      PG_CLIENT_IMAGE: postgres:17.7-alpine
+    steps:
+      - name: Check configuration
+        id: cfg
+        run: |
+          if [ -z "$DB_URL" ]; then
+            echo "::notice::No BACKUP_DATABASE_URL/DATABASE_URL secret; backup skipped."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          elif [ -z "$PASSPHRASE" ]; then
+            echo "::warning::BACKUP_ENCRYPTION_PASSPHRASE is not set; refusing to store an unencrypted dump. Backup skipped."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -n "$S3_BUCKET" ] && [ -n "$AWS_ACCESS_KEY_ID" ] && [ -n "$AWS_SECRET_ACCESS_KEY" ]; then
+            echo "s3=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "s3=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "stamp=$(date -u +%Y%m%dT%H%MZ)" >> "$GITHUB_OUTPUT"
+
+      - name: pg_dump (custom format)
+        if: steps.cfg.outputs.enabled == 'true'
+        run: |
+          mkdir -p backup
+          docker run --rm -e DB_URL -v "$PWD/backup:/backup" "$PG_CLIENT_IMAGE" \
+            sh -c 'pg_dump "$DB_URL" --format=custom --no-owner --no-privileges --file /backup/skillbridge.dump'
+          # A dump that pg_restore cannot list is not a backup.
+          docker run --rm -v "$PWD/backup:/backup" "$PG_CLIENT_IMAGE" \
+            pg_restore --list /backup/skillbridge.dump > backup/toc.txt
+          echo "tables in dump: $(grep -c ' TABLE ' backup/toc.txt || true)"
+          ls -l backup
+
+      - name: Encrypt
+        if: steps.cfg.outputs.enabled == 'true'
+        run: |
+          name="skillbridge-${{ steps.cfg.outputs.stamp }}.dump.gpg"
+          gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+            --symmetric --cipher-algo AES256 --output "backup/$name" backup/skillbridge.dump <<< "$PASSPHRASE"
+          rm -f backup/skillbridge.dump
+          sha256sum "backup/$name" > "backup/$name.sha256"
+          echo "BACKUP_FILE=$name" >> "$GITHUB_ENV"
+
+      - name: Upload to S3-compatible storage
+        if: steps.cfg.outputs.enabled == 'true' && steps.cfg.outputs.s3 == 'true'
+        run: |
+          endpoint=""
+          if [ -n "$S3_ENDPOINT_URL" ]; then endpoint="--endpoint-url $S3_ENDPOINT_URL"; fi
+          aws s3 cp $endpoint "backup/$BACKUP_FILE" "s3://$S3_BUCKET/skillbridge/daily/$BACKUP_FILE"
+          aws s3 cp $endpoint "backup/$BACKUP_FILE.sha256" "s3://$S3_BUCKET/skillbridge/daily/$BACKUP_FILE.sha256"
+          echo "Uploaded s3://$S3_BUCKET/skillbridge/daily/$BACKUP_FILE (configure a bucket lifecycle rule: 14 daily / 8 weekly)."
+
+      - name: Keep as workflow artifact (no S3 configured)
+        if: steps.cfg.outputs.enabled == 'true' && steps.cfg.outputs.s3 != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: skillbridge-db-${{ steps.cfg.outputs.stamp }}
+          path: |
+            backup/*.gpg
+            backup/*.sha256
+          retention-days: 14
+          if-no-files-found: error

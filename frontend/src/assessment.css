@@ -1,4 +1,4 @@
-.assessment-status { padding: 22px 24px; margin: 18px 0; border: 1px solid #d9e5e4; border-radius: 15px; background: #f8fbfa; color: #234638; font: 13px/1.7 Inter, "Segoe UI", sans-serif; }
+.assessment-status { padding: 22px 24px; margin: 18px 0; border: 1px solid #d9e5e4; border-radius: 15px; background: #f8fbfa; color: #234638; font: 13px/1.7 Inter, "Noto Sans Bengali", "Segoe UI", sans-serif; }
 .assessment-status.is-ready { background: #edf8f2; border-color: #bbddc9; }
 .assessment-status-head { display: flex; justify-content: space-between; align-items: center; gap: 14px; margin-bottom: 10px; }
 .assessment-status-head small { color: #5a7e6b; font-size:12px; letter-spacing: .12em; font-weight: 700; }

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>SkillBridge · Agent console</title>
+  <title>TalentForge · Agent console</title>
   <style>
     :root { --ink:#12263a; --muted:#65738a; --line:#e4e9f2; --green:#0c6558; --green2:#0f7a68; --paper:#f6f8fc; --purple:#6b4df6; }
     * { box-sizing: border-box; }
@@ -48,7 +48,7 @@
 </head>
 <body>
   <header>
-    <h1>SkillBridge · Agent console</h1>
+    <h1>TalentForge · Agent console</h1>
     <p>One orchestrator, three role copilots (candidate · company · admin). Read-only or draft-only:
       every output is advisory and every write is a draft awaiting human approval. Scores are never changed.</p>
     <div class="meta" id="meta"></div>
@@ -127,7 +127,7 @@
     async function load() {
       if (!token) {
         document.getElementById("auth-notice").innerHTML =
-          '<div class="card"><h2>Sign in first</h2><p class="muted">Open the <a href="/">SkillBridge app</a>, sign in, then return to this page. The console uses your existing session token.</p></div>';
+          '<div class="card"><h2>Sign in first</h2><p class="muted">Open the <a href="/">TalentForge app</a>, sign in, then return to this page. The console uses your existing session token.</p></div>';
         return;
       }
       try {

@@ -76,10 +76,15 @@ def review_state(attempt_id, *, attempt=None, academic=_UNSET, honesty=_UNSET, e
              "academic_review" if academic_status != "approved" else
              "honesty_review" if honesty_status != "approved" else "published")
     terminal = stage in TERMINAL_STAGES
+    honesty_value = (honesty["score"] if honesty else
+                     E.honesty_score(result.get("trust_points", 0), result.get("trust_hard_flags", [])))
+    # An administrator-reviewed score is the source of truth; before review the
+    # stored hard flags also apply. Labels: "High" | "Medium" | "Needs review".
+    trust_label = E.honesty_trust_label(honesty_value, None if honesty else result.get("trust_hard_flags"))
     return {"stage": stage, "ready": ready, "academic_status": academic_status,
             "honesty_status": honesty_status, "pending_evaluations": pending,
             "terminal": terminal, "appealable": stage in APPEALABLE_STAGES,
-            "honesty": {"score": honesty["score"] if honesty else E.honesty_score(result.get("trust_points", 0), result.get("trust_hard_flags", [])),
+            "honesty": {"score": honesty_value, "trust_label": trust_label,
                         "status": honesty_status, "reviewed_at": honesty["reviewed_at"] if honesty else None,
                         "reason": (honesty["reason"] if honesty and honesty_status == "rejected" else None),
                         "advisory": True},

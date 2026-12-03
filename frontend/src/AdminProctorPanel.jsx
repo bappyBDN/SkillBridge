@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
+import { staffError } from "./interviewErrors.js";
 
 const TYPE_LABEL = {
   face_absent: "Face not visible",
@@ -28,6 +29,30 @@ const TYPE_LABEL = {
 
 function stamp(value) {
   return value ? new Date(Number(value) * 1000).toLocaleString() : "—";
+}
+
+/** An evidence image that asks for a fresh presigned URL once when it fails. */
+function EvidenceImage({ src, alt, className, retryKey, onExpired }) {
+  const [failed, setFailed] = useState(false);
+  const [failedSrc, setFailedSrc] = useState("");
+  // A new URL (after a refresh) gets a fresh chance to load.
+  const broken = failed && failedSrc === src;
+  if (broken) {
+    return <p className="cr-muted-box">This image could not be loaded. Reload the panel to try again.</p>;
+  }
+  return (
+    <img
+      className={className}
+      src={src}
+      alt={alt}
+      onError={() => {
+        if (!onExpired?.(retryKey)) {
+          setFailed(true);
+          setFailedSrc(src);
+        }
+      }}
+    />
+  );
 }
 
 /**
@@ -62,7 +87,7 @@ export default function AdminProctorPanel({ inviteId, onNotice }) {
       });
       setStatus("ready");
     } catch (e) {
-      setError(e?.message || "The proctoring timeline could not be loaded.");
+      setError(staffError(e, "The proctoring timeline could not be loaded."));
       setStatus("error");
     }
   }, [inviteId]);
@@ -70,6 +95,32 @@ export default function AdminProctorPanel({ inviteId, onNotice }) {
   useEffect(() => {
     load();
   }, [load]);
+
+  // Presigned image URLs expire (about 10 minutes). On the first load error of
+  // an image, fetch the timeline again quietly for fresh URLs; each image is
+  // retried once so a truly missing file cannot loop.
+  const retriedRef = useRef(new Set());
+  const refreshingRef = useRef(null);
+  const refreshUrls = useCallback((retryKey) => {
+    if (retriedRef.current.has(retryKey)) return false;
+    retriedRef.current.add(retryKey);
+    if (!refreshingRef.current) {
+      refreshingRef.current = api(`/admin/interviews/${inviteId}/proctor`)
+        .then((result) => {
+          setData((current) => (current ? {
+            ...current,
+            calibration: result.calibration ?? current.calibration,
+            events: (current.events || []).map((event) => {
+              const fresh = (result.events || []).find((item) => item.event_id === event.event_id);
+              return fresh ? { ...event, shot_url: fresh.shot_url } : event;
+            }),
+          } : result));
+        })
+        .catch(() => {})
+        .finally(() => { refreshingRef.current = null; });
+    }
+    return true;
+  }, [inviteId]);
 
   const review = async (event) => {
     const draft = drafts[event.event_id] || {};
@@ -83,7 +134,7 @@ export default function AdminProctorPanel({ inviteId, onNotice }) {
       onNotice?.("Flag reviewed. The integrity label was recomputed.");
       await load();
     } catch (e) {
-      setError(e?.message || "The flag could not be reviewed.");
+      setError(staffError(e, "The flag could not be reviewed."));
     } finally {
       setBusy("");
     }
@@ -105,7 +156,7 @@ export default function AdminProctorPanel({ inviteId, onNotice }) {
       onNotice?.("Accommodation applied and the candidate was notified.");
       await load();
     } catch (e) {
-      setError(e?.message || "The accommodation could not be applied.");
+      setError(staffError(e, "The accommodation could not be applied."));
     } finally {
       setAccommodationBusy(false);
     }
@@ -160,7 +211,8 @@ export default function AdminProctorPanel({ inviteId, onNotice }) {
             {data.gaze_enabled ? "enabled" : "disabled"}
           </p>
           {data.calibration?.baseline_url ? (
-            <img src={data.calibration.baseline_url} alt="Candidate baseline for human review" />
+            <EvidenceImage src={data.calibration.baseline_url} alt="Candidate baseline for human review"
+                           retryKey="baseline" onExpired={refreshUrls} />
           ) : (
             <p className="cr-muted-box">No baseline photo was captured.</p>
           )}
@@ -253,8 +305,9 @@ export default function AdminProctorPanel({ inviteId, onNotice }) {
                 </p>
               )}
               {event.shot_url && (
-                <img className="ai-proctor-shot" src={event.shot_url}
-                     alt={`Snapshot for ${event.type}`} />
+                <EvidenceImage className="ai-proctor-shot" src={event.shot_url}
+                               alt={`Snapshot for ${event.type}`}
+                               retryKey={`shot:${event.event_id}`} onExpired={refreshUrls} />
               )}
               {event.appeal_text && (
                 <div className="ai-proctor-appeal">

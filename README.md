@@ -64,7 +64,7 @@ python create_admin.py
 
 Enter your own email and a unique password of at least 8 characters when prompted. Do not put the password in source code or commit it. Then sign in from the Vercel site; the Admin Console is shown for the provisioned admin account.
 
-> 🔐 Two-step verification is off by default (`MFA_ENABLED=false`): admins, company owners and candidates sign in with email and password or Google. Set `MFA_ENABLED=true` to require authenticator codes for the roles in `MFA_REQUIRED_ROLES` on production; privileged endpoints then return `mfa_enrollment_required` until it is set up. The **Security** screen lists active sessions and can revoke any of them.
+> 🔐 Two-step verification and email verification are permanently disabled (product decision): admins, company owners and candidates sign in with email and password or Google, and every account is treated as verified. The **Security** screen lists active sessions and can revoke any of them.
 
 > ✅ `SEED_DEMO` is `false` in `render.yaml` and both seeders refuse to run when `ENV=production`. Demo credentials are generated per deployment and are never committed (SB-006).
 
@@ -73,8 +73,9 @@ Enter your own email and a unique password of at least 8 characters when prompte
 - Keep `SECRET_KEY` generated and stable; do not rotate it casually because it signs active login tokens and Skill Passports.
 - Keep `DATABASE_URL` connected to Neon PostgreSQL. Do not use SQLite on an ephemeral web-service filesystem for production. Keep `STORAGE_BACKEND=database` (or `s3`) so CVs and photos survive redeploys.
 - The Blueprint sets `RETEST_COOLDOWN_HOURS=336` and `SEED_DEMO=false`. Seeding is opt-in and refuses to run with `ENV=production`.
-- Set `ENV=production` on any public deployment. It enables the MFA requirement for admin and company-owner accounts and blocks seeding.
-- Configure `SMTP_HOST`, `SMTP_FROM` (plus optional `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`) to send email-verification messages. Without SMTP the deployment verifies addresses automatically and says so, so demos keep working.
+- `ENV` defaults to production behaviour: debug tokens and demo seeding are blocked unless `ENV=development` (or `test`) is set explicitly for local work.
+- Behind a reverse proxy (Render, nginx, Caddy) set `TRUSTED_PROXY_HOPS=1` so throttles see the real client IP; the default `0` ignores `X-Forwarded-For`.
+- Configure `SMTP_HOST`, `SMTP_FROM` (plus optional `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`) to send password-reset and notification email.
 - Add any additional frontend domains to `CORS_ORIGINS` and redeploy the API.
 - Add `ANTHROPIC_API_KEY` in Render only if you want the optional LLM extraction path.
 - For CV-to-profile extraction, set `AI_PROVIDER` and the matching provider API key/model (`OPENAI_*`, `GEMINI_*`, `GROK_*`, or `DEEPSEEK_*`) in the backend environment. `AI_PROVIDER_FALLBACKS` may list additional configured providers. Never put these keys in frontend/Vite environment variables. If no provider is configured, CV profile extraction reports an error and candidates can still create a profile manually.

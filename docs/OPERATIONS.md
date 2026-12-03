@@ -12,7 +12,7 @@ fail from integrity flags; scores only from `backend/engine.py`).
 | FastAPI API | Render web service (Docker) | `render.yaml`, `backend/Dockerfile`, `backend/start.sh` | `uvicorn serve:app`. Free plan: one instance, sleeps when idle. |
 | Database | Neon PostgreSQL | `DATABASE_URL` (Render dashboard, `sync: false`) | Source of truth for users, attempts, question bank, CVs/photos (`STORAGE_BACKEND=database`). |
 | Self-host option | Any Docker host | `docker-compose.yml` (Neon or `--profile localdb` Postgres), `docker-compose.sqlite.yml` | nginx (`frontend/nginx.conf`) serves the SPA and proxies `/api` and `/mcp` to the backend on one origin. |
-| Single-container option | Any Docker host | root `Dockerfile` | Builds the SPA into the API image; `serve.py` serves both. |
+| Single-container option (not used by render.yaml or compose) | Any Docker host | root `Dockerfile` | Builds the SPA into the API image; `serve.py` serves both on `$PORT` (default 8000). It does not add the nginx/Vercel security headers, so run it only for smoke tests or behind a proxy that adds them (`deploy/Caddyfile`). |
 
 Request path on the hosted stack: browser -> Vercel (SPA) and browser -> Render
 router -> uvicorn (API, cross-origin, allowed by `CORS_ORIGINS`).
@@ -23,20 +23,47 @@ router -> uvicorn (API, cross-origin, allowed by `CORS_ORIGINS`).
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `ENV` | `development` | Set `production` on every public host (MFA for privileged roles, no demo seeding, strict secret checks). |
+| `ENV` | `production` (`.env.example`, compose) | Fails closed (SEC-05): strict `SECRET_KEY` checks, no reset/verification tokens in responses, no demo seeding, no retake exemptions. Set `development` explicitly only on a local machine. |
 | `SECRET_KEY` | none | Signs sessions and Skill Passports. At least 32 random characters. The app refuses the placeholder in production. Render generates it (`generateValue: true`). |
 | `DATABASE_URL` | empty (SQLite) | Neon connection string with `sslmode=require`. Never commit. |
 | `STORAGE_BACKEND` | `database` | `database` (bytes in Postgres), `local` (volume only), `s3` (S3-compatible bucket). Never `local` on Render: the disk is wiped each deploy. |
 | `PG_POOL_MAX` | `10` | psycopg pool max size per worker. |
 | `WEB_CONCURRENCY` | `1` | uvicorn worker processes (`start.sh`). |
-| `TRUSTED_PROXY_HOPS` | `1` | How many proxies' `X-Forwarded-For` entries to trust when deriving the client IP (rate limits, audit). `1` for Render or the compose nginx; `0` if the API is exposed directly. |
+| `TRUSTED_PROXY_HOPS` | `0` in code; `1` in render.yaml, compose and `.env.example` | How many proxies' `X-Forwarded-For` entries to trust when deriving the client IP (rate limits, audit). The code default `0` ignores the header (SEC-16), so every proxied deployment must set it: `1` for Render, the compose nginx, and Caddy in `docker-compose.gcp.yml` (Caddy proxies `/api` straight to uvicorn). Add one per extra proxy that appends to the header (e.g. Cloudflare in front). |
 | `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Passed to `uvicorn --forwarded-allow-ips`. `render.yaml` and compose set `*` because the container is only reachable through the proxy. With `*` uvicorn believes the left-most forwarded address, so the app's own IP logic must use `TRUSTED_PROXY_HOPS`, not `request.client`. |
 | `SEED_QUESTION_BANK_ON_BOOT` | `true` | `true`: run the idempotent GraphRAG seed every start. `false` (Render): seed only when the active bank is empty. |
 | `UNLIMITED_EXAM_EMAILS` | empty | Local QA retake exemption. Ignored when `ENV=production`. |
 | `AI_MONTHLY_BUDGET_USD` / `AI_BUDGET_WINDOW_DAYS` | `2` / unset | AI spend guard. Unset window = current calendar month; a number = rolling N days. |
 | `EVIDENCE_RETENTION_DAYS` | `30` | Exam alert snapshot expiry, clamped to 1-90. |
 | `CORS_ORIGINS` | localhost | Exact frontend origins, comma-separated. Add custom Vercel domains here. |
-| `SPACY_MODEL` | `blank:en` on Render | No trained model is installed in the image; `blank:en` is the deterministic tokenizer. |
+| `SPACY_MODEL` | `blank:en` | No trained model is installed in any image; GraphRAG only uses token text, so `blank:en` (the code default) is enough. |
+| `GRAPHRAG_DB_GRAPH` | `true` | Database knowledge graph for GraphRAG retrieval (see below). `false` = deterministic relational order only. |
+| `MEILISEARCH_URL` / `NEO4J_URI` | empty | Optional extra GraphRAG rankings. Need `backend/requirements-graph.txt` (Docker build arg `INSTALL_GRAPH_EXTRAS=true`). |
+
+Two-step login and sign-up email verification are permanently disabled; there
+are no `MFA_ENABLED` / `REQUIRE_EMAIL_VERIFICATION` settings any more.
+
+**GraphRAG retrieval.** Assessment questions always come from the approved
+`question_bank`; retrieval only orders questions inside the fixed topic/skill
+quotas. The default retriever is a knowledge graph stored in the application
+database (`backend/graphrag.py`), created lazily and rebuilt automatically when
+the active bank changes (fingerprint in `kg_meta`) or on
+`POST /api/admin/assessment/graphrag/reindex`:
+
+| Table | Content |
+|---|---|
+| `kg_skill_nodes` | Canonical taxonomy skills + one node per fundamental topic (name, aliases, category). |
+| `kg_skill_edges` | Weighted directed edges: `related`, `same_family`, `prerequisite`/`unlocks`, `assessed_in`/`covers`. |
+| `kg_question_skill` | Question -> skill/topic edges (subcategory or topic 1.0, explicit mention 0.6). |
+| `kg_question_docs` | Searchable question text (never answer keys); `search_tsv` GIN-indexed tsvector on PostgreSQL. |
+
+Per assessment section the candidate's confirmed skills seed a weighted
+recursive-CTE walk (depth <= 2) and a keyword query (PostgreSQL
+`websearch_to_tsquery` + `ts_rank_cd`; SQLite token match). Both rankings, plus
+Meilisearch/Neo4j when configured, are fused with Reciprocal Rank Fusion (k=60).
+The blueprint reports `retrieval_providers` (`postgres-graph` / `postgres-fts`,
+`sqlite-graph` / `sqlite-keyword`, or `relational-fallback`). The tables are
+derived data: dropping them is safe, they are rebuilt on the next blueprint.
 
 Provider keys (`GROQ_API_KEYS`, `GEMINI_API_KEYS`, `DEEPSEEK_*`, ...) live only on
 the backend. Nothing secret goes into `VITE_*` variables: they are compiled into
@@ -59,15 +86,39 @@ the public bundle.
 `.github/workflows/ci.yml` runs on every push and pull request (older runs on
 the same ref are cancelled):
 
-1. `backend-tests`: installs `backend/requirements.txt`, compiles, runs
-   `pytest` with a coverage gate (`--cov-fail-under`, set a few points below the
-   measured total; raise it as coverage grows, never above the measured value).
-2. `web`: `npm ci`, `npm run lint`, `npm test` (node unit tests), `npm run build`.
-3. `e2e`: Playwright (Chromium, desktop + mobile projects). The config starts its
+1. `backend-tests`: installs `backend/requirements.txt` + `requirements-cloud.txt`
+   on the Python in `.python-version` (3.12), compiles, runs `pytest` on SQLite
+   with a coverage gate (`--cov-fail-under=78`; measured total is about 83%. Raise
+   it as coverage grows, never above the measured value).
+2. `backend-postgres`: the same suite against a `postgres:16` service
+   (`DATABASE_URL` set), so the `?`->`%s` translation layer, PostgreSQL types and
+   the `postgres-graph` GraphRAG path are tested before deploy. Tests that are
+   known to fail only on PostgreSQL are listed in `PG_KNOWN_FAILURES` with the
+   reason; remove each entry when its fix lands.
+3. `web`: `npm ci`, `npm run lint`, `npm test` (node unit tests), `npm run build`.
+4. `e2e`: Playwright (Chromium, Firefox and WebKit are installed for the
+   projects in `playwright.config.js`). The config starts its
    own Vite server on `PW_PORT`; the specs mock the API. Traces/screenshots are
    uploaded on failure.
-4. `dependency-audit`: `pip-audit` and `npm audit --audit-level=high`.
-   Non-blocking: read the job log and fix or document findings.
+5. `dependency-audit` (blocking for HIGH/CRITICAL): `pip-audit` over every
+   backend requirements file; each advisory's GHSA severity is looked up on OSV
+   and HIGH, CRITICAL or unknown severity fails the job (lower ones are printed).
+   `npm audit --omit=dev --audit-level=high` blocks on the shipped frontend
+   dependencies; the full `npm audit` (dev tooling included) is reported only.
+   A HIGH advisory that cannot be fixed yet goes into `PIP_AUDIT_ACCEPTED` in
+   `ci.yml` **and** the table below, with owner and review date.
+
+| Accepted advisory | Package | Why not fixed yet | Owner / review by |
+|---|---|---|---|
+| GHSA-7f5h-v6xp-fcq8, GHSA-82w8-qh3p-5jfq, GHSA-wqp7-x3pw-xc5r | starlette 0.41.3 (via FastAPI 0.115.6) | Fixes are in Starlette 0.49.1 / 1.1 / 1.3.1, which need a FastAPI upgrade and a review of `main.py` lifecycle hooks (`@app.on_event`). | API owner, 2027-01-31 |
+| GHSA-9h52-p55h-vw2f, GHSA-j975-95f5-7wqh, GHSA-jpw9-pfvf-9f58, GHSA-qx49-fqc8-xw99, GHSA-vj7q-gjh5-988w | mcp 1.9.4 | Fixed MCP SDK releases require sse-starlette/Starlette 1.x (same framework upgrade). The MCP endpoint is read-only. | MCP owner, 2027-01-31 |
+
+Pillow (13.0.0), pypdf (6.21.4), python-multipart (0.0.34) and requests
+(2.34.2) were bumped to clear their HIGH/CRITICAL advisories.
+
+Base images are pinned to patch releases (`python:3.12.14-slim-trixie`,
+`node:20.19.5-alpine3.22`, `nginx:1.27.5-alpine`, `postgres:16.11-alpine`,
+`caddy:2.10.2-alpine`). Bump them deliberately, rebuild, and run the suite.
 
 Local equivalents are in `docs/LOCAL_DEVELOPMENT.md`.
 
@@ -92,13 +143,28 @@ pg_dump "$DATABASE_URL" --format=custom --no-owner --no-privileges \
 gpg --symmetric --cipher-algo AES256 skillbridge-*.dump
 ```
 
-Keep 14 daily + 8 weekly copies, encrypted, with access limited to operators.
-Expired dumps must be deleted so retention promises (section 6) still hold.
+**Automated:** `.github/workflows/backup.yml` runs that dump nightly (02:17 UTC)
+and on demand (*Actions -> backup -> Run workflow*). It uses `pg_dump` 17 (works
+for Neon 16/17), checks the dump with `pg_restore --list`, encrypts it with
+`gpg --symmetric` (AES256) and uploads it to S3/R2 when the `BACKUP_S3_*`
+secrets are set, otherwise keeps it as a 14-day workflow artifact. It skips
+cleanly when `BACKUP_DATABASE_URL`/`DATABASE_URL` or
+`BACKUP_ENCRYPTION_PASSPHRASE` is missing; it never stores an unencrypted dump.
+Use a read-only database role for `BACKUP_DATABASE_URL`.
 
-**Restore drill (quarterly, and after schema changes).**
+Keep 14 daily + 8 weekly copies, encrypted, with access limited to operators
+(an S3 lifecycle rule does this for the bucket). Expired dumps must be deleted
+so retention promises (section 6) still hold. Store the passphrase in a
+password manager separate from GitHub: without it the dumps are useless.
 
+**Restore checklist (drill quarterly, and after schema changes).**
+
+0. Pick the dump: S3 `skillbridge/daily/` or the workflow artifact. Verify it:
+   `sha256sum -c skillbridge-<ts>.dump.gpg.sha256`, then decrypt:
+   `gpg --decrypt --output skillbridge-<ts>.dump skillbridge-<ts>.dump.gpg`.
 1. Create an empty Neon branch or a local `postgres:16` container
-   (`docker compose --profile localdb up db`).
+   (`docker compose --profile localdb up db`). Never restore over production
+   directly; restore to a new branch and switch `DATABASE_URL` after checks.
 2. `pg_restore --no-owner --no-privileges --dbname "$RESTORE_URL" skillbridge-<ts>.dump`
 3. Start the backend against it with `ENV=development`, `SEED_DEMO=false`,
    `SEED_QUESTION_BANK_ON_BOOT=false` and a throwaway `SECRET_KEY`
@@ -106,7 +172,10 @@ Expired dumps must be deleted so retention promises (section 6) still hold.
 4. Check `GET /api/ready` is 200, row counts of `users`, `attempts`,
    `question_bank`, `cv_files` match the source, and an admin can open a
    candidate record and a CV.
-5. Record the time taken (RTO) and the dump age (RPO); delete the restore copy.
+5. The GraphRAG `kg_*` tables are derived; if they are missing or stale they
+   are rebuilt on the next blueprint (or run the admin reindex).
+6. Record the time taken (RTO) and the dump age (RPO) in the ops log; delete the
+   decrypted dump and the restore copy.
 
 ## 6. Data retention
 
@@ -125,37 +194,49 @@ The same policy is served by `frontend/vercel.json` (hosted) and
 
 ```
 default-src 'self';
-script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval' https://cdn.jsdelivr.net;
-style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;
+script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval' https://cdn.jsdelivr.net/pyodide/ https://accounts.google.com/gsi/client;
+style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com/gsi/style;
 font-src 'self' data: https://fonts.gstatic.com;
 img-src 'self' data: blob:;
 media-src 'self' blob: mediastream:;
-connect-src 'self' https://skillbridge.onrender.com https://storage.googleapis.com https://cdn.jsdelivr.net;
+connect-src 'self' <API_ORIGIN> https://storage.googleapis.com/mediapipe-models/ https://cdn.jsdelivr.net/pyodide/ https://accounts.google.com/gsi/;
 worker-src 'self' blob:;
-frame-src 'self' blob:;
-object-src 'self' blob:;
+frame-src 'self' blob: https://accounts.google.com/gsi/;
+object-src blob:;
 frame-ancestors 'none'; base-uri 'self'; form-action 'self'
 ```
 
+`<API_ORIGIN>` is a placeholder for the one backend origin the SPA calls. In
+`vercel.json` it is `https://skillbridge.onrender.com` (the Render service in
+`render.yaml`); there is deliberately no `https://*.onrender.com` wildcard, which
+would let injected script send data to any Render app. nginx serves the API
+same-origin, so `'self'` covers it there.
+
 Why each non-`'self'` source exists:
 
-- `https://cdn.jsdelivr.net` (script + connect): the code workspace loads Pyodide
-  (`CodeWorkspace.jsx`) inside a blob Web Worker; workers created from `blob:`
-  inherit the page's CSP.
+- `https://cdn.jsdelivr.net/pyodide/` (script + connect, path-restricted): the
+  code workspace loads Pyodide `v0.26.4/full/` (`CodeWorkspace.jsx`,
+  `PYODIDE_URL`) with `importScripts` inside a blob Web Worker and then fetches
+  its wasm/stdlib from the same folder; workers created from `blob:` inherit the
+  page's CSP. Nothing else on jsDelivr is allowed.
 - `'unsafe-eval'`: the JavaScript runner in the code workspace executes candidate
   code with `new Function` inside a blob worker, which inherits this policy.
   Remove it once that runner moves to a same-origin worker file (or sandboxed
   iframe) served with its own policy. `'wasm-unsafe-eval'` covers MediaPipe,
   tfjs/face-api and Pyodide WebAssembly.
-- `https://storage.googleapis.com` (connect): MediaPipe face/object models
-  (`proctorModels.js`). Self-hosting the models under `public/` would let you
-  drop it.
+- `https://storage.googleapis.com/mediapipe-models/` (connect, path-restricted):
+  MediaPipe face/object models (`proctorModels.js`, `useCameraAnalysis.js`).
+  Self-hosting the models under `public/` would let you drop it.
 - Google Fonts (`index.html`): `fonts.googleapis.com` (style) and
   `fonts.gstatic.com` (font).
 - `blob:` / `mediastream:`: camera/screen previews, avatars, CV PDF preview
-  iframe, downloads. `object-src 'self' blob:` instead of `'none'` because the
-  blob PDF preview inherits the policy and Chromium's PDF viewer is an embedded
-  plugin; tighten to `'none'` only after confirming CV preview still renders.
+  iframe, downloads. `object-src blob:` (no `'self'`, no remote origins) instead
+  of `'none'`: the CV preview (`WorkspaceUI.jsx`) shows a `blob:` PDF in an
+  iframe, the blob document inherits this policy, and Chromium renders PDFs
+  through an embedded plugin, so `'none'` blocks the preview ("Refused to load
+  plugin data from 'blob:...'"). Move the preview to pdf.js or to a same-origin
+  API URL (a navigated document does not inherit the CSP) and then set
+  `object-src 'none'`.
 - `'unsafe-inline'` in `style-src`: React `style={...}` attributes. Scripts stay
   inline-free.
 - `public/agent-console.html` (standalone fallback) has an inline script and is
@@ -177,7 +258,8 @@ for CSP violations (proctoring check, code workspace in Python and JavaScript,
 CV preview, avatar upload). To trial a change without breaking users, ship it
 first as `Content-Security-Policy-Report-Only` alongside the enforced header.
 
-Other headers: HSTS (1 year, includeSubDomains), `X-Content-Type-Options:
+Other headers (identical in `vercel.json`, `nginx.conf` and `deploy/Caddyfile`):
+HSTS (1 year, includeSubDomains), `X-Content-Type-Options:
 nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy:
 strict-origin-when-cross-origin`, and `Permissions-Policy` allowing camera,
 microphone, display-capture and fullscreen for `self` only (all required by the
@@ -196,7 +278,7 @@ Rotate immediately if the key may have leaked. Otherwise schedule it:
 2. Announce a short maintenance window; tell candidates passports will need to
    be re-shared (or re-issue them from the admin console after rotation).
 3. Set the new value in Render -> Environment (and in your secret store), redeploy.
-4. Verify sign-in, MFA, and that a newly issued passport verifies.
+4. Verify sign-in and that a newly issued passport verifies.
 5. Never commit the key and never reuse the `.env.example` placeholder; the app
    refuses it in production.
 

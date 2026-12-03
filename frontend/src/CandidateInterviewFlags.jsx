@@ -1,40 +1,29 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "./api.js";
+import { friendlyError, localDigits, makeInterviewT } from "./interviewI18n.js";
 
-const TYPE_LABEL = {
-  face_absent: "Face not visible",
-  multiple_faces: "More than one face",
-  head_turned: "Head turned away",
-  gaze_away: "Gaze away from screen",
-  gaze_pattern: "Repeated gaze-away pattern",
-  camera_analysis_unavailable: "Camera analysis unavailable",
-  camera_lost: "Camera stopped",
-  tab_hidden: "Tab hidden",
-  window_blur: "Window lost focus",
-  fullscreen_exit: "Full screen exited",
-  copy: "Copy attempt",
-  cut: "Cut attempt",
-  paste: "Paste attempt",
-  context_menu: "Context menu",
-  printscreen: "Print screen key",
-  devtools_shortcut: "Developer tools shortcut",
-  second_tab: "Second tab opened",
-  beforeunload: "Tried to leave the page",
-  screen_share_started: "Screen sharing started",
-  screen_share_stopped: "Screen sharing stopped",
-  screen_share_unavailable: "Screen sharing unavailable",
-};
+function stamp(value, t) {
+  if (!value) return "—";
+  try {
+    return new Date(Number(value) * 1000).toLocaleString(t?.lang === "bn" ? "bn-BD" : undefined);
+  } catch {
+    return new Date(Number(value) * 1000).toLocaleString();
+  }
+}
 
-function stamp(value) {
-  return value ? new Date(Number(value) * 1000).toLocaleString() : "—";
+function trustKey(label) {
+  if (label === "Needs review") return "trust_review";
+  if (label === "Medium") return "trust_medium";
+  return "trust_high";
 }
 
 /**
  * Candidate transparency: their own advisory flags after submission, each with
  * an appeal box, plus an accommodation request. Never shows images or other
- * candidates' data.
+ * candidates' data. Strings follow the interview language.
  */
-export default function CandidateInterviewFlags({ inviteId }) {
+export default function CandidateInterviewFlags({ inviteId, language, t: tProp }) {
+  const t = useMemo(() => tProp || makeInterviewT(language), [tProp, language]);
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -51,9 +40,9 @@ export default function CandidateInterviewFlags({ inviteId }) {
       setData(result);
       setError("");
     } catch (e) {
-      setError(e?.message || "Your flag list could not be loaded.");
+      setError(friendlyError(e, t, "flLoadFailed"));
     }
-  }, [inviteId]);
+  }, [inviteId, t]);
 
   useEffect(() => {
     load();
@@ -62,7 +51,7 @@ export default function CandidateInterviewFlags({ inviteId }) {
   const appeal = async (eventId) => {
     const note = (drafts[eventId] || "").trim();
     if (note.length < 3) {
-      setError("Write a short explanation before sending an appeal.");
+      setError(t("flAppealShort"));
       return;
     }
     setBusyId(eventId);
@@ -71,11 +60,11 @@ export default function CandidateInterviewFlags({ inviteId }) {
       await api(`/interviews/${inviteId}/proctor/events/${eventId}/appeal`, {
         method: "POST", body: { note },
       });
-      setNotice("Appeal sent to the human reviewer. It does not change your answers.");
+      setNotice(t("flAppealSent"));
       setDrafts((current) => ({ ...current, [eventId]: "" }));
       await load();
     } catch (e) {
-      setError(e?.message || "The appeal could not be sent.");
+      setError(friendlyError(e, t, "flAppealFailed"));
     } finally {
       setBusyId("");
     }
@@ -84,7 +73,7 @@ export default function CandidateInterviewFlags({ inviteId }) {
   const requestAccommodation = async (event) => {
     event.preventDefault();
     if (accommodation.note.trim().length < 3) {
-      setError("Describe the accommodation you need in a short sentence.");
+      setError(t("pcAccommodationShort"));
       return;
     }
     setAccommodationBusy(true);
@@ -98,40 +87,40 @@ export default function CandidateInterviewFlags({ inviteId }) {
           prefer_manual: accommodation.prefer_manual,
         },
       });
-      setNotice("Accommodation request sent to the platform reviewer.");
+      setNotice(t("flAccSent"));
       setAccommodation({ note: "", gaze_enabled: false, prefer_manual: false });
     } catch (e) {
-      setError(e?.message || "The accommodation request could not be sent.");
+      setError(friendlyError(e, t, "pcAccommodationFailed"));
     } finally {
       setAccommodationBusy(false);
     }
   };
 
   if (error && !data) return <p className="vi-error" role="alert">{error}</p>;
-  if (!data) return <p className="cr-footnote">Loading your flags…</p>;
+  if (!data) return <p className="cr-footnote">{t("flLoading")}</p>;
 
   const events = data.events || [];
   const submitted = Boolean(data.submitted);
-  const label = data.trust?.after_review?.label || "High trust";
+  const label = data.trust?.after_review?.label || "High";
+  const typeLabel = (type) => (t.has(`flag_${type}`) ? t(`flag_${type}`) : String(type).replaceAll("_", " "));
+  const reviewLabel = (status) => (t.has(`review_${status}`) ? t(`review_${status}`) : String(status || "").replaceAll("_", " "));
+  const severityLabel = (severity) => (t.has(`severity_${severity}`) ? t(`severity_${severity}`) : severity);
 
   return (
     <section className="vi-flags" aria-labelledby="vi-flags-title">
       <div className="vi-flags-head">
         <div>
-          <h3 id="vi-flags-title">Your interview flags</h3>
-          <p className="cr-footnote">
-            These are advisory observations for the human reviewer. They never change your
-            answers, never fail you, and the company never sees this list or any images.
-          </p>
+          <h3 id="vi-flags-title">{t("flTitle")}</h3>
+          <p className="cr-footnote">{t("flBody")}</p>
         </div>
         <span className={"status-pill " + (label === "Needs review" ? "status-review" : "status-valid")}>
-          {label}
+          {t(trustKey(label))}
         </span>
       </div>
 
       {notice && <p className="success-note" role="status">{notice}</p>}
       {error && <p className="vi-error" role="alert">{error}</p>}
-      {!events.length && <p className="cr-muted-box">No flags were recorded.</p>}
+      {!events.length && <p className="cr-muted-box">{t("flNone")}</p>}
 
       {events.length > 0 && (
         <ol className="vi-flag-list">
@@ -141,30 +130,31 @@ export default function CandidateInterviewFlags({ inviteId }) {
             return (
               <li key={event.event_id} className="vi-flag">
                 <div className="vi-flag-head">
-                  <strong>{TYPE_LABEL[event.type] || event.type}</strong>
-                  <span className={"vi-flag-severity " + event.severity}>{event.severity}</span>
+                  <strong>{typeLabel(event.type)}</strong>
+                  <span className={"vi-flag-severity " + event.severity}>{severityLabel(event.severity)}</span>
                   <span className="cr-footnote">
-                    Question {event.turn_no || "—"} · {stamp(event.server_ts)}
+                    {t("flQuestion", {
+                      n: event.turn_no ? localDigits(event.turn_no, t) : "—",
+                      time: stamp(event.server_ts, t),
+                    })}
                   </span>
                 </div>
-                <p className="cr-footnote">
-                  Reviewer status: {String(event.review_status).replaceAll("_", " ")}
-                </p>
+                <p className="cr-footnote">{t("flStatus", { status: reviewLabel(event.review_status) })}</p>
                 {appealed ? (
                   <div className="vi-appeal-sent">
-                    <strong>Your appeal</strong>
+                    <strong>{t("flYourAppeal")}</strong>
                     <p>{event.appeal_text}</p>
-                    <small>Sent {stamp(event.appeal_at)}</small>
+                    <small>{t("flSent", { time: stamp(event.appeal_at, t) })}</small>
                   </div>
                 ) : canAppeal ? (
                   <div className="vi-appeal-box">
                     <label>
-                      Appeal this flag
+                      {t("flAppeal")}
                       <textarea
                         rows="2"
                         maxLength={2000}
                         value={drafts[event.event_id] || ""}
-                        placeholder="Explain what happened, for example lighting, glasses or a short glance."
+                        placeholder={t("flAppealPlaceholder")}
                         onChange={(e) => setDrafts((current) => ({
                           ...current, [event.event_id]: e.target.value,
                         }))}
@@ -176,13 +166,11 @@ export default function CandidateInterviewFlags({ inviteId }) {
                       disabled={busyId === event.event_id}
                       onClick={() => appeal(event.event_id)}
                     >
-                      {busyId === event.event_id ? "Sending…" : "Send appeal"}
+                      {busyId === event.event_id ? t("pcSending") : t("flSendAppeal")}
                     </button>
                   </div>
                 ) : (
-                  <p className="cr-footnote">
-                    {submitted ? "Appeals are available after submission." : "The interview is still open."}
-                  </p>
+                  <p className="cr-footnote">{t("flAppealLater")}</p>
                 )}
               </li>
             );
@@ -191,16 +179,14 @@ export default function CandidateInterviewFlags({ inviteId }) {
       )}
 
       <form className="vi-accommodation" onSubmit={requestAccommodation}>
-        <h4>Request an accommodation</h4>
-        <p className="cr-footnote">
-          A platform reviewer handles this request. The company is told only that an
-          accommodation was requested, never the reason.
-        </p>
+        <h4>{t("flAccTitle")}</h4>
+        <p className="cr-footnote">{t("flAccBody")}</p>
         <textarea
           rows="2"
           maxLength={1000}
           value={accommodation.note}
-          placeholder="For example: please disable gaze analysis or offer a manual/Zoom interview."
+          aria-label={t("flAccTitle")}
+          placeholder={t("pcAccommodationPlaceholder")}
           onChange={(e) => setAccommodation({ ...accommodation, note: e.target.value })}
         />
         <label className="ci-check-inline">
@@ -209,7 +195,7 @@ export default function CandidateInterviewFlags({ inviteId }) {
             checked={accommodation.gaze_enabled}
             onChange={(e) => setAccommodation({ ...accommodation, gaze_enabled: e.target.checked })}
           />
-          Disable gaze analysis
+          {t("flAccGaze")}
         </label>
         <label className="ci-check-inline">
           <input
@@ -217,10 +203,10 @@ export default function CandidateInterviewFlags({ inviteId }) {
             checked={accommodation.prefer_manual}
             onChange={(e) => setAccommodation({ ...accommodation, prefer_manual: e.target.checked })}
           />
-          Prefer a manual/Zoom interview
+          {t("flAccManual")}
         </label>
         <button type="submit" className="btn ghost sm" disabled={accommodationBusy}>
-          {accommodationBusy ? "Sending…" : "Send accommodation request"}
+          {accommodationBusy ? t("pcSending") : t("pcSendRequest")}
         </button>
       </form>
     </section>

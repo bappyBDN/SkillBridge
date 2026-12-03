@@ -1,25 +1,36 @@
-const STAGES = {
-  in_progress: "Assessment in progress",
-  evaluation_pending: "Response drafts await academic review",
-  academic_review: "Awaiting academic approval",
-  honesty_review: "Awaiting honesty approval",
-  published: "Reviewed result published",
-  invalidated: "Result withdrawn by a reviewer",
-};
+import { DICT, useFormat, useLangValue } from "./i18n.js";
 
+const fill = (text, vars = {}) => String(text ?? "").replace(/\{(\w+)\}/g, (_, name) => (vars[name] ?? ""));
+const TRUST_LABELS = new Set(["High", "Medium", "Needs review"]);
+
+/**
+ * Review progress for one assessment. The honesty outcome is shown as the
+ * advisory trust label (High / Medium / Needs review), never as a number.
+ */
 export default function AssessmentStatus({ publication, objective, onRefresh }) {
+  const lang = useLangValue();
+  const format = useFormat();
   if (!publication) return null;
+  const S = DICT[lang]?.assessmentStatus || DICT.en.assessmentStatus;
+  const s = (key, vars) => fill(S[key] ?? DICT.en.assessmentStatus[key] ?? key, vars);
+  const statusText = (value) => {
+    if (!value) return s("pending");
+    const key = `status_${value}`;
+    return S[key] ?? DICT.en.assessmentStatus[key] ?? String(value).replaceAll("_", " ");
+  };
+  const honesty = publication.honesty;
+  const trust = TRUST_LABELS.has(honesty?.trust_label) ? honesty.trust_label : null;
   const steps = [
-    ["Response evaluation", publication.pending_evaluations === 0, publication.pending_evaluations ? `${publication.pending_evaluations} response marks await approval` : "Stored-key and rubric checks complete"],
-    ["Academic review", publication.academic_status === "approved", publication.academic_status?.replaceAll("_", " ") || "pending"],
-    ["Honesty review", publication.honesty_status === "approved", publication.honesty_status || "pending"],
-    ["Learning & passport", publication.ready, publication.ready ? "Released together" : "Locked until both approvals"],
+    ["responseEvaluation", publication.pending_evaluations === 0, publication.pending_evaluations ? s("marksAwait", { n: format.number(publication.pending_evaluations) }) : s("checksComplete")],
+    ["academicReview", publication.academic_status === "approved", statusText(publication.academic_status)],
+    ["honestyReview", publication.honesty_status === "approved", statusText(publication.honesty_status)],
+    ["learningPassport", publication.ready, publication.ready ? s("releasedTogether") : s("lockedUntil")],
   ];
-  return <section className={`assessment-status ${publication.ready ? "is-ready" : "is-pending"}`} aria-label="Assessment review progress">
-    <div className="assessment-status-head"><div><small>Assessment workflow</small><h3>{STAGES[publication.stage] || "Review in progress"}</h3></div>{onRefresh && <button type="button" className="btn ghost sm" onClick={onRefresh}>Refresh status</button>}</div>
-    {!publication.ready && <p>Objective questions are checked immediately. Topic percentages, personalized courses and the Skill Passport are published only after all response marks and the honesty report are approved.</p>}
-    {objective?.mcq_questions > 0 && !publication.ready && <div className="assessment-objective"><strong>{objective.mcq_score ?? "—"}%</strong><span>MCQ-only score · {objective.mcq_questions} questions<br /><small>Provisional feedback, not your final assessment score.</small></span></div>}
-    <ol>{steps.map(([label, done, detail]) => <li key={label} className={done ? "done" : "waiting"}><span aria-hidden="true">{done ? "✓" : "○"}</span><div><b>{label}</b><small>{detail}</small></div></li>)}</ol>
-    {publication.honesty && <p className="assessment-honesty-note">Honesty review: <b>{publication.honesty.status === "approved" ? `${publication.honesty.score}/100 · reviewed` : "pending human approval"}</b>. This advisory measure is separate from technical marks and is not an automatic cheating verdict.</p>}
+  return <section className={`assessment-status ${publication.ready ? "is-ready" : "is-pending"}`} aria-label={s("ariaLabel")}>
+    <div className="assessment-status-head"><div><small>{s("workflow")}</small><h3>{S[`stage_${publication.stage}`] || s("stageDefault")}</h3></div>{onRefresh && <button type="button" className="btn ghost sm" onClick={onRefresh}>{s("refresh")}</button>}</div>
+    {!publication.ready && <p>{s("explainer")}</p>}
+    {objective?.mcq_questions > 0 && !publication.ready && <div className="assessment-objective"><strong>{objective.mcq_score != null ? format.number(objective.mcq_score) : "—"}%</strong><span>{s("mcqOnly", { n: format.number(objective.mcq_questions) })}<br /><small>{s("provisional")}</small></span></div>}
+    <ol>{steps.map(([key, done, detail]) => <li key={key} className={done ? "done" : "waiting"}><span aria-hidden="true">{done ? "✓" : "○"}</span><div><b>{s(key)}</b><small>{detail}</small></div></li>)}</ol>
+    {honesty && <p className="assessment-honesty-note">{s("honestyLabel")} <b>{honesty.status === "approved" ? (trust ? s("trustReviewed", { label: s(`trust_${trust}`) }) : s("reviewed")) : s("pendingHuman")}</b>. {s("advisory")}</p>}
   </section>;
 }

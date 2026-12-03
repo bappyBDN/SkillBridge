@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { api } from "./api.js";
+import { closeDialog, showDialog } from "./browserSupport.js";
+import { DICT, useErrorText, useLangValue } from "./i18n.js";
 
 const ICONS = {
   overview: "M3 10 12 3l9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1Z",
@@ -56,23 +58,36 @@ export function WorkspaceIcon({ name, size = 20, ...props }) {
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" {...props}><path d={ICONS[ALIASES[name] || name] || ICONS.overview} /></svg>;
 }
 
+
+const strings = (lang) => {
+  const dict = DICT[lang] || DICT.en;
+  return (key) => dict[key] ?? DICT.en[key] ?? key;
+};
+
 // Native dialog supplies focus trapping, Escape handling and background inertness.
+// The search field controls a listbox of pages and tracks the highlighted
+// option with aria-activedescendant (A11Y-07).
 export function WorkspaceSearch({ items, onNavigate, lang = "en" }) {
   const dialog = useRef(null);
   const input = useRef(null);
   const trigger = useRef(null);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
-  const bn = lang === "bn";
+  const [isOpen, setIsOpen] = useState(false);
+  const s = strings(lang);
+  const baseId = useId();
+  const listId = `${baseId}-results`;
+  const optionId = (index) => `${baseId}-option-${index}`;
   const matches = items.filter((item) => item.label.toLowerCase().includes(query.toLowerCase()));
   const open = () => {
     if (document.body.classList.contains("exam-live")) return;
     setQuery("");
     setActive(0);
-    dialog.current?.showModal();
+    showDialog(dialog.current);
+    setIsOpen(true);
     input.current?.focus();
   };
-  const close = () => dialog.current?.close();
+  const close = () => closeDialog(dialog.current);
   const navigate = (id) => { close(); onNavigate(id); };
   useEffect(() => {
     const onKey = (event) => {
@@ -84,45 +99,95 @@ export function WorkspaceSearch({ items, onNavigate, lang = "en" }) {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
+  // Keep the highlighted option visible while moving with the arrow keys.
+  useEffect(() => {
+    if (!isOpen) return;
+    document.getElementById(optionId(active))?.scrollIntoView?.({ block: "nearest" });
+  }, [active, isOpen]); // eslint-disable-line react-hooks/exhaustive-deps
+  const activeId = matches[active] ? optionId(active) : undefined;
   return <>
-    <button ref={trigger} type="button" className="ws-search-trigger" onClick={open} aria-label={bn ? "ওয়ার্কস্পেসে খুঁজুন" : "Search workspace"}>
-      <WorkspaceIcon name="search" size={18} /><span>{bn ? "ওয়ার্কস্পেসে খুঁজুন…" : "Search workspace…"}</span><kbd>Ctrl K</kbd>
+    <button ref={trigger} type="button" className="ws-search-trigger" onClick={open} aria-label={s("wsSearchLabel")} aria-haspopup="dialog">
+      <WorkspaceIcon name="search" size={18} /><span>{s("wsSearchPlaceholder")}</span><kbd>Ctrl K</kbd>
     </button>
-    <dialog ref={dialog} className="ws-command" aria-label={bn ? "ওয়ার্কস্পেসে খুঁজুন" : "Search workspace"} onClose={() => trigger.current?.focus()} onClick={(event) => { if (event.target === dialog.current) close(); }}>
-      <div className="ws-command-input"><WorkspaceIcon name="search" /><input ref={input} placeholder={bn ? "কোথায় যেতে চান?" : "Where would you like to go?"} aria-label={bn ? "পেজ খুঁজুন" : "Search pages"} value={query} onChange={(event) => { setQuery(event.target.value); setActive(0); }} onKeyDown={(event) => {
-        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-          event.preventDefault();
-          setActive((index) => matches.length ? (index + (event.key === "ArrowDown" ? 1 : matches.length - 1)) % matches.length : 0);
-        }
-        if (event.key === "Enter") {
-          // Closing restores focus to the trigger. Cancel Enter's default
-          // activation so the same keystroke cannot reopen the dialog.
-          event.preventDefault();
-          if (matches[active]) navigate(matches[active].id);
-        }
-      }} /><button type="button" onClick={close} aria-label="Close search"><WorkspaceIcon name="close" size={18} /></button></div>
-      <div className="ws-command-results">
-        <small>{bn ? "পেজ" : "Go to page"}</small>
-        {matches.map((item, index) => <button type="button" key={item.id} className={active === index ? "is-selected" : ""} onClick={() => navigate(item.id)} onMouseEnter={() => setActive(index)}><WorkspaceIcon name={item.icon || item.id} /><span>{item.label}</span><WorkspaceIcon name="arrow" size={17} /></button>)}
-        {!matches.length && <p role="status">{bn ? "কোনো পেজ পাওয়া যায়নি। অন্য কিছু লিখুন।" : "No pages found. Try a different search."}</p>}
+    <dialog
+      ref={dialog}
+      className="ws-command"
+      aria-label={s("wsSearchLabel")}
+      onClose={() => { setIsOpen(false); trigger.current?.focus(); }}
+      onClick={(event) => { if (event.target === dialog.current) close(); }}
+    >
+      <div className="ws-command-input">
+        <WorkspaceIcon name="search" />
+        <input
+          ref={input}
+          /* A native textbox that controls the listbox: aria-activedescendant
+             is valid on textbox, so the highlighted option is announced. */
+          aria-autocomplete="list"
+          aria-controls={listId}
+          aria-activedescendant={activeId}
+          placeholder={s("wsSearchWhere")}
+          aria-label={s("wsSearchPages")}
+          value={query}
+          onChange={(event) => { setQuery(event.target.value); setActive(0); }}
+          onKeyDown={(event) => {
+            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+              event.preventDefault();
+              setActive((index) => matches.length ? (index + (event.key === "ArrowDown" ? 1 : matches.length - 1)) % matches.length : 0);
+            }
+            if (event.key === "Home" && matches.length) { event.preventDefault(); setActive(0); }
+            if (event.key === "End" && matches.length) { event.preventDefault(); setActive(matches.length - 1); }
+            if (event.key === "Enter") {
+              // Closing restores focus to the trigger. Cancel Enter's default
+              // activation so the same keystroke cannot reopen the dialog.
+              event.preventDefault();
+              if (matches[active]) navigate(matches[active].id);
+            }
+          }}
+        />
+        <button type="button" onClick={close} aria-label={s("wsSearchClose")}><WorkspaceIcon name="close" size={18} /></button>
       </div>
-      <footer>{bn ? "নেভিগেট করতে ↑ ↓ · খুলতে Enter · বন্ধ করতে Esc" : "↑ ↓ to navigate · Enter to open · Esc to close"}</footer>
+      <div className="ws-command-results">
+        <small id={`${listId}-label`}>{s("wsSearchGoTo")}</small>
+        <div role="listbox" id={listId} aria-labelledby={`${listId}-label`}>
+          {matches.map((item, index) => (
+            <div
+              role="option"
+              id={optionId(index)}
+              aria-selected={active === index}
+              tabIndex={-1}
+              key={item.id}
+              className={"ws-command-option" + (active === index ? " is-selected" : "")}
+              onClick={() => navigate(item.id)}
+              onMouseEnter={() => setActive(index)}
+            >
+              <WorkspaceIcon name={item.icon || item.id} /><span>{item.label}</span><WorkspaceIcon name="arrow" size={17} />
+            </div>
+          ))}
+        </div>
+        {!matches.length && <p role="status">{s("wsSearchEmpty")}</p>}
+      </div>
+      <footer>{s("wsSearchHelp")}</footer>
     </dialog>
   </>;
 }
 
 // Skeleton placeholder: shows the shape of what is coming instead of a bare spinner.
-export function WorkspaceLoading({ label = "Loading workspace…", lines = 3 }) {
+export function WorkspaceLoading({ label, lines = 3 }) {
+  const lang = useLangValue();
+  const text = label || strings(lang)("wsLoading");
   return <div className="ws-loading" role="status" aria-live="polite" aria-busy="true">
     <span className="ds-skeleton lg" aria-hidden="true" />
     {Array.from({ length: lines }, (_, index) => <span key={index} className="ds-skeleton" style={{ width: `${92 - index * 18}%` }} aria-hidden="true" />)}
-    <span className="ws-loading-text">{label}</span>
+    <span className="ws-loading-text">{text}</span>
   </div>;
 }
 
 export function CvPreview({ url, filename = "Candidate CV" }) {
+  const lang = useLangValue();
+  const s = strings(lang);
+  const errorText = useErrorText();
   const [objectUrl, setObjectUrl] = useState("");
-  const [error, setError] = useState("");
+  const [error, setError] = useState(null);
   const [loading, setLoading] = useState(false);
   const [retry, setRetry] = useState(0);
   useEffect(() => {
@@ -130,20 +195,20 @@ export function CvPreview({ url, filename = "Candidate CV" }) {
     const controller = new AbortController();
     let created = "";
     setLoading(true);
-    setError("");
+    setError(null);
     setObjectUrl("");
     api(url, { responseType: "blob", signal: controller.signal }).then((blob) => {
       if (controller.signal.aborted) return;
       created = URL.createObjectURL(blob);
       setObjectUrl(created);
-    }).catch((e) => { if (!controller.signal.aborted) setError(e.message || "Could not load this CV."); })
+    }).catch((e) => { if (!controller.signal.aborted) setError(e || new Error(s("cvPreviewFailed"))); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => { controller.abort(); if (created) URL.revokeObjectURL(created); };
-  }, [url, retry]);
+  }, [url, retry]); // eslint-disable-line react-hooks/exhaustive-deps
   return <div className="ws-cv-preview">
-    <div className="ws-cv-toolbar"><span><WorkspaceIcon name="file" size={18} />{filename}</span>{objectUrl && <a className="cr-outline-btn" href={objectUrl} download={filename.replace(/\.[^.]+$/, "") + ".pdf"}>Download PDF</a>}</div>
-    {loading && <WorkspaceLoading label="Loading secure CV preview…" />}
-    {error && <div className="ws-cv-error" role="alert"><p>{error}</p><button type="button" className="cr-outline-btn" onClick={() => setRetry((value) => value + 1)}>Try again</button></div>}
-    {objectUrl && <><iframe src={objectUrl} title={`CV preview: ${filename}`} /><p className="ws-cv-fallback">Preview not supported by your browser? <a href={objectUrl} target="_blank" rel="noreferrer">Open PDF in a new tab</a> or download it above.</p></>}
+    <div className="ws-cv-toolbar"><span><WorkspaceIcon name="file" size={18} />{filename}</span>{objectUrl && <a className="cr-outline-btn" href={objectUrl} download={filename.replace(/\.[^.]+$/, "") + ".pdf"}>{s("cvDownloadPdf")}</a>}</div>
+    {loading && <WorkspaceLoading label={s("cvPreviewLoading")} />}
+    {error && <div className="ws-cv-error" role="alert"><p>{errorText(error) || s("cvPreviewFailed")}</p><button type="button" className="cr-outline-btn" onClick={() => setRetry((value) => value + 1)}>{s("retry")}</button></div>}
+    {objectUrl && <><iframe src={objectUrl} title={s("cvPreviewTitle").replace("{name}", filename)} /><p className="ws-cv-fallback">{s("cvPreviewFallback")} <a href={objectUrl} target="_blank" rel="noreferrer">{s("cvPreviewOpenTab")}</a> {s("cvPreviewOrDownload")}</p></>}
   </div>;
 }

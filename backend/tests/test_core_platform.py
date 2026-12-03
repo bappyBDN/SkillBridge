@@ -127,7 +127,10 @@ def _request(xff=None, peer="10.0.0.9"):
 
 
 def test_client_ip_ignores_spoofed_left_entries(monkeypatch):
+    # SEC-16: unset means no trusted proxy, so X-Forwarded-For is ignored.
     monkeypatch.delenv("TRUSTED_PROXY_HOPS", raising=False)
+    assert main._client_ip(_request("6.6.6.6, 203.0.113.7")) == "10.0.0.9"
+    monkeypatch.setenv("TRUSTED_PROXY_HOPS", "1")
     assert main._client_ip(_request("6.6.6.6, 203.0.113.7")) == "203.0.113.7"
     monkeypatch.setenv("TRUSTED_PROXY_HOPS", "2")
     assert main._client_ip(_request("6.6.6.6, 203.0.113.7, 10.1.1.1")) == "203.0.113.7"

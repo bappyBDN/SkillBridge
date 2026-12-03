@@ -1,6 +1,8 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
-import { useSetLang, useLangValue } from "./i18n.js";
+import { useErrorText, useFormat, useSetLang, useLangValue } from "./i18n.js";
+import { BRAND, BrandMark } from "./brand.jsx";
+import { showDialog } from "./browserSupport.js";
 import SecurityPanel from "./SecurityPanel.jsx";
 import { useConsoleT } from "./consoleI18n.js";
 import { CvPreview, WorkspaceIcon, WorkspaceLoading, WorkspaceSearch } from "./WorkspaceUI.jsx";
@@ -13,9 +15,14 @@ import CompanyInterviewResult from "./CompanyInterviewResult.jsx";
 const AdminConsole = lazy(() => import("./AdminConsole.jsx"));
 const AgentConsole = lazy(() => import("./AgentConsole.jsx"));
 
+const COMPANY_PAGE_SIZE = 200;
+
 export default function HiringWorkspace({ role, onLogout }) {
   const C = useConsoleT();
   const CO = C.company;
+  const U = CO.ui;
+  const F = useFormat();
+  const errText = useErrorText();
   const lang = useLangValue();
   const setLang = useSetLang();
   const [page, setPage] = useState("overview");
@@ -24,6 +31,10 @@ export default function HiringWorkspace({ role, onLogout }) {
   const [needsOrganisation, setNeedsOrganisation] = useState(false);
   const [jobs, setJobs] = useState([]);
   const [applications, setApplications] = useState([]);
+  // Server-side paging (NFR-07): the API returns limit/offset/total; long lists
+  // are loaded a page at a time with "Load more" instead of being cut off.
+  const [listTotals, setListTotals] = useState({ jobs: null, applications: null });
+  const [loadingMore, setLoadingMore] = useState("");
   const [analytics, setAnalytics] = useState(null);
   const [team, setTeam] = useState([]);
   const [phaseTwo, setPhaseTwo] = useState([]);
@@ -31,11 +42,27 @@ export default function HiringWorkspace({ role, onLogout }) {
   const [detail, setDetail] = useState(null);
   const [interviewTarget, setInterviewTarget] = useState(null);
   const applicationDialog = useRef(null);
-  useEffect(() => { if (detail) applicationDialog.current?.showModal(); }, [detail]);
+  useEffect(() => { if (detail) showDialog(applicationDialog.current); }, [detail]);
   const [toast, setToast] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [memberBusy, setMemberBusy] = useState(false);
+  // FUNC-05: per-form busy flags. The ref blocks a second submit fired before
+  // React re-renders the disabled button (double click, Enter + click).
+  const [pending, setPending] = useState({});
+  const pendingRef = useRef({});
+  const guard = async (key, task) => {
+    if (pendingRef.current[key]) return;
+    pendingRef.current[key] = true;
+    setPending((current) => ({ ...current, [key]: true }));
+    try {
+      await task();
+    } finally {
+      pendingRef.current[key] = false;
+      setPending((current) => ({ ...current, [key]: false }));
+    }
+  };
+  const [salaryError, setSalaryError] = useState("");
   const [secondaryErrors, setSecondaryErrors] = useState([]);
   const [copyStatus, setCopyStatus] = useState("");
   const [companyName, setCompanyName] = useState("");
@@ -104,14 +131,7 @@ export default function HiringWorkspace({ role, onLogout }) {
   const canPublishJob = Boolean(canManageJobs && jobEligibility.can_publish);
   const canManagePipeline = workspace?.permissions?.manage_pipeline;
   const canManageTeam = workspace?.permissions?.manage_team;
-  const date = (v) =>
-    v
-      ? new Date(Number(v) * 1000).toLocaleDateString("en-GB", {
-          day: "numeric",
-          month: "short",
-          year: "numeric",
-        })
-      : "—";
+  const date = (v) => F.date(v);
   const initials = (s = "") =>
     s
       .split(/\s+/)
@@ -119,13 +139,13 @@ export default function HiringWorkspace({ role, onLogout }) {
       .slice(0, 2)
       .map((x) => x[0])
       .join("")
-      .toUpperCase() || "SB";
+      .toUpperCase() || BRAND.mark;
   const flash = (message) => {
     setToast(message);
     setError("");
   };
   const fail = (e) => {
-    setError(e.message || "Something went wrong");
+    setError(errText(e) || U.genericError);
     setToast("");
   };
   const load = async () => {
@@ -144,15 +164,19 @@ export default function HiringWorkspace({ role, onLogout }) {
           .then((identity) => setCompanyEmail(identity?.user?.email || ""))
           .catch(() => {});
       }
-      const j = await api("/company/jobs");
+      const j = await api(`/company/jobs?limit=${COMPANY_PAGE_SIZE}&offset=0`);
       setJobs(j.items || []);
+      setListTotals((t) => ({ ...t, jobs: Number.isFinite(Number(j.total)) ? Number(j.total) : null }));
       const optional = [];
       const failures = [];
       if (w.company.verified && w.permissions.manage_pipeline) {
         optional.push(
-          api("/company/applications")
-            .then((a) => setApplications(a.items || []))
-            .catch((e) => { failures.push("Applicants: " + e.message); }),
+          api(`/company/applications?limit=${COMPANY_PAGE_SIZE}&offset=0`)
+            .then((a) => {
+              setApplications(a.items || []);
+              setListTotals((t) => ({ ...t, applications: Number.isFinite(Number(a.total)) ? Number(a.total) : null }));
+            })
+            .catch((e) => { failures.push(U.failedApplicants + ": " + errText(e)); }),
         );
       } else {
         setApplications([]);
@@ -161,29 +185,59 @@ export default function HiringWorkspace({ role, onLogout }) {
         optional.push(
           api("/company/analytics")
             .then((x) => setAnalytics(x))
-            .catch((e) => { failures.push("Analytics: " + e.message); }),
+            .catch((e) => { failures.push(U.failedAnalytics + ": " + errText(e)); }),
         );
         optional.push(
           api("/company/phase-two")
             .then((p) => setPhaseTwo(p.items || []))
-            .catch((e) => { failures.push("Assessment requests: " + e.message); }),
+            .catch((e) => { failures.push(U.failedRequests + ": " + errText(e)); }),
         );
       }
       if (w.permissions.manage_team) {
         optional.push(
           api("/company/team")
             .then((t) => setTeam(t.items || []))
-            .catch((e) => { failures.push("Team: " + e.message); }),
+            .catch((e) => { failures.push(U.failedTeam + ": " + errText(e)); }),
         );
       }
       await Promise.allSettled(optional);
       setSecondaryErrors(failures);
     } catch (e) {
-      if (e.status === 409 && e.message.toLowerCase().includes("organisation")) setNeedsOrganisation(true);
+      if (e.status === 409 && String(e.message || "").toLowerCase().includes("organisation")) setNeedsOrganisation(true);
       fail(e);
     } finally {
       setBusy(false);
     }
+  };
+  const loadMore = async (kind) => {
+    const current = kind === "jobs" ? jobs : applications;
+    setLoadingMore(kind);
+    try {
+      const page = await api(`/company/${kind}?limit=${COMPANY_PAGE_SIZE}&offset=${current.length}`);
+      const seen = new Set(current.map((x) => x.id));
+      const fresh = (page.items || []).filter((x) => !seen.has(x.id));
+      if (kind === "jobs") setJobs((list) => [...list, ...fresh]);
+      else setApplications((list) => [...list, ...fresh]);
+      if (Number.isFinite(Number(page.total))) setListTotals((t) => ({ ...t, [kind]: Number(page.total) }));
+    } catch (e) {
+      fail(e);
+    } finally {
+      setLoadingMore("");
+    }
+  };
+  const moreBar = (kind) => {
+    const shown = (kind === "jobs" ? jobs : applications).length;
+    const total = listTotals[kind];
+    if (!Number.isFinite(total) || total <= shown) return null;
+    return (
+      <div className="cr-load-more">
+        <span aria-live="polite">{U.showingOf.replace("{shown}", F.number(shown)).replace("{total}", F.number(total))}</span>
+        <button type="button" className="cr-outline-btn" disabled={Boolean(loadingMore)} aria-busy={loadingMore === kind}
+          onClick={() => loadMore(kind)}>
+          {loadingMore === kind ? U.loadingMore : U.loadMore}
+        </button>
+      </div>
+    );
   };
   useEffect(() => {
     if (role !== "admin") load();
@@ -205,7 +259,7 @@ export default function HiringWorkspace({ role, onLogout }) {
         method: "POST",
         body: {},
       });
-      flash(`${application.candidate_name || "Candidate"} shortlisted. Choose the interview method next.`);
+      flash(U.shortlisted.replace("{name}", application.candidate_name || U.candidate));
       await load();
       setInterviewTarget({ ...application, shortlisted: true });
     } catch (e) {
@@ -215,32 +269,36 @@ export default function HiringWorkspace({ role, onLogout }) {
   const openInterviewSetup = (application) => {
     setInterviewTarget(application);
   };
-  const saveCompany = async (e) => {
+  const saveCompany = (e) => {
     e.preventDefault();
-    try {
-      await api("/company/profile", {
-        method: "POST",
-        body: { name: companyName, website },
-      });
-      flash("Company profile saved. Next, submit verification.");
-      await load();
-    } catch (e) {
-      fail(e);
-    }
+    return guard("company", async () => {
+      try {
+        await api("/company/profile", {
+          method: "POST",
+          body: { name: companyName, website },
+        });
+        flash(U.companySaved);
+        await load();
+      } catch (e) {
+        fail(e);
+      }
+    });
   };
-  const submitVerification = async (e) => {
+  const submitVerification = (e) => {
     e.preventDefault();
-    try {
-      const r = await api("/company/verification", {
-        method: "POST",
-        body: verification,
-      });
-      flash(r.message);
-      setVerificationForm(false);
-      await load();
-    } catch (e) {
-      fail(e);
-    }
+    return guard("verification", async () => {
+      try {
+        const r = await api("/company/verification", {
+          method: "POST",
+          body: verification,
+        });
+        flash(r.message || U.verificationSubmitted);
+        setVerificationForm(false);
+        await load();
+      } catch (e) {
+        fail(e);
+      }
+    });
   };
   const setJob = (key, value) => setJobForm((v) => ({ ...v, [key]: value }));
   const editJob = (j) => {
@@ -264,8 +322,17 @@ export default function HiringWorkspace({ role, onLogout }) {
     setJobEditId(j.id);
     setPage("jobs");
   };
-  const submitJob = async (e) => {
+  const submitJob = (e) => {
     e.preventDefault();
+    if (pendingRef.current.job) return;
+    const min = jobForm.salary_min === "" ? null : Number(jobForm.salary_min);
+    const max = jobForm.salary_max === "" ? null : Number(jobForm.salary_max);
+    if (min != null && max != null && min > max) {
+      setSalaryError(U.salaryRange);
+      document.getElementById("cr-salary-min")?.focus();
+      return;
+    }
+    setSalaryError("");
     const payload = {
       ...jobForm,
       salary_min: jobForm.salary_min === "" ? null : Number(jobForm.salary_min),
@@ -283,6 +350,7 @@ export default function HiringWorkspace({ role, onLogout }) {
         .map((x) => x.trim())
         .filter(Boolean),
     };
+    return guard("job", async () => {
     try {
       if (jobEditId && jobEditId !== "new")
         await api("/company/jobs/" + jobEditId, {
@@ -307,11 +375,12 @@ export default function HiringWorkspace({ role, onLogout }) {
         eligibility: "",
         hard_requirements: "",
       });
-      flash(jobEditId ? "Job changes saved." : "Job draft created.");
+      flash(jobEditId && jobEditId !== "new" ? U.jobSaved : U.jobCreated);
       await load();
     } catch (e) {
       fail(e);
     }
+    });
   };
   const publishJob = async (id) => {
     try {
@@ -320,8 +389,8 @@ export default function HiringWorkspace({ role, onLogout }) {
       });
       flash(
         r.status === "published"
-          ? "Job published."
-          : "Job submitted for platform review.",
+          ? U.jobPublished
+          : U.jobSubmitted,
       );
       await load();
     } catch (e) {
@@ -334,7 +403,7 @@ export default function HiringWorkspace({ role, onLogout }) {
         method: "POST",
         body: { status, reason: "Company requested status change" },
       });
-      flash("Job status updated.");
+      flash(U.jobStatusUpdated);
       await load();
     } catch (e) {
       fail(e);
@@ -343,7 +412,7 @@ export default function HiringWorkspace({ role, onLogout }) {
   const moveStage = async (id, stage) => {
     // The backend rejects final decisions without a human reason; say so first.
     if (["rejected", "hired", "offer_declined", "closed"].includes(stage) && stageReason.trim().length < 3) {
-      setError("A reason (at least 3 characters) is required to move an application to " + stage.replaceAll("_", " ") + ".");
+      setError(U.stageReasonRequired.replace("{stage}", stage.replaceAll("_", " ")));
       return;
     }
     try {
@@ -353,25 +422,27 @@ export default function HiringWorkspace({ role, onLogout }) {
       });
       setStageReason("");
       await openApplication(id);
-      flash("Candidate pipeline updated.");
+      flash(U.pipelineUpdated);
       await load();
     } catch (e) {
       fail(e);
     }
   };
-  const addNote = async (e) => {
+  const addNote = (e) => {
     e.preventDefault();
-    try {
-      await api("/company/applications/" + selected + "/notes", {
-        method: "POST",
-        body: { body: note },
-      });
-      setNote("");
-      await openApplication(selected);
-      flash("Private recruiter note added.");
-    } catch (e) {
-      fail(e);
-    }
+    return guard("note", async () => {
+      try {
+        await api("/company/applications/" + selected + "/notes", {
+          method: "POST",
+          body: { body: note },
+        });
+        setNote("");
+        await openApplication(selected);
+        flash(U.noteAdded);
+      } catch (e) {
+        fail(e);
+      }
+    });
   };
   const sendInvite = async (invitation) => {
     if (memberBusy) return;
@@ -396,13 +467,13 @@ export default function HiringWorkspace({ role, onLogout }) {
     sendInvite(teamForm);
   };
   const changeMemberRole = async (member, newRole) => {
-    if (newRole === "revoked" && !window.confirm(`Revoke workspace access for ${member.email}?`)) return;
+    if (newRole === "revoked" && !window.confirm(U.revokeConfirm.replace("{email}", member.email))) return;
     setMemberBusy(true);
     try {
       await api("/company/team/" + member.id, { method: "PATCH", body: { role: newRole } });
       const result = await api("/company/team");
       setTeam(result.items || []);
-      flash(newRole === "revoked" ? "Workspace access revoked." : "Team permissions updated.");
+      flash(newRole === "revoked" ? U.accessRevoked : U.permissionsUpdated);
     } catch (e) { fail(e); }
     finally { setMemberBusy(false); }
   };
@@ -413,7 +484,7 @@ export default function HiringWorkspace({ role, onLogout }) {
     try {
       await api("/company/team/accept/" + encodeURIComponent(inviteToken.trim()), { method: "POST" });
       setInviteToken("");
-      flash("Organisation invitation accepted. Refreshing workspace.");
+      flash(U.invitationAccepted);
       await load();
     } catch (e) {
       fail(e);
@@ -422,7 +493,7 @@ export default function HiringWorkspace({ role, onLogout }) {
   const createPhase = async (e) => {
     e.preventDefault();
     if (!selectedApp) {
-      fail(new Error("Choose an applicant first."));
+      fail(new Error(U.chooseApplicant));
       return;
     }
     try {
@@ -447,7 +518,7 @@ export default function HiringWorkspace({ role, onLogout }) {
       ) {
         fail(
           new Error(
-            "Add syllabus and rubric criteria; difficulty percentages must total 100.",
+            U.phaseInvalid,
           ),
         );
         return;
@@ -554,7 +625,7 @@ export default function HiringWorkspace({ role, onLogout }) {
     return (
       <main className="cr-onboard">
         <div className="cr-onboard-brand">
-          TalentForge<span>.</span>
+          {BRAND.name}<span>.</span>
         </div>
         <section className="cr-onboard-card">
           <div className="cr-kicker">{CO.onboarding.kicker}</div>
@@ -569,7 +640,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                 onChange={(e) => setCompanyName(e.target.value)}
                 required
                 minLength={2}
-                placeholder="e.g. Northstar Technologies"
+                placeholder={U.companyNamePh}
               />
             </label>
             <label>
@@ -580,38 +651,38 @@ export default function HiringWorkspace({ role, onLogout }) {
                 placeholder="https://company.com"
               />
             </label>
-            <button className="cr-primary" disabled={busy}>
-              {CO.onboarding.create} <span>→</span>
+            <button className="cr-primary" disabled={busy || pending.company} aria-busy={Boolean(pending.company)}>
+              {pending.company ? U.saving : CO.onboarding.create} <span aria-hidden="true">→</span>
             </button>
           </form>
           <div className="cr-onboard-divider">
-            <span>OR</span>
+            <span>{U.or}</span>
           </div>
           <form onSubmit={acceptInvite}>
             <label>
-              Have a team invitation? Enter its token
+              {U.inviteTokenLabel}
               <input
                 value={inviteToken}
                 onChange={(e) => setInviteToken(e.target.value)}
                 required
-                placeholder="Paste invitation token"
+                placeholder={U.inviteTokenPh}
               />
             </label>
-            <button className="cr-outline-btn" disabled={memberBusy}>{memberBusy ? "Joining…" : "Accept team invitation"}</button>
+            <button className="cr-outline-btn" disabled={memberBusy}>{memberBusy ? U.joining : U.acceptInvitation}</button>
           </form>
           {error && !error.toLowerCase().includes("organisation") && <p className="cr-error" role="alert">{error}</p>}
-          <button type="button" className="cr-text-btn" onClick={onLogout}>Sign out</button>
+          <button type="button" className="cr-text-btn" onClick={onLogout}>{C.common.signOut}</button>
         </section>
       </main>
     );
   return (
     <div className="cr-app">
-      <a className="ws-skip-link" href="#company-content">Skip to content</a>
+      <a className="ws-skip-link" href="#company-content">{U.skipToContent}</a>
       <aside className="cr-sidebar">
         <div className="cr-brand">
-          <span className="cr-brand-mark">TF</span>
+          <BrandMark className="cr-brand-mark" />
           <span>
-            TalentForge<span className="cr-brand-dot">.</span>
+            {BRAND.name}<span className="cr-brand-dot">.</span>
             <small>{CO.brand}</small>
           </span>
         </div>
@@ -620,7 +691,7 @@ export default function HiringWorkspace({ role, onLogout }) {
             {initials(workspace?.company?.name)}
           </div>
           <div>
-            <strong>{workspace?.company?.name || "Your organisation"}</strong>
+            <strong>{workspace?.company?.name || U.yourOrganisation}</strong>
             <small>
               {workspace?.company?.role === "owner"
                 ? CO.owner
@@ -696,7 +767,7 @@ export default function HiringWorkspace({ role, onLogout }) {
             >
               <WorkspaceIcon name="refresh" size={18} />
             </button>
-            <select className="ws-language" aria-label="Language" value={lang} onChange={(event) => setLang(event.target.value)}><option value="en">English</option><option value="bn">বাংলা</option></select>
+            <select className="ws-language" aria-label={U.language} value={lang} onChange={(event) => setLang(event.target.value)}><option value="en">English</option><option value="bn">বাংলা</option></select>
             <div className="cr-top-avatar">
               {initials(workspace?.company?.name)}
             </div>
@@ -707,21 +778,23 @@ export default function HiringWorkspace({ role, onLogout }) {
         </header>
         <div className="cr-content" id="company-content" tabIndex={-1} aria-busy={busy}>
           {!workspace && busy && <WorkspaceLoading />}
-          {toast && (
-            <div className="cr-toast" role="status">
-              <span>✓</span>
-              {toast}
-              <button type="button" aria-label="Dismiss" onClick={() => setToast("")}>×</button>
-            </div>
-          )}
+          <div className="cr-toast-region" role="status" aria-live="polite" aria-atomic="true">
+            {toast && (
+              <div className="cr-toast">
+                <span aria-hidden="true">✓</span>
+                {toast}
+                <button type="button" aria-label={C.common.dismiss} onClick={() => setToast("")}>×</button>
+              </div>
+            )}
+          </div>
           {error &&
             !needsOrganisation && (
               <div className="cr-error-banner" role="alert">
                 {error}
-                <button type="button" aria-label="Dismiss" onClick={() => setError("")}>×</button>
+                <button type="button" aria-label={C.common.dismiss} onClick={() => setError("")}>×</button>
               </div>
             )}
-          {secondaryErrors.length > 0 && <div className="cr-error-banner" role="alert"><div><strong>Some workspace data could not be refreshed.</strong>{secondaryErrors.map((message) => <p key={message}>{message}</p>)}</div><button type="button" className="cr-outline-btn" onClick={load} disabled={busy}>Retry</button></div>}
+          {secondaryErrors.length > 0 && <div className="cr-error-banner" role="alert"><div><strong>{U.partialRefresh}</strong>{secondaryErrors.map((message) => <p key={message}>{message}</p>)}</div><button type="button" className="cr-outline-btn" onClick={load} disabled={busy}>{U.retry}</button></div>}
           {workspace && workspace.verification?.status !== "verified" && (
             <div className="cr-verification-banner">
               <div>
@@ -796,7 +869,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                 <div className="cr-panel">
                   <div className="cr-panel-head">
                     <div>
-                      <h2>Recent applicants</h2>
+                      <h2>{U.recentApplicants}</h2>
                       <p>Latest applications across your roles</p>
                     </div>
                     <button
@@ -840,7 +913,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                 <div className="cr-panel">
                   <div className="cr-panel-head">
                     <div>
-                      <h2>Hiring activity</h2>
+                      <h2>{U.hiringActivity}</h2>
                       <p>Application stages</p>
                     </div>
                   </div>
@@ -869,7 +942,7 @@ export default function HiringWorkspace({ role, onLogout }) {
               <div className="cr-panel cr-jobs-panel">
                 <div className="cr-panel-head">
                   <div>
-                    <h2>Your jobs</h2>
+                    <h2>{U.yourJobs}</h2>
                     <p>Manage drafts, published roles and review status</p>
                   </div>
                   <button
@@ -940,7 +1013,7 @@ export default function HiringWorkspace({ role, onLogout }) {
             <section>
               <div className="cr-page-heading">
                 <div>
-                  <div className="cr-kicker">Job management</div>
+                  <div className="cr-kicker">{U.jobManagement}</div>
                   <h1>{jobEditId ? "Edit job" : "Your jobs"}</h1>
                   <p>
                     Create, review and manage every opportunity from one place.
@@ -1065,27 +1138,35 @@ export default function HiringWorkspace({ role, onLogout }) {
                       </select>
                     </label>
                     <label>
-                      Minimum salary
+                      {U.salaryMin}
                       <input
+                        id="cr-salary-min"
                         type="number"
                         min="0"
                         value={jobForm.salary_min}
-                        onChange={(e) => setJob("salary_min", e.target.value)}
-                        placeholder="Optional"
+                        onChange={(e) => { setJob("salary_min", e.target.value); setSalaryError(""); }}
+                        placeholder={U.optional}
+                        aria-invalid={salaryError ? true : undefined}
+                        aria-describedby={salaryError ? "cr-salary-error" : undefined}
                       />
                     </label>
                     <label>
-                      Maximum salary
+                      {U.salaryMax}
                       <input
                         type="number"
                         min="0"
                         value={jobForm.salary_max}
-                        onChange={(e) => setJob("salary_max", e.target.value)}
-                        placeholder="Optional"
+                        onChange={(e) => { setJob("salary_max", e.target.value); setSalaryError(""); }}
+                        placeholder={U.optional}
+                        aria-invalid={salaryError ? true : undefined}
+                        aria-describedby={salaryError ? "cr-salary-error" : undefined}
                       />
                     </label>
+                    {salaryError && (
+                      <p id="cr-salary-error" className="cr-error cr-span-2" role="alert">{salaryError}</p>
+                    )}
                     <label>
-                      Salary currency
+                      {U.salaryCurrency}
                       <select
                         value={jobForm.salary_currency}
                         onChange={(e) =>
@@ -1098,7 +1179,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                       </select>
                     </label>
                     <label>
-                      Application deadline
+                      {U.deadline}
                       <input
                         type="date"
                         value={jobForm.deadline}
@@ -1106,18 +1187,18 @@ export default function HiringWorkspace({ role, onLogout }) {
                       />
                     </label>
                     <label className="cr-span-2">
-                      Job description
+                      {U.jobDescription}
                       <textarea
                         required
                         minLength={20}
                         rows="6"
                         value={jobForm.description}
                         onChange={(e) => setJob("description", e.target.value)}
-                        placeholder="Describe the role, responsibilities and what success looks like..."
+                        placeholder={U.jobDescriptionPh}
                       />
                     </label>
                     <label className="cr-span-2">
-                      Required skills <small>Comma-separated</small>
+                      {U.requiredSkills} <small>{U.commaSeparated}</small>
                       <input
                         value={jobForm.required_skills}
                         onChange={(e) =>
@@ -1127,7 +1208,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                       />
                     </label>
                     <label className="cr-span-2">
-                      Preferred skills <small>Comma-separated</small>
+                      {U.preferredSkills} <small>{U.commaSeparated}</small>
                       <input
                         value={jobForm.preferred_skills}
                         onChange={(e) =>
@@ -1137,7 +1218,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                       />
                     </label>
                     <label className="cr-span-2">
-                      Eligibility criteria
+                      {U.eligibility}
                       <textarea
                         rows="2"
                         value={jobForm.eligibility}
@@ -1145,7 +1226,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                       />
                     </label>
                     <label className="cr-span-2">
-                      Hard requirements <small>One per line</small>
+                      {U.hardRequirements} <small>{U.onePerLine}</small>
                       <textarea
                         rows="3"
                         value={jobForm.hard_requirements}
@@ -1158,21 +1239,23 @@ export default function HiringWorkspace({ role, onLogout }) {
                   <div className="cr-form-footer">
                     <span>
                       {jobEligibility.can_publish
-                        ? "Jobs are saved as drafts and can be submitted for platform review."
+                        ? U.jobsDraftReview
                         : jobEligibility.reason ||
-                          "Jobs are saved as drafts. Verified organisations can submit them for review."}
+                          U.jobsDraftVerified}
                     </span>
                     <button
                       className="cr-primary"
                       disabled={
-                        busy || (jobEditId === "new" && !canCreateJob)
+                        busy || pending.job || (jobEditId === "new" && !canCreateJob)
                       }
+                      aria-busy={Boolean(pending.job)}
                     >
-                      Save job draft
+                      {pending.job ? U.saving : U.saveJobDraft}
                     </button>
                   </div>
                 </form>
               )}
+              {moreBar("jobs")}
               <div className="cr-job-list">
                 {jobs.map((j) => (
                   <article className="cr-job-card" key={j.id}>
@@ -1195,7 +1278,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                         ))}
                       </div>
                       <small>
-                        Created {date(j.created)} · Revision {j.revision || 1}
+                        {U.created} {date(j.created)} · {U.revision} {j.revision || 1}
                       </small>
                     </div>
                     <div className="cr-job-actions">
@@ -1273,8 +1356,8 @@ export default function HiringWorkspace({ role, onLogout }) {
             <section>
               <div className="cr-page-heading">
                 <div>
-                  <div className="cr-kicker">Talent pipeline</div>
-                  <h1>Applicants</h1>
+                  <div className="cr-kicker">{U.talentPipeline}</div>
+                  <h1>{CO.nav.applicants}</h1>
                   <p>
                     Review applications with candidate-consented evidence and
                     human-led decisions.
@@ -1303,6 +1386,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                 </select>
                 <span>{filteredApps.length} applicants</span>
               </div>
+              {moreBar("applications")}
               <div className="cr-pipeline">
                 {stages.slice(0, 6).map(([key, label]) => (
                   <div className="cr-pipeline-col" key={key}>
@@ -1341,7 +1425,7 @@ export default function HiringWorkspace({ role, onLogout }) {
               <div className="cr-panel cr-applicant-table">
                 <div className="cr-panel-head">
                   <div>
-                    <h2>All applications</h2>
+                    <h2>{U.allApplications}</h2>
                     <p>Detailed list across your organisation</p>
                   </div>
                 </div>
@@ -1422,8 +1506,8 @@ export default function HiringWorkspace({ role, onLogout }) {
             <section>
               <div className="cr-page-heading">
                 <div>
-                  <div className="cr-kicker">Role-specific evaluation</div>
-                  <h1>Second-phase assessments</h1>
+                  <div className="cr-kicker">{U.roleEvaluation}</div>
+                  <h1>{U.secondPhase}</h1>
                   <p>
                     Configure job-specific tasks with a clear syllabus, rubric
                     and candidate notice.
@@ -1440,7 +1524,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                 <div className="cr-panel cr-form-panel">
                   <div className="cr-panel-head">
                     <div>
-                      <h2>Configure an assessment</h2>
+                      <h2>{U.configureAssessment}</h2>
                       <p>
                         Choose an applicant, define the scope and set fair,
                         job-relevant criteria.
@@ -1732,7 +1816,7 @@ export default function HiringWorkspace({ role, onLogout }) {
               <div className="cr-panel">
                 <div className="cr-panel-head">
                   <div>
-                    <h2>Assessment requests</h2>
+                    <h2>{U.assessmentRequests}</h2>
                     <p>Saved configurations and their review status</p>
                   </div>
                 </div>
@@ -1793,8 +1877,8 @@ export default function HiringWorkspace({ role, onLogout }) {
             <section>
               <div className="cr-page-heading">
                 <div>
-                  <div className="cr-kicker">Hiring performance</div>
-                  <h1>Analytics</h1>
+                  <div className="cr-kicker">{U.hiringPerformance}</div>
+                  <h1>{CO.nav.analytics}</h1>
                   <p>
                     Understand pipeline volume and role performance. Counts are
                     descriptive, not candidate quality rankings.
@@ -1831,7 +1915,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                 <div className="cr-panel">
                   <div className="cr-panel-head">
                     <div>
-                      <h2>Pipeline distribution</h2>
+                      <h2>{U.pipelineDistribution}</h2>
                       <p>Current application counts by stage</p>
                     </div>
                   </div>
@@ -1855,7 +1939,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                 <div className="cr-panel">
                   <div className="cr-panel-head">
                     <div>
-                      <h2>Role performance</h2>
+                      <h2>{U.rolePerformance}</h2>
                       <p>Application volume by job</p>
                     </div>
                   </div>
@@ -1876,8 +1960,8 @@ export default function HiringWorkspace({ role, onLogout }) {
             <section>
               <div className="cr-page-heading">
                 <div>
-                  <div className="cr-kicker">Organisation access</div>
-                  <h1>Team members</h1>
+                  <div className="cr-kicker">{U.organisationAccess}</div>
+                  <h1>{U.teamMembers}</h1>
                   <p>Invite colleagues with least-privilege roles.</p>
                 </div>
               </div>
@@ -1892,7 +1976,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                   onSubmit={inviteMember}
                 >
                   <div>
-                    <h2>Invite a teammate</h2>
+                    <h2>{U.inviteTeammate}</h2>
                     <p>
                       Invitation token is generated for secure manual delivery.
                     </p>
@@ -1951,7 +2035,7 @@ export default function HiringWorkspace({ role, onLogout }) {
               <div className="cr-panel">
                 <div className="cr-panel-head">
                   <div>
-                    <h2>Workspace access</h2>
+                    <h2>{U.workspaceAccess}</h2>
                     <p>Current invitations and active memberships</p>
                   </div>
                 </div>
@@ -1993,20 +2077,18 @@ export default function HiringWorkspace({ role, onLogout }) {
             <section>
               <div className="cr-page-heading">
                 <div>
-                  <div className="cr-kicker">Organisation profile</div>
-                  <h1>Company settings</h1>
-                  <p>
-                    Manage your organisation identity and verification details.
-                  </p>
+                  <div className="cr-kicker">{U.orgProfileKicker}</div>
+                  <h1>{CO.nav.settings}</h1>
+                  <p>{U.settingsIntro}</p>
                 </div>
               </div>
               <div className="cr-settings-grid">
                 <div className="cr-panel">
-                  <h2>Company profile</h2>
+                  <h2>{U.companyProfile}</h2>
                   {isOwner ? (
                     <form onSubmit={saveCompany}>
                       <label>
-                        Organisation name
+                        {U.organisationName}
                         <input
                           required
                           value={companyName}
@@ -2014,23 +2096,24 @@ export default function HiringWorkspace({ role, onLogout }) {
                         />
                       </label>
                       <label>
-                        Website
+                        {U.website}
                         <input
                           value={website}
                           onChange={(e) => setWebsite(e.target.value)}
                         />
                       </label>
-                      <button className="cr-primary">Save profile</button>
+                      <button className="cr-primary" disabled={Boolean(pending.company)} aria-busy={Boolean(pending.company)}>
+                        {pending.company ? U.saving : U.saveProfile}
+                      </button>
                     </form>
                   ) : (
                     <p>
-                      Only the organisation owner can edit company identity
-                      details.
+                      {U.ownerOnly}
                     </p>
                   )}
                 </div>
                 <div className="cr-panel">
-                  <h2>Verification status</h2>
+                  <h2>{U.verificationStatus}</h2>
                   <span
                     className={
                       "cr-status cr-status-" +
@@ -2043,7 +2126,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                   </span>
                   <p>
                     {workspace?.verification?.decision_reason ||
-                      "Company verification is required before public job publishing and applicant access."}
+                      U.verificationRequired}
                   </p>
                   {isOwner && (
                     <button
@@ -2051,8 +2134,8 @@ export default function HiringWorkspace({ role, onLogout }) {
                       onClick={() => setVerificationForm(!verificationForm)}
                     >
                       {verificationForm
-                        ? "Cancel"
-                        : "Submit / update verification"}
+                        ? C.common.cancel
+                        : U.submitVerification}
                     </button>
                   )}
                 </div>
@@ -2064,17 +2147,13 @@ export default function HiringWorkspace({ role, onLogout }) {
                 >
                   <div className="cr-panel-head">
                     <div>
-                      <h2>Organisation verification</h2>
-                      <p>
-                        Provide legal details and a reference to supporting
-                        evidence. Do not upload sensitive identity documents
-                        through this prototype.
-                      </p>
+                      <h2>{U.orgVerification}</h2>
+                      <p>{U.orgVerificationIntro}</p>
                     </div>
                   </div>
                   <div className="cr-form-grid">
                     <label>
-                      Legal organisation name
+                      {U.legalName}
                       <input
                         required
                         value={verification.legal_name}
@@ -2087,7 +2166,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                       />
                     </label>
                     <label>
-                      Country
+                      {U.country}
                       <input
                         required
                         value={verification.country}
@@ -2100,7 +2179,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                       />
                     </label>
                     <label>
-                      Business registration ID
+                      {U.businessId}
                       <input
                         value={verification.business_id}
                         onChange={(e) =>
@@ -2112,7 +2191,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                       />
                     </label>
                     <label className="cr-span-2">
-                      Evidence reference / notes
+                      {U.evidenceNote}
                       <textarea
                         required
                         minLength="10"
@@ -2126,8 +2205,8 @@ export default function HiringWorkspace({ role, onLogout }) {
                       />
                     </label>
                   </div>
-                  <button className="cr-primary">
-                    Submit for verification review
+                  <button className="cr-primary" disabled={Boolean(pending.verification)} aria-busy={Boolean(pending.verification)}>
+                    {pending.verification ? U.saving : U.submitForReview}
                   </button>
                 </form>
               )}
@@ -2136,11 +2215,11 @@ export default function HiringWorkspace({ role, onLogout }) {
           {page === "security" && (
             <SecurityPanel S={CO.security} email={companyEmail} />
           )}
-          {busy && <div className="cr-loading">Refreshing workspace…</div>}
+          {busy && <div className="cr-loading">{U.refreshing}</div>}
         </div>
         <footer className="cr-footer">
-          <span>TalentForge Global · Company workspace</span>
-          <span>Evidence-led hiring · Human decisions · Privacy by design</span>
+          <span>{BRAND.name} Global · {CO.brand}</span>
+          <span>{U.footerPrinciples}</span>
         </footer>
       </main>
       {detail && (
@@ -2154,12 +2233,13 @@ export default function HiringWorkspace({ role, onLogout }) {
           <aside className="cr-drawer" onClick={(e) => e.stopPropagation()}>
             <div className="cr-drawer-head">
               <div>
-                <div className="cr-kicker">Application report</div>
+                <div className="cr-kicker">{U.applicationReport}</div>
                 <h2 id="application-report-title">{detail.candidate_name}</h2>
                 <p>{detail.job_title}</p>
               </div>
               <button
-                aria-label="Close application report"
+                type="button"
+                aria-label={U.closeApplication}
                 onClick={() => {
                   setDetail(null);
                   setSelected(null);
@@ -2169,35 +2249,32 @@ export default function HiringWorkspace({ role, onLogout }) {
               </button>
             </div>
             <div className="cr-drawer-body">
+              {detail.candidate_data_available === false && (
+                <div className="cr-report-note" role="status" data-testid="candidate-data-unavailable">
+                  <p>{U.candidateDataUnavailable}</p>
+                </div>
+              )}
               <div className="cr-report-note">
-                <strong>Evidence visibility</strong>
-                <p>
-                  This candidate applied to your job, so their CV is available to
-                  this workspace only. Assessment scores and the Skill Passport are
-                  shown only when the candidate has shared results for this
-                  application.
-                </p>
+                <strong>{U.evidenceVisibility}</strong>
+                <p>{U.evidenceVisibilityBody}</p>
               </div>
               <div className="cr-report-section">
-                <h3>Application status</h3>
+                <h3>{U.applicationStatus}</h3>
                 <span data-tone={statusTone(detail.status)} className={"cr-stage cr-stage-" + detail.status}>
                   {detail.status.replaceAll("_", " ")}
                 </span>
-                <p>Applied {date(detail.created)}</p>
+                <p>{U.applied} {date(detail.created)}</p>
               </div>
               <div className="cr-report-section">
-                <h3>Interview setup</h3>
-                <p className="cr-footnote">
-                  Shortlisting does not reject anyone. Choose a manual/Zoom interview or an AI
-                  interview; AI answers are visible only after a platform admin approves them.
-                </p>
+                <h3>{U.interviewSetup}</h3>
+                <p className="cr-footnote">{U.interviewSetupBody}</p>
                 <div className="cr-row-actions">
                   {!detail.shortlisted && canManagePipeline && (
                     <button
                       className="cr-outline-btn"
                       onClick={() => shortlistCandidate(detail)}
                     >
-                      Shortlist candidate
+                      {U.shortlist}
                     </button>
                   )}
                   {detail.shortlisted && canManagePipeline && (
@@ -2206,17 +2283,17 @@ export default function HiringWorkspace({ role, onLogout }) {
                       onClick={() => openInterviewSetup(detail)}
                     >
                       {detail.interview_method && detail.interview_method !== "none"
-                        ? "View / change interview"
-                        : "Set up interview"}
+                        ? U.changeInterview
+                        : U.setUpInterview}
                     </button>
                   )}
                   {detail.shortlisted && (
                     <span className="status-pill status-review">
                       {detail.interview_method === "zoom"
-                        ? "Manual / Zoom"
+                        ? U.manualZoom
                         : detail.interview_method === "ai"
-                          ? "AI interview"
-                          : "Shortlisted"}
+                          ? U.aiInterview
+                          : U.shortlistedLabel}
                     </span>
                   )}
                 </div>
@@ -2226,15 +2303,15 @@ export default function HiringWorkspace({ role, onLogout }) {
                 />
               </div>
               <div className="cr-report-section">
-                <h3>Candidate CV</h3>
-                {detail.candidate_cv?.available ? (
+                <h3>{U.candidateCv}</h3>
+                {detail.candidate_data_available !== false && detail.candidate_cv?.available ? (
                   <CvPreview url={detail.candidate_cv.url} filename={detail.candidate_cv.filename} />
                 ) : (
-                  <p className="cr-muted-box">This candidate has not uploaded a CV.</p>
+                  <p className="cr-muted-box">{detail.candidate_data_available === false ? U.candidateDataUnavailableShort : U.noCv}</p>
                 )}
               </div>
               <div className="cr-report-section">
-                <h3>Required job skills vs candidate evidence</h3>
+                <h3>{U.skillsVsEvidence}</h3>
                 <div className="cr-tags">
                   {(detail.candidate_skills || detail.required_skills || []).map(
                     (s, index) => {
@@ -2263,13 +2340,15 @@ export default function HiringWorkspace({ role, onLogout }) {
                 )}
                 <p className="cr-footnote">
                   {detail.results_shared
-                    ? "Claimed and verified skill evidence is shown because the candidate shared results for this application."
-                    : "The candidate has not shared assessment evidence for this application."}
+                    ? U.evidenceShared
+                    : U.evidenceNotShared}
                 </p>
               </div>
               <div className="cr-report-section">
-                <h3>Shared assessment evidence</h3>
-                {detail.results_shared ? (
+                <h3>{U.sharedEvidence}</h3>
+                {detail.candidate_data_available === false ? (
+                  <p className="cr-muted-box">{U.candidateDataUnavailableShort}</p>
+                ) : detail.results_shared ? (
                   detail.assessment_history?.map((r, idx) => (
                     <div key={r.attempt_id || r.id || idx} className="cr-score-card">
                       <strong>
@@ -2279,27 +2358,26 @@ export default function HiringWorkspace({ role, onLogout }) {
                       <div>
                         <b>{r.result_status}</b>
                         <span>
-                          {r.finished ? date(r.finished) : "Date unavailable"} ·{" "}
+                          {r.finished ? date(r.finished) : U.dateUnavailable} ·{" "}
                           {r.scale}
                         </span>
-                        <small>Integrity: {r.integrity_summary}</small>
+                        <small>{U.integrity}: {r.integrity_summary}</small>
                       </div>
                     </div>
                   ))
                 ) : (
                   <p className="cr-muted-box">
-                    Candidate has not shared assessment results for this
-                    application.
+                    {U.resultsNotShared}
                   </p>
                 )}
               </div>
               {detail.results_shared && detail.passport && (
                 <div className="cr-report-section">
-                  <h3>Skill Passport</h3>
+                  <h3>{U.skillPassport}</h3>
                   <div className="cr-passport-card">
                     <strong>{detail.passport.holder || detail.candidate_name}</strong>
                     <small>
-                      Issued {detail.passport.issued || "—"} · expires{" "}
+                      {U.issued} {detail.passport.issued || "—"} · {U.expires}{" "}
                       {detail.passport.expires || "—"}
                     </small>
                     <div className="cr-tags">
@@ -2321,19 +2399,19 @@ export default function HiringWorkspace({ role, onLogout }) {
                       target="_blank"
                       rel="noreferrer"
                     >
-                      Open public passport ↗
+                      {U.openPassport} ↗
                     </a>
                   </div>
                 </div>
               )}
               {canManagePipeline && (
                 <div className="cr-report-section">
-                  <h3>Move through pipeline</h3>
+                  <h3>{U.movePipeline}</h3>
                   <label>
-                    New stage
+                    {U.newStage}
                     <select id="cr-stage-select" defaultValue="">
                       <option value="" disabled>
-                        Select a stage
+                        {U.selectStage}
                       </option>
                       {(stageTransitions[detail.status] || []).map((s) => (
                         <option key={s} value={s}>{s.replaceAll("_", " ")}</option>
@@ -2341,11 +2419,11 @@ export default function HiringWorkspace({ role, onLogout }) {
                     </select>
                   </label>
                   <label>
-                    Decision / transition reason
+                    {U.transitionReason}
                     <input
                       value={stageReason}
                       onChange={(e) => setStageReason(e.target.value)}
-                      placeholder="Required to reject, hire, decline or close"
+                      placeholder={U.transitionReasonPh}
                     />
                   </label>
                   <button
@@ -2356,7 +2434,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                       if (s) moveStage(selected, s);
                     }}
                   >
-                    Update application stage
+                    {U.updateStage}
                   </button>
                   <button
                     className="cr-outline-btn"
@@ -2366,33 +2444,39 @@ export default function HiringWorkspace({ role, onLogout }) {
                       setDetail(null);
                     }}
                   >
-                    Configure phase-two assessment
+                    {U.configurePhaseTwo}
                   </button>
                 </div>
               )}{" "}
               {canManagePipeline && (
                 <div className="cr-report-section">
-                  <h3>Private recruiter notes</h3>
+                  <h3 id="cr-notes-title">{U.privateNotes}</h3>
                   {detail.notes?.map((n) => (
                     <div key={n.id || n.created} className="cr-note-item">
                       <p>{n.body}</p>
                       <small>{date(n.created)}</small>
                     </div>
                   ))}
-                  <form onSubmit={addNote}>
+                  <form onSubmit={addNote} aria-labelledby="cr-notes-title">
+                    <label htmlFor="cr-note-field">{U.noteLabel}</label>
                     <textarea
+                      id="cr-note-field"
                       rows="3"
                       required
                       value={note}
                       onChange={(e) => setNote(e.target.value)}
-                      placeholder="Add a structured, job-related note for your team..."
+                      placeholder={U.notePh}
+                      aria-describedby="cr-note-help"
                     />
-                    <button className="cr-outline-btn">Add note</button>
+                    <small id="cr-note-help" className="cr-footnote">{U.noteHelp}</small>
+                    <button className="cr-outline-btn" disabled={Boolean(pending.note)} aria-busy={Boolean(pending.note)}>
+                      {pending.note ? U.saving : U.addNote}
+                    </button>
                   </form>
                 </div>
               )}
               <div className="cr-report-section">
-                <h3>Decision history</h3>
+                <h3>{U.decisionHistory}</h3>
                 {detail.history?.map((h) => (
                   <div key={h.id || `${h.created}-${h.to_stage}`} className="cr-history-item">
                     <strong>
@@ -2404,7 +2488,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                   </div>
                 ))}
                 {!detail.history?.length && (
-                  <p className="cr-footnote">No stage changes recorded yet.</p>
+                  <p className="cr-footnote">{U.noHistory}</p>
                 )}
               </div>
             </div>
@@ -2416,7 +2500,7 @@ export default function HiringWorkspace({ role, onLogout }) {
           application={interviewTarget}
           onClose={() => setInterviewTarget(null)}
           onSaved={async () => {
-            flash("Interview details saved. The candidate was notified.");
+            flash(U.interviewSaved);
             await load();
             if (detail) await openApplication(interviewTarget.application_id);
           }}

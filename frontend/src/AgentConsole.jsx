@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
+import { useErrorText } from "./i18n.js";
+import { BRAND } from "./brand.jsx";
 import "./agent-console.css";
 
 /**
@@ -170,6 +172,7 @@ function missingRequirement(intent, payload) {
 }
 
 export default function AgentConsole() {
+  const errText = useErrorText();
   const [status, setStatus] = useState(null);
   const [statusError, setStatusError] = useState("");
   const [loading, setLoading] = useState(true);
@@ -194,7 +197,7 @@ export default function AgentConsole() {
       setQueue(await api("/agent/artifacts?status=pending_approval"));
       setQueueError("");
     } catch (e) {
-      setQueueError(e.message || "Could not load the approval queue.");
+      setQueueError(e?.message || e?.code ? errText(e) : "Could not load the approval queue.");
     }
   };
 
@@ -221,13 +224,15 @@ export default function AgentConsole() {
       .catch((e) => {
         if (!alive) return;
         setStatusError(
-          e.status === 401 ? "Sign in to use the copilot." : e.message || "Could not load the copilot.",
+          e.status === 401 ? "Sign in to use the copilot." : e?.message || e?.code ? errText(e) : "Could not load the copilot.",
         );
       })
       .finally(() => alive && setLoading(false));
     return () => {
       alive = false;
     };
+    // Status loads once on mount; errText only formats messages.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -282,7 +287,7 @@ export default function AgentConsole() {
           ? "That request doesn't match an intent available to your role. Try one of the suggestions."
           : e.status === 503
             ? "The agent platform is disabled on this deployment."
-            : e.message || "I couldn't complete that request.";
+            : e?.message || e?.code ? errText(e) : "I couldn't complete that request.";
       push({ role: "assistant", text: friendly, error: true });
     } finally {
       setRunning(false);
@@ -316,7 +321,7 @@ export default function AgentConsole() {
         setDraftErrors((current) => ({ ...current, [artifact.id]: byDraft }));
         setQueueError("Some question drafts are incomplete. Edit the drafts marked below, then approve again.");
       } else {
-        setQueueError(e.message || "Could not update that draft.");
+        setQueueError(e?.message || e?.code ? errText(e) : "Could not update that draft.");
       }
     } finally {
       setArtifactBusy("");
@@ -335,7 +340,7 @@ export default function AgentConsole() {
         </div>
         <div className="copilot-hero-copy">
           <span className="copilot-kicker">Agent platform · Human-in-the-loop</span>
-          <h2>SkillBridge Copilot</h2>
+          <h2>{BRAND.copilot}</h2>
           <p>
             Ask in plain language. I run the read-only agent tools, show what I used, and
             leave every draft for your approval. Nothing changes a score.
@@ -375,7 +380,7 @@ export default function AgentConsole() {
 
       <div className="copilot-layout">
         <section className="copilot-chat">
-          <div className="copilot-thread" aria-live="polite">
+          <div className="copilot-thread" role="log" aria-live="polite" aria-relevant="additions" aria-label={`${BRAND.copilot} conversation`}>
             {messages.map((message) => (
               <div className={`copilot-msg ${message.role}${message.error ? " is-error" : ""}`} key={message.id}>
                 {message.role === "assistant" && <div className="copilot-avatar">AI</div>}
@@ -546,6 +551,7 @@ const errorText = (value) => (typeof value === "string" ? value.replaceAll("_", 
 
 /** Minimal editor for a pending question draft (PATCH /admin/agent/questions/drafts/{id}). */
 function DraftEditor({ draft, onSaved }) {
+  const errText = useErrorText();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -583,7 +589,7 @@ function DraftEditor({ draft, onSaved }) {
       setResult(res);
       if (res?.approvable) await onSaved?.();
     } catch (e) {
-      setError(e.message || "Could not save the draft.");
+      setError(e?.message || e?.code ? errText(e) : "Could not save the draft.");
     } finally {
       setBusy(false);
     }

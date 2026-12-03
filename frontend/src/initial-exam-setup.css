@@ -379,7 +379,7 @@ button.ies-pill { cursor: default; }
 }
 
 /* Let the setup screen sit on a soft page band instead of the generic white panel. */
-.journey-content:has(> .ies) {
+.journey-content.journey-has-ies {
   background:
     radial-gradient(1200px 220px at 15% 0%, #f1f5f4 0%, rgba(231, 241, 255, 0) 70%),
     linear-gradient(180deg, #f5f8f7 0%, #fafcfb 46%, #fdfdfd 100%);
@@ -389,7 +389,7 @@ button.ies-pill { cursor: default; }
   box-shadow: 0 14px 40px rgba(24, 72, 130, .06);
 }
 @media (max-width: 640px) {
-  .journey-content:has(> .ies) { padding: 12px; border-radius: 14px; }
+  .journey-content.journey-has-ies { padding: 12px; border-radius: 14px; }
 }
 
 /* ---- ordered verify steps, AI readiness, live checks ---- */

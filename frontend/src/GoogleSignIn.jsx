@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
+import { useT } from "./i18n.js";
 
 // "Sign in with Google" via Google Identity Services. The browser only receives
 // an ID token; the backend verifies it (POST /api/auth/google) and issues our own
@@ -37,6 +38,7 @@ export default function GoogleSignIn({ role, mode, onResult, onError, disabled }
   latest.current = { role, onResult, onError };
   const [clientId, setClientId] = useState(null);
   const [busy, setBusy] = useState(false);
+  const t = useT();
 
   useEffect(() => {
     let live = true;
@@ -87,7 +89,7 @@ export default function GoogleSignIn({ role, mode, onResult, onError, disabled }
   return (
     <div className="sb-google" aria-busy={busy}>
       <div className="sb-google-divider">
-        <span>or</span>
+        <span>{t("authOr")}</span>
       </div>
       <div
         ref={slot}

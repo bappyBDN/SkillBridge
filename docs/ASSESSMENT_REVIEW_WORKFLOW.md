@@ -53,4 +53,4 @@ npm run lint
 npm run build
 ```
 
-Backend integration tests cover both approval orders, incomplete-score masking, source-grounded retrieval, mark/honesty amendments, stale credential withdrawal, holder revocation, invalid mark rejection, export/deletion and provider-safe learning explanations. Browser tests use synthetic mocked API fixtures and cover review gates, learning guidance/citations and desktop/mobile passport rendering. Live PostgreSQL, deployed provider credentials and production MFA still require staging checks.
+Backend integration tests cover both approval orders, incomplete-score masking, source-grounded retrieval, mark/honesty amendments, stale credential withdrawal, holder revocation, invalid mark rejection, export/deletion and provider-safe learning explanations. Browser tests use synthetic mocked API fixtures and cover review gates, learning guidance/citations and desktop/mobile passport rendering. The backend suite also runs against PostgreSQL 16 in CI (`backend-postgres`); deployed provider credentials still require staging checks.

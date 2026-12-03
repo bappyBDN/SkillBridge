@@ -5,21 +5,27 @@ import useCameraAnalysis from "./useCameraAnalysis.js";
 import useCameraStream from "./useCameraStream.js";
 import useInterviewMachine from "./useInterviewMachine.js";
 import useProctor from "./useProctor.js";
+import useQuestionVoice from "./useQuestionVoice.js";
 import useRecorder from "./useRecorder.js";
 import useSpeechSynthesis from "./useSpeechSynthesis.js";
 import InterviewPrecheck from "./InterviewPrecheck.jsx";
 import CandidateInterviewFlags from "./CandidateInterviewFlags.jsx";
 import { mergeProctorRules } from "./proctorLogic.js";
+import { answerAudioFor, isMobileBrowser, readingAllowanceMs } from "./interviewMedia.js";
 import {
-  CAP_WARNING_MS,
-  HARD_CAP_MS,
+  formatRemainingT,
+  friendlyError,
+  localDigits,
+  useInterviewT,
+} from "./interviewI18n.js";
+import {
+  answerCapMs,
   PHASES,
+  READY_MS,
   deadlineRemaining,
   formatClock,
-  formatRemaining,
 } from "./interviewMachine.js";
 
-const LANGUAGE_LABEL = { "bn-BD": "বাংলা", "en-US": "English" };
 const ACTIVE_PHASES = [
   PHASES.ASKING,
   PHASES.READY,
@@ -27,14 +33,34 @@ const ACTIVE_PHASES = [
   PHASES.CONFIRM,
   PHASES.SUBMITTING,
 ];
+const PLAN_RETRY_MS = 1500;
+const PLAN_RETRY_MAX = 40;
 
 function inviteIdOf(invite) {
   return String(invite?.invite_id ?? invite?.id ?? "");
 }
 
+function mobileDevice() {
+  if (typeof navigator === "undefined") return false;
+  return isMobileBrowser(navigator.userAgent, navigator.platform, navigator.maxTouchPoints);
+}
+
+/** Re-render only the component that shows a clock. */
+function useNow(intervalMs, enabled = true) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!enabled) return undefined;
+    const timer = setInterval(() => setNow(Date.now()), intervalMs);
+    return () => clearInterval(timer);
+  }, [intervalMs, enabled]);
+  return now;
+}
+
 export default function VoiceInterview({ invite, onExit, onFinished }) {
   const inviteId = inviteIdOf(invite);
   const language = invite?.language || "en-US";
+  const t = useInterviewT(language);
+  const languageLabel = String(language).startsWith("bn") ? t("langBangla") : t("langEnglish");
   const retentionDays = Number(invite?.retention_days || 90);
   const maxQuestions = Number(invite?.max_questions || 10);
   const initialLevel = invite?.proctoring_level || "standard";
@@ -55,6 +81,7 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
   const [baseline, setBaseline] = useState(null);
   const [cameraUnavailable, setCameraUnavailable] = useState(false);
   const [questionShownAt, setQuestionShownAt] = useState(0);
+  const [turnNo, setTurnNo] = useState(0);
   const camera = useCameraStream();
   const videoRef = useRef(null);
   const needsCamera = proctorLevel === "standard" || proctorLevel === "strict";
@@ -63,17 +90,27 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
     level: proctorLevel,
     enabled: stage === "interview",
     config: rules,
-    currentTurn: 0,
+    currentTurn: turnNo,
     cameraStream: camera.stream,
     cameraLive: cameraUnavailable ? true : camera.live,
   });
-  const machine = useInterviewMachine(proctor.blocked);
+  const machine = useInterviewMachine(stage === "interview" && proctor.blocked);
   const { state } = machine;
+  const phaseRef = useRef(state.phase);
+  phaseRef.current = state.phase;
   const tts = useSpeechSynthesis();
-  const recorder = useRecorder();
+  const voice = useQuestionVoice({ inviteId, language, tts });
+  const { markSpeech } = machine;
+  const onSpeech = useCallback(() => {
+    if (phaseRef.current === PHASES.LISTENING) markSpeech();
+  }, [markSpeech]);
+  const recorder = useRecorder({ onSpeech });
+  const mobile = useMemo(() => mobileDevice(), []);
   const recognition = useBrowserRecognition({
     lang: language,
     active: state.phase === PHASES.LISTENING,
+    // On phones the recognizer fights the recorder for the microphone.
+    disabled: mobile,
   });
   const analysis = useCameraAnalysis({
     videoRef,
@@ -98,37 +135,57 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
   const [busy, setBusy] = useState(false);
   const [serverError, setServerError] = useState("");
   const [audioMode, setAudioMode] = useState(invite?.audio_mode || "transcript_only");
-  const [now, setNow] = useState(() => Date.now());
-  const [ttsNotice, setTtsNotice] = useState("");
+  // The server's exact consent text (names every processor), once consented.
+  const [recordingNotice, setRecordingNotice] = useState("");
+  const [planPreparing, setPlanPreparing] = useState(false);
   // Live call transcript (this candidate's own questions and answers).
   const [history, setHistory] = useState([]);
   // The next question starts by itself unless the candidate asked for a pause.
   const [holdNext, setHoldNext] = useState(false);
+  const holdNextRef = useRef(false);
+  holdNextRef.current = holdNext;
   const [confirmLeave, setConfirmLeave] = useState(false);
   const transcriptEndRef = useRef(null);
-  // The interviewer's AI voice for the current question.
-  const audioRef = useRef(null);
-  const audioUrlRef = useRef(null);
-  const [needsTap, setNeedsTap] = useState(false);
-  const [voiceLoading, setVoiceLoading] = useState(false);
   const prefetchedFor = useRef("");
+  const retryTimer = useRef(0);
+  const mountedRef = useRef(true);
 
   const transcriptRef = useRef("");
   const startedRef = useRef(false);
   const submitLock = useRef(false);
+  // The stopped recording for the answer being sent, kept for a retry.
+  const pendingAnswer = useRef(null);
   const audioConsentRef = useRef(!invite?.consent_required);
-  const speakRef = useRef(tts.speak);
-  const hasVoiceRef = useRef(tts.hasVoiceFor);
-  speakRef.current = tts.speak;
-  hasVoiceRef.current = tts.hasVoiceFor;
 
   const questionId = state.question?.turn_id || "";
 
-  const startSession = useCallback(async () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearTimeout(retryTimer.current);
+    };
+  }, []);
+
+  // Proctor events carry the real question number.
+  useEffect(() => {
+    setTurnNo(Number(state.question?.turn_no || 0));
+  }, [state.question?.turn_no]);
+
+  /** Inside any click: unlock audio playback, speech and the AudioContext. */
+  const primeMedia = useCallback(() => {
+    voice.prime();
+    recorder.prime();
+  }, [voice, recorder]);
+
+  const startSessionRef = useRef(null);
+  const startSession = useCallback(async (attempt = 0) => {
+    clearTimeout(retryTimer.current);
     setStage("loading");
     setServerError("");
     try {
       const data = await api(`/interviews/${inviteId}/start`, { method: "POST" });
+      if (!mountedRef.current) return;
       if (data.proctor_precheck_required) {
         setStage("precheck");
         return;
@@ -136,15 +193,25 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
       if (data.calibration && Object.keys(data.calibration).length) {
         setBaseline(data.calibration);
       }
+      if (data.audio_mode) setAudioMode(data.audio_mode);
       if (data.finished) {
         setStage("done");
         return;
       }
       if (!data.question) {
-        setServerError("The interview did not return a question. Please reload and try again.");
+        // The server may still be planning questions from the CV and job.
+        if (data.plan_ready === false && data.plan_status !== "failed" && attempt < PLAN_RETRY_MAX) {
+          // Stay on this screen (camera/full screen stay up) with a visible status.
+          setPlanPreparing(true);
+          retryTimer.current = setTimeout(() => startSessionRef.current?.(attempt + 1), PLAN_RETRY_MS);
+          return;
+        }
+        setPlanPreparing(false);
+        setServerError(t("noQuestion"));
         setStage("error");
         return;
       }
+      setPlanPreparing(false);
       setHistory(Array.isArray(data.history) ? data.history : []);
       machine.loadQuestion(data.question, {
         questionCount: data.progress?.asked || data.question.turn_no,
@@ -152,15 +219,20 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
       });
       setStage("interview");
     } catch (error) {
+      if (!mountedRef.current) return;
+      setPlanPreparing(false);
       if (error?.code === "consent_required") {
-        setServerError("Please confirm the privacy notice before you begin.");
+        setServerError(t("consentNeeded"));
         setStage("consent");
         return;
       }
-      setServerError(error?.message || "The interview could not start.");
+      setServerError(friendlyError(error, t, "startFailed"));
       setStage("error");
     }
-  }, [inviteId, machine, maxQuestions]);
+    // machine.loadQuestion is stable.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inviteId, maxQuestions, t]);
+  startSessionRef.current = startSession;
 
   useEffect(() => {
     if (startedRef.current) return;
@@ -170,7 +242,7 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
       return;
     }
     if (invite?.consent_required && !finishedStatus) setStage("consent");
-    else startSession();
+    else startSession(0);
     // Started once for this invite; resuming is handled by the server.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -190,150 +262,47 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
     return () => { cancelled = true; };
   }, [stage, inviteId, initialLevel]);
 
+  // "Leave this page?" only while an answer or question is actually live.
+  const live = stage === "interview" && ACTIVE_PHASES.includes(state.phase);
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
-
-  useEffect(() => {
+    if (!live) return undefined;
     const handler = (event) => {
-      if (!ACTIVE_PHASES.includes(state.phase)) return undefined;
       event.preventDefault();
       event.returnValue = "";
       return "";
     };
     window.addEventListener("beforeunload", handler);
     return () => window.removeEventListener("beforeunload", handler);
-  }, [state.phase]);
+  }, [live]);
 
   // Reset the live preview for each new question and clear the speech buffer.
   useEffect(() => {
     transcriptRef.current = "";
     recognition.reset();
-    setTtsNotice("");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [questionId]);
 
-  // The AI reads the question once, only in ASKING (microphone off), with a
-  // real AI voice generated by the server; the browser voice is the fallback.
-  // While a proctor overlay covers the UI the AI stays silent.
+  // The AI reads the question only in ASKING (microphone off): the server AI
+  // voice if it starts within 1.5 s, else the browser voice, else text with
+  // reading time. While a proctor overlay covers the UI the AI stays silent.
+  const blockedNow = stage === "interview" && proctor.blocked;
   useEffect(() => {
-    if (proctor.blocked) return undefined;
+    if (stage !== "interview" || blockedNow) return undefined;
     if (state.phase !== PHASES.ASKING || !state.question) return undefined;
-    let cancelled = false;
-    const controller = new AbortController();
     const text = state.question.text || "";
-    const turnId = state.question.turn_id;
-    setNeedsTap(false);
-    setTtsNotice("");
-    setVoiceLoading(true);
-    // While this question is read and answered, voice the next one ahead of time.
-    if (prefetchedFor.current !== turnId) {
-      prefetchedFor.current = turnId;
-      api(`/interviews/${inviteId}/speech/prefetch`, { method: "POST" }).catch(() => {});
-    }
-
-    const browserVoice = () => {
-      if (cancelled) return;
-      setVoiceLoading(false);
-      if (!tts.supported || !hasVoiceRef.current(language)) {
-        setTtsNotice(
-          tts.supported
-            ? `No ${LANGUAGE_LABEL[language] || language} voice is available on this device. The question is shown as text and listening works normally.`
-            : "This browser cannot read questions aloud. The question is shown as text and listening works normally.",
-        );
-        machine.ttsUnavailable();
-        return;
-      }
-      speakRef.current(text, language).then((result) => {
-        if (cancelled) return;
-        if (result.spoken) {
-          machine.finishReading();
-        } else if (result.reason === "no_voice" || result.reason === "unsupported") {
-          setTtsNotice(
-            `No ${LANGUAGE_LABEL[language] || language} voice is available on this device. The question is shown as text and listening works normally.`,
-          );
-          machine.ttsUnavailable();
-        } else {
-          // Never talk over the candidate: stay in ASKING; Skip reading is always there.
-          setTtsNotice("Question audio could not play. Tap “Skip reading” to answer.");
-        }
-      });
-    };
-
-    (async () => {
-      let blob = null;
-      const timer = setTimeout(() => controller.abort(), 20000);
-      try {
-        blob = await api(`/interviews/${inviteId}/turns/${turnId}/speech`, {
-          responseType: "blob",
-          signal: controller.signal,
-        });
-      } catch {
-        blob = null;
-      } finally {
-        clearTimeout(timer);
-      }
-      if (cancelled) return;
-      setVoiceLoading(false);
-      if (!blob || !blob.size) {
-        browserVoice();
-        return;
-      }
-      const url = URL.createObjectURL(blob);
-      audioUrlRef.current = url;
-      const audio = new Audio(url);
-      audio.volume = 1;
-      audio.preload = "auto";
-      audioRef.current = audio;
-      audio.onended = () => {
-        if (!cancelled) machine.finishReading();
-      };
-      audio.onerror = () => browserVoice();
-      try {
-        await audio.play();
-      } catch (error) {
-        if (cancelled) return;
-        // Autoplay with sound was refused: one tap from the candidate plays it.
-        if (error?.name === "NotAllowedError") setNeedsTap(true);
-        else browserVoice();
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-      setVoiceLoading(false);
-      controller.abort();
-      const audio = audioRef.current;
-      if (audio) {
-        audio.onended = null;
-        audio.onerror = null;
-        audio.pause();
-      }
-      audioRef.current = null;
-      if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
-      audioUrlRef.current = null;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.phase, questionId, language, tts.supported, proctor.blocked]);
-
-  const playQuestionAudio = () => {
-    const audio = audioRef.current;
-    if (!audio) return;
-    audio.volume = 1;
-    audio.play().then(() => setNeedsTap(false)).catch(() => {
-      setNeedsTap(false);
-      setTtsNotice("Question audio could not play. Tap “Skip reading” to answer.");
+    return voice.speak({ turnId: state.question.turn_id, text, speechUrl: state.question.speech_url }, {
+      onEnd: () => machine.finishReading(),
+      onTextOnly: () => machine.ttsUnavailable(readingAllowanceMs(text)),
     });
-  };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stage, state.phase, questionId, blockedNow]);
 
-  // Pause/resume TTS for the overlay without cancelling the utterance (only the
-  // candidate's Skip button may cancel).
+  // Pause/resume browser speech for the overlay without discarding it.
   useEffect(() => {
-    if (proctor.blocked) tts.pause();
+    if (blockedNow) tts.pause();
     else tts.resume();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [proctor.blocked]);
+  }, [blockedNow]);
 
   // Timestamp for the gaze reading-suppression window.
   useEffect(() => {
@@ -342,17 +311,16 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
   }, [questionId, state.phase === PHASES.ASKING]);
 
   // Microphone and recorder are live only while the candidate is answering.
+  // While they answer, ask the server to voice the NEXT question in advance.
   useEffect(() => {
-    if (state.phase === PHASES.LISTENING) recorder.start();
+    if (stage !== "interview" || state.phase !== PHASES.LISTENING || !questionId) return;
+    recorder.start(questionId);
+    if (prefetchedFor.current !== questionId) {
+      prefetchedFor.current = questionId;
+      api(`/interviews/${inviteId}/speech/prefetch`, { method: "POST" }).catch(() => {});
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.phase]);
-
-  // Analyser level counts as detected speech (after the mic starts).
-  useEffect(() => {
-    if (state.phase !== PHASES.LISTENING) return;
-    if (recorder.level > recorder.speechLevel) machine.markSpeech();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [recorder.level, state.phase]);
+  }, [stage, state.phase, questionId]);
 
   // Browser preview text is the fallback transcript.
   useEffect(() => {
@@ -361,73 +329,94 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [recognition.transcript, state.phase]);
 
+  const recordHistory = useCallback((asked, answeredAt, answerText) => {
+    setHistory((items) => [
+      ...items.filter((item) => item.turn_no !== asked?.turn_no),
+      {
+        turn_no: asked?.turn_no,
+        question: asked?.text || "",
+        section: asked?.section || "",
+        asked_at: asked?.asked_at,
+        answered_at: answeredAt / 1000,
+        answer: answerText,
+      },
+    ]);
+  }, []);
+
   // One place performs the network submission, after the recorder flushes.
   useEffect(() => {
     if (state.phase !== PHASES.SUBMITTING || submitLock.current) return;
     submitLock.current = true;
-    let cancelled = false;
+    const asked = state.question;
+    const turnId = asked?.turn_id || "";
     (async () => {
-      const blob = await recorder.stop();
-      const started = Number(state.answerStartedAt || Date.now());
-      const answeredAt = Date.now();
+      let answer = pendingAnswer.current?.turnId === turnId ? pendingAnswer.current : null;
+      if (!answer) {
+        const recorded = await recorder.stop();
+        answer = {
+          turnId,
+          // Only audio recorded for THIS question is ever uploaded.
+          audio: answerAudioFor(recorded, turnId),
+          answeredAt: Date.now(),
+          transcript: transcriptRef.current || "",
+          speech: Boolean(state.speechDetected),
+        };
+        pendingAnswer.current = answer;
+      }
+      const started = Number(state.answerStartedAt || answer.answeredAt);
       const form = new FormData();
-      form.append("turn_id", state.question?.turn_id || "");
-      form.append("browser_transcript", transcriptRef.current || "");
+      form.append("turn_id", turnId);
+      form.append("browser_transcript", answer.transcript);
       form.append("transcript_source", "browser");
       form.append("answer_started_at", String(started / 1000));
-      form.append("answered_at", String(answeredAt / 1000));
-      form.append("audio_ms", String(Math.max(0, Math.min(answeredAt - started, HARD_CAP_MS))));
-      form.append("speech_detected", state.speechDetected ? "true" : "false");
-      if (blob && blob.size > 0) form.append("audio", blob, "answer.webm");
+      form.append("answered_at", String(answer.answeredAt / 1000));
+      form.append("audio_ms", String(Math.max(0, Math.min(answer.answeredAt - started, answerCapMs(state.question)))));
+      form.append("speech_detected", answer.speech ? "true" : "false");
+      if (answer.audio) form.append("audio", answer.audio.blob, `answer.${answer.audio.extension}`);
       try {
         const data = await api(`/interviews/${inviteId}/answer`, { method: "POST", form });
-        if (cancelled) return;
-        const asked = state.question;
-        setHistory((items) => [
-          ...items.filter((item) => item.turn_no !== asked?.turn_no),
-          {
-            turn_no: asked?.turn_no,
-            question: asked?.text || "",
-            section: asked?.section || "",
-            asked_at: asked?.asked_at,
-            answered_at: answeredAt / 1000,
-            answer: data.answer?.transcript || transcriptRef.current || "",
-          },
-        ]);
-        onFinished?.();
+        if (!mountedRef.current) return;
+        pendingAnswer.current = null;
+        recordHistory(asked, answer.answeredAt, data.answer?.transcript || answer.transcript);
+        // The next question text appears now; its voice starts right away.
         machine.submitted({
           finished: Boolean(data.finished),
           question: data.question || null,
           questionCount: data.question?.turn_no,
           maxQuestions: data.progress?.max,
-          submittedAt: answeredAt / 1000,
+          submittedAt: answer.answeredAt / 1000,
+          pause: holdNextRef.current,
         });
+        onFinished?.();
       } catch (error) {
-        if (cancelled) return;
-        machine.submitFailed(error?.message || "Could not save this answer.");
+        if (!mountedRef.current) return;
+        // Saved on an earlier attempt whose reply was lost: resync and go on.
+        if (error?.status === 409) {
+          try {
+            const data = await api(`/interviews/${inviteId}/start`, { method: "POST" });
+            if (data.finished || (data.question && data.question.turn_id !== turnId)) {
+              pendingAnswer.current = null;
+              if (Array.isArray(data.history)) setHistory(data.history);
+              machine.submitted({
+                finished: Boolean(data.finished),
+                question: data.question || null,
+                questionCount: data.question?.turn_no,
+                maxQuestions: data.progress?.max,
+                pause: holdNextRef.current,
+              });
+              return;
+            }
+          } catch {
+            /* fall through to the normal error */
+          }
+        }
+        machine.submitFailed(friendlyError(error, t, "saveFailed"));
       } finally {
         submitLock.current = false;
       }
     })();
-    return () => {
-      cancelled = true;
-    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.phase]);
-
-  useEffect(() => {
-    if (state.phase === PHASES.ERROR && state.error) setServerError("");
-  }, [state.phase, state.error]);
-
-  // Like a real call: after an answer is saved the interviewer moves on by
-  // itself after a short beat, unless the candidate pressed Pause.
-  useEffect(() => {
-    if (stage !== "interview" || state.phase !== PHASES.IDLE || !state.question) return undefined;
-    if (holdNext || proctor.blocked) return undefined;
-    const timer = setTimeout(() => machine.startQuestion(), 1200);
-    return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stage, state.phase, questionId, holdNext, proctor.blocked]);
 
   useEffect(() => {
     transcriptEndRef.current?.scrollIntoView?.({ block: "end", behavior: "smooth" });
@@ -438,7 +427,8 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
     setServerError("");
     try {
       if (!audioConsentRef.current) {
-        await api(`/interviews/${inviteId}/consent`, { method: "POST", body: { language } });
+        const consent = await api(`/interviews/${inviteId}/consent`, { method: "POST", body: { language } });
+        if (typeof consent?.recording_notice === "string") setRecordingNotice(consent.recording_notice);
         audioConsentRef.current = true;
       }
       const form = new FormData();
@@ -450,17 +440,18 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
       setBaseline(base || {});
       setCameraUnavailable(Boolean(camOff));
       if (result.audio_mode) setAudioMode(result.audio_mode);
-      await startSession();
+      await startSession(0);
     } catch (error) {
-      setServerError(error?.message || "The pre-check could not be saved.");
+      setServerError(friendlyError(error, t, "precheckFailed"));
       setStage("precheck");
     } finally {
       setBusy(false);
     }
-  }, [inviteId, language, proctorMeta.consent_version, startSession]);
+  }, [inviteId, language, proctorMeta.consent_version, startSession, t]);
 
   const acceptConsent = async () => {
     if (!consentChecked || busy) return;
+    primeMedia();
     setBusy(true);
     setServerError("");
     try {
@@ -469,123 +460,173 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
         body: { language },
       });
       if (result.audio_mode) setAudioMode(result.audio_mode);
+      if (typeof result.recording_notice === "string") setRecordingNotice(result.recording_notice);
       audioConsentRef.current = true;
       startedRef.current = true;
       if (proctorLevel !== "off") setStage("precheck");
-      else await startSession();
+      else await startSession(0);
     } catch (error) {
-      setServerError(error?.message || "Could not save your consent.");
+      setServerError(friendlyError(error, t, "consentFailed"));
     } finally {
       setBusy(false);
     }
   };
 
   const skipReading = () => {
-    audioRef.current?.pause();
-    setNeedsTap(false);
-    tts.cancel();
+    primeMedia();
+    voice.stop();
     machine.skipReading();
+  };
+
+  // "Tap to listen" / "Repeat question" (never while the mic is open).
+  const listenAgain = () => {
+    primeMedia();
+    if (state.phase === PHASES.READY) {
+      machine.replay();
+    } else if (state.phase === PHASES.ASKING) {
+      if (!voice.playNow(() => machine.finishReading())) machine.skipReading();
+    }
+  };
+
+  const startNow = () => {
+    primeMedia();
+    machine.answerNow();
+  };
+
+  const done = () => {
+    primeMedia();
+    machine.submitNow();
+  };
+
+  const continueInterview = () => {
+    primeMedia();
+    setHoldNext(false);
+    machine.startQuestion();
+  };
+
+  const togglePause = () => {
+    primeMedia();
+    if (state.phase === PHASES.IDLE && state.question && holdNext) {
+      continueInterview();
+      return;
+    }
+    setHoldNext((value) => !value);
   };
 
   const exit = () => {
     onExit?.();
   };
 
-  const remaining = deadlineRemaining(invite?.deadline_at, now);
-  const elapsed = state.answerStartedAt ? Math.max(0, now - state.answerStartedAt) : 0;
-  const warning = state.capWarning || elapsed >= CAP_WARNING_MS;
   const questionNo = state.question?.turn_no || state.questionCount || 0;
   const maxNo = state.maxQuestions || maxQuestions;
+  const isFirstQuestion = history.length === 0;
+  const sectionKey = state.question?.section ? `section_${state.question.section}` : "";
+  const sectionLabel = sectionKey && t.has(sectionKey) ? t(sectionKey) : "";
+  const answering = state.phase === PHASES.LISTENING || state.phase === PHASES.CONFIRM;
+  const voicePreparing = state.phase === PHASES.ASKING && voice.status === "loading";
+  const canRepeat = voice.listenReady || (tts.supported && tts.hasVoiceFor(language));
 
+  // One polite live region announces phase changes (not countdown ticks).
   const phaseLabel = useMemo(() => {
     switch (state.phase) {
       case PHASES.ASKING:
-        return "Speaking…";
+        if (voicePreparing) return isFirstQuestion ? t("preparingFirst") : t("preparingNext");
+        return t("asking");
       case PHASES.READY:
-        return "Your turn next";
+        return t(state.readingMs ? "readIn" : "readyIn", {
+          n: localDigits(Math.ceil((READY_MS + (state.readingMs || 0)) / 1000), t),
+        });
       case PHASES.LISTENING:
-        return "Listening — the AI is silent";
+        return t("recording");
       case PHASES.CONFIRM:
-        return "Submitting after silence";
+        return t("confirmHint");
       case PHASES.SUBMITTING:
-        return "Saving your answer";
+        return t("sending");
       case PHASES.ERROR:
-        return "Answer not saved";
+        return t("notSaved");
       case PHASES.FINISHED:
-        return "Interview complete";
+        return t("liveComplete");
       case PHASES.IDLE:
-        return state.question ? "Ready for the next question" : "Paused";
+        return t("paused");
       default:
-        return "Interview";
+        return t("interviewFallback");
     }
-  }, [state.phase, state.question]);
+  }, [state.phase, state.readingMs, voicePreparing, isFirstQuestion, t]);
+
+  const micMessage = recorder.errorCode ? t(recorder.errorCode) : "";
+  const voiceMessage = voice.notice && (state.phase === PHASES.ASKING || state.phase === PHASES.READY)
+    ? t(voice.notice, { lang: languageLabel })
+    : "";
+  const captionNote = mobile
+    ? t("captionsOffMobile")
+    : !recognition.supported
+      ? t("noCaptions")
+      : recognition.fatalError ? t("captionsStopped") : "";
+  const showOverlay = stage === "interview" && proctor.blocked && proctor.overlay
+    && state.phase !== PHASES.FINISHED;
 
   return (
-    <div className="vi-overlay" role="dialog" aria-modal="true" aria-labelledby="vi-title">
+    <div className="vi-overlay" role="dialog" aria-modal="true" aria-labelledby="vi-title"
+         lang={t.lang === "bn" ? "bn" : "en"}>
       <div className={"vi-shell" + (stage === "interview" ? " is-call" : "")}>
         <header className="vi-head">
           <div>
-            <span className="eyebrow">Voice AI interview</span>
-            <h1 id="vi-title">{invite?.job_title || "Interview"}</h1>
+            <span className="eyebrow">{t("eyebrow")}</span>
+            <h1 id="vi-title">{invite?.job_title || t("interviewFallback")}</h1>
             <p>
-              {invite?.company_name || "Company"} · {LANGUAGE_LABEL[language] || language} ·{" "}
-              <span className={remaining > 0 ? "vi-deadline" : "vi-deadline expired"}>
-                {remaining > 0 ? `${formatRemaining(remaining)} left` : "Deadline passed"}
-              </span>
+              {invite?.company_name || t("companyFallback")} · {languageLabel} ·{" "}
+              <DeadlineText deadlineAt={invite?.deadline_at} t={t} className="vi-deadline" />
             </p>
           </div>
           {stage === "interview" && state.phase === PHASES.IDLE && (
             <button type="button" className="btn ghost sm" onClick={exit}>
-              Pause &amp; exit
+              {t("pauseExit")}
             </button>
           )}
           {(stage === "done" || stage === "error" || stage === "consent" || stage === "precheck") && (
             <button type="button" className="btn ghost sm" onClick={exit}>
-              Close
+              {t("close")}
             </button>
           )}
         </header>
 
+        {planPreparing && (stage === "consent" || stage === "precheck") && (
+          <p className="vi-note vi-center-row" role="status">
+            <span className="vi-spinner sm" aria-hidden="true" />
+            {t("planPreparing")}
+          </p>
+        )}
+
         {stage === "precheck" && (
-          <InterviewPrecheck
-            invite={invite}
-            config={{ ...proctorMeta, proctoring_level: proctorLevel, rules }}
-            proctor={proctor}
-            camera={camera}
-            videoRef={videoRef}
-            analysis={analysis}
-            busy={busy}
-            onComplete={completePrecheck}
-            onCancel={exit}
-          />
+          <>
+            {recordingNotice && <RecordingNotice text={recordingNotice} t={t} />}
+            <InterviewPrecheck
+              invite={invite}
+              config={{ ...proctorMeta, proctoring_level: proctorLevel, rules }}
+              proctor={proctor}
+              camera={camera}
+              videoRef={videoRef}
+              analysis={analysis}
+              busy={busy || planPreparing}
+              t={t}
+              onUserGesture={primeMedia}
+              onComplete={completePrecheck}
+              onCancel={exit}
+            />
+            {serverError && <p className="vi-error" role="alert">{serverError}</p>}
+          </>
         )}
 
         {stage === "consent" && (
           <section className="vi-panel vi-consent" aria-labelledby="vi-consent-title">
-            <h2 id="vi-consent-title">Before you begin</h2>
+            <h2 id="vi-consent-title">{t("consentTitle")}</h2>
             <ul>
-              <li>
-                Your spoken answers are <strong>recorded</strong> and transcribed for{" "}
-                <strong>human review</strong>. Audio is stored in private object storage and is
-                never kept in the application database.
-              </li>
-              <li>
-                In Chrome or Edge the live transcript preview may send audio to the browser
-                vendor. In Safari or Firefox the preview is unavailable; recording and
-                server-side transcription still work.
-              </li>
-              <li>
-                The AI only asks questions. It never scores, judges or fails you. A person
-                reviews the interview before any company sees it.
-              </li>
-              <li>
-                You can pause between questions and resume until the deadline. A question
-                that was interrupted is asked again.
-              </li>
-              <li>
-                Recordings are kept for <strong>{retentionDays} days</strong> unless you ask
-                for deletion.
-              </li>
+              <li>{t("consentRecorded")}</li>
+              <li>{t("consentProcessors")}</li>
+              <li>{t("consentCaptions")}</li>
+              <li>{t("consentAiOnly")}</li>
+              <li>{t("consentPause")}</li>
+              <li>{t("consentRetention", { days: localDigits(retentionDays, t) })}</li>
             </ul>
             <label className="vi-check">
               <input
@@ -593,17 +634,9 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
                 checked={consentChecked}
                 onChange={(event) => setConsentChecked(event.target.checked)}
               />
-              <span>
-                I understand my answers are recorded and reviewed by a person, and I consent
-                to this interview.
-              </span>
+              <span>{t("consentCheck")}</span>
             </label>
-            {!recognition.supported && (
-              <p className="vi-note" role="status">
-                Live transcript preview is unavailable in this browser (Safari/Firefox).
-                Recording and server-side transcription still work.
-              </p>
-            )}
+            {captionNote && <p className="vi-note">{captionNote}</p>}
             {serverError && (
               <p className="vi-error" role="alert">
                 {serverError}
@@ -613,134 +646,137 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
               <button
                 type="button"
                 className="btn"
-                disabled={!consentChecked || busy}
+                disabled={!consentChecked || busy || planPreparing}
                 onClick={acceptConsent}
               >
-                {busy ? "Saving…" : "I consent and continue"}
+                {busy ? t("saving") : t("consentContinue")}
               </button>
               <button type="button" className="btn ghost" onClick={exit} disabled={busy}>
-                Not now
+                {t("notNow")}
               </button>
             </div>
           </section>
         )}
 
         {stage === "loading" && (
-          <section className="vi-panel vi-center" aria-live="polite">
+          <section className="vi-panel vi-center" role="status">
             <div className="vi-spinner" aria-hidden="true" />
-            <p>Preparing your interview…</p>
+            <p>{t(planPreparing ? "planPreparing" : "preparingInterview")}</p>
           </section>
         )}
 
         {stage === "error" && (
           <section className="vi-panel vi-center" role="alert">
-            <h2>The interview could not start</h2>
-            <p>{serverError || "Please check your connection and try again."}</p>
+            <h2>{t("startFailedTitle")}</h2>
+            <p>{serverError || t("checkConnection")}</p>
             <div className="vi-actions">
-              <button type="button" className="btn" onClick={startSession}>
-                Try again
+              <button type="button" className="btn" onClick={() => { primeMedia(); startSession(0); }}>
+                {t("tryAgain")}
               </button>
               <button type="button" className="btn ghost" onClick={exit}>
-                Close
+                {t("close")}
               </button>
             </div>
           </section>
         )}
 
         {stage === "done" && (
-          <section className="vi-panel vi-center" aria-live="polite">
+          <section className="vi-panel vi-center">
             <div className="vi-done-mark" aria-hidden="true">
               ✓
             </div>
-            <h2>Interview complete</h2>
-            <p>
-              Your answers are saved and now wait for a human review. No score is produced by
-              the AI. You can close this window.
-            </p>
+            <h2>{t("completeTitle")}</h2>
+            <p>{t("completeBody")}</p>
             <div className="vi-actions">
               <button type="button" className="btn" onClick={exit}>
-                Back to my workspace
+                {t("backToWorkspace")}
               </button>
             </div>
-            <CandidateInterviewFlags inviteId={inviteId} />
+            <CandidateInterviewFlags inviteId={inviteId} t={t} />
           </section>
         )}
 
         {stage === "interview" && (
           <div className="vc-call">
-            <section className="vc-stage" aria-label="Interview call">
+            <section className="vc-stage" aria-label={t("callLabel")}>
               <div className="vc-topbar">
                 <span className={"vc-live" + (state.phase === PHASES.FINISHED ? " done" : "")}>
                   <i aria-hidden="true" />
-                  {state.phase === PHASES.FINISHED ? "Interview complete" : "Interview in progress"}
+                  {state.phase === PHASES.FINISHED ? t("liveComplete") : t("liveInProgress")}
                 </span>
                 <span className="vc-progress-chip">
-                  Question {Math.min(questionNo, maxNo) || 1} of {maxNo}
+                  {t("questionOf", {
+                    n: localDigits(Math.min(questionNo, maxNo) || 1, t),
+                    total: localDigits(maxNo, t),
+                  })}
                 </span>
-                <span className={remaining > 0 ? "vc-chip" : "vc-chip bad"}>
-                  {remaining > 0 ? `${formatRemaining(remaining)} left` : "Deadline passed"}
-                </span>
+                {sectionLabel && state.phase !== PHASES.FINISHED && (
+                  <span className="vc-section-chip">
+                    {state.question?.kind === "follow_up" ? `${sectionLabel} · ${t("followUp")}` : sectionLabel}
+                  </span>
+                )}
+                <DeadlineText deadlineAt={invite?.deadline_at} t={t} chip />
               </div>
 
               <div className={"vc-ai-tile phase-" + state.phase}>
                 <AiInterviewerAvatar
-                  speaking={state.phase === PHASES.ASKING}
-                  listening={state.phase === PHASES.LISTENING || state.phase === PHASES.CONFIRM}
+                  speaking={state.phase === PHASES.ASKING && !voicePreparing}
+                  listening={answering}
                 />
                 <div className="vc-ai-name">
-                  <strong>AI Interviewer</strong>
-                  <span aria-live="polite">
-                    {state.phase === PHASES.ASKING && voiceLoading ? "Preparing voice…" : phaseLabel}
-                  </span>
+                  <strong>{t("aiInterviewer")}</strong>
+                  <span role="status" aria-live="polite">{phaseLabel}</span>
                 </div>
                 {state.question && state.phase !== PHASES.FINISHED && (
-                  <p className="vc-caption" aria-live="polite">
-                    {state.question.section && SECTION_NAME[state.question.section] && (
-                      <span className="vc-caption-tag">{SECTION_NAME[state.question.section]}</span>
-                    )}
+                  <p className="vc-caption">
                     {state.question.text}
                   </p>
                 )}
-                {needsTap && state.phase === PHASES.ASKING && (
-                  <div className="vc-ready" role="status">
-                    <button type="button" className="btn" onClick={playQuestionAudio}>
-                      🔊 Tap to hear the question
+                {voicePreparing && (
+                  <div className="vc-ready vc-preparing">
+                    <div className="vi-spinner sm" aria-hidden="true" />
+                    <span>{isFirstQuestion ? t("preparingFirst") : t("preparingNext")}</span>
+                  </div>
+                )}
+                {state.phase === PHASES.ASKING && (voice.status === "needs_tap" || voice.status === "blocked") && (
+                  <div className="vc-ready">
+                    <button type="button" className="btn" onClick={listenAgain}>
+                      {t("tapToListen")}
                     </button>
                   </div>
                 )}
                 {state.phase === PHASES.READY && (
-                  <div className="vc-ready" role="status">
-                    <span>Your turn in</span>
-                    <strong>{Math.max(1, Math.ceil(((state.readyEndsAt || now) - now) / 1000))}</strong>
-                    <button type="button" className="btn sm" onClick={machine.answerNow}>
-                      Answer now
-                    </button>
-                  </div>
+                  <ReadyCountdown
+                    endsAt={state.readyEndsAt}
+                    held={state.readyPausedMs != null}
+                    reading={Boolean(state.readingMs)}
+                    t={t}
+                    onStartNow={startNow}
+                    onListen={canRepeat ? listenAgain : null}
+                    listenLabel={state.ttsUnavailable ? t("tapToListen") : t("repeatQuestion")}
+                  />
                 )}
                 {state.phase === PHASES.SUBMITTING && (
-                  <div className="vc-ready" role="status">
-                    <div className="vi-spinner" aria-hidden="true" />
-                    <span>Saving your answer…</span>
+                  <div className="vc-ready">
+                    <div className="vi-spinner sm" aria-hidden="true" />
+                    <span>{t("sending")}</span>
                   </div>
                 )}
-                {state.phase === PHASES.IDLE && state.question && holdNext && (
-                  <div className="vc-ready" role="status">
-                    <span>Paused. The deadline still applies.</span>
-                    <button type="button" className="btn sm" onClick={() => { setHoldNext(false); machine.startQuestion(); }}>
-                      Continue interview
+                {state.phase === PHASES.IDLE && state.question && (
+                  <div className="vc-ready">
+                    <span>{state.notice === "answer_saved_paused" ? t("answerSavedPaused") : t("paused")}</span>
+                    <button type="button" className="btn sm" onClick={continueInterview}>
+                      {t("continueInterview")}
                     </button>
                   </div>
                 )}
                 {state.phase === PHASES.FINISHED && (
-                  <div className="vc-finished" aria-live="polite">
+                  <div className="vc-finished">
                     <div className="vi-done-mark" aria-hidden="true">✓</div>
-                    <h2>Thank you, that was the last question</h2>
-                    <p>
-                      Your answers are saved. A human reviewer checks the interview before the
-                      company sees anything.
-                    </p>
+                    <h2>{t("finishedTitle")}</h2>
+                    <p>{t("finishedBody")}</p>
                     <button type="button" className="btn" onClick={exit}>
-                      Back to my workspace
+                      {t("backToWorkspace")}
                     </button>
                   </div>
                 )}
@@ -756,224 +792,423 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
                   analysing={!analysis.unavailable && !cameraUnavailable}
                   loading={analysis.loading}
                   onRestore={() => camera.start()}
+                  t={t}
                 />
               )}
 
-              {(state.phase === PHASES.LISTENING || state.phase === PHASES.CONFIRM) && (
-                <div className="vc-answer-bar" aria-label="Your answer">
+              {answering && (
+                <div className={"vc-answer-bar" + (state.phase === PHASES.CONFIRM ? " is-confirm" : "")}
+                     role="group" aria-label={t("yourAnswer")}>
                   <span className={"vi-mic " + (state.phase === PHASES.LISTENING ? "on" : "warn")} aria-hidden="true">
                     <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2">
                       <rect x="9" y="2" width="6" height="12" rx="3" />
                       <path d="M5 10a7 7 0 0 0 14 0M12 19v3" />
                     </svg>
                   </span>
-                  <div className="vi-wave" aria-hidden="true">
-                    {Array.from({ length: 16 }).map((_, index) => {
-                      const shape = 0.25 + Math.abs(Math.sin((index + 1) * 1.7)) * 0.75;
-                      const value = Math.max(0.12, Math.min(1, recorder.level * 9 * shape));
-                      return <span key={index} style={{ transform: `scaleY(${value})` }} />;
-                    })}
+                  <div className="vc-answer-status">
+                    <strong>
+                      {state.phase === PHASES.CONFIRM
+                        ? <ConfirmCountdown remaining={state.countdownRemaining} t={t} />
+                        : recorder.active ? t("recording") : recorder.errorCode ? t("micProblem") : t("startingMic")}
+                    </strong>
+                    <LevelMeter levelRef={recorder.levelRef} active={recorder.active && state.phase === PHASES.LISTENING} />
                   </div>
-                  <span className={"vi-timer" + (warning ? " warn" : "")}>{formatClock(elapsed)}</span>
+                  <ElapsedClock startedAt={state.answerStartedAt} warn={state.capWarning} label={t("elapsed")} />
                   {state.phase === PHASES.LISTENING ? (
-                    <button type="button" className="btn sm" onClick={machine.submitNow}>
-                      Done answering
+                    <button type="button" className="btn vc-done-btn" onClick={done}>
+                      {t("done")}
                     </button>
                   ) : (
-                    <button type="button" className="btn sm" onClick={machine.keepSpeaking}>
-                      Keep speaking ({Math.ceil(state.countdownRemaining / 1000)}s)
-                    </button>
+                    <span className="vc-confirm-actions">
+                      <button type="button" className="btn ghost sm" onClick={machine.keepSpeaking}>
+                        {t("keepSpeaking")}
+                      </button>
+                      <button type="button" className="btn sm" onClick={done}>
+                        {t("sendNow")}
+                      </button>
+                    </span>
                   )}
                 </div>
               )}
 
               <div className="vc-notices">
-                {remaining <= 0 && (
-                  <p className="vi-error" role="alert">
-                    The deadline has passed. Answers you already submitted are kept.
-                  </p>
-                )}
-                {ttsNotice && <p className="vi-note" role="status">{ttsNotice}</p>}
-                {recorder.error && (
+                <DeadlineGone deadlineAt={invite?.deadline_at} t={t} />
+                {voiceMessage && <p className="vi-note" role="status">{voiceMessage}</p>}
+                {micMessage && answering && (
                   <div className="vi-error" role="alert">
-                    <span>{recorder.error}</span>
-                    <button type="button" className="btn ghost sm" onClick={() => recorder.start()}>
-                      Try microphone again
+                    <span>{micMessage}</span>
+                    <button type="button" className="btn ghost sm" onClick={() => recorder.start(questionId)}>
+                      {t("tryMic")}
                     </button>
                   </div>
                 )}
                 {state.wakePrompt && (
                   <div className="vi-wake" role="status">
-                    <strong>Still there?</strong>
-                    <span>No speech detected yet. Take your time; nothing is submitted automatically.</span>
+                    <strong>{t("stillThere")}</strong>
+                    <span>{t("stillThereBody")}</span>
                     <button type="button" className="btn ghost sm" onClick={machine.stillHere}>
-                      I&apos;m here
+                      {t("imHere")}
                     </button>
                   </div>
                 )}
-                {warning && elapsed < HARD_CAP_MS && (state.phase === PHASES.LISTENING || state.phase === PHASES.CONFIRM) && (
-                  <p className="vi-warning" role="status">
-                    Thirty seconds left. Your answer is submitted at three minutes.
-                  </p>
+                {state.capWarning && answering && (
+                  <p className="vi-warning" role="status">{t("capWarning", { limit: localDigits(formatCap(answerCapMs(state.question)), t) })}</p>
                 )}
                 {state.phase === PHASES.ERROR && (
                   <div className="vi-error" role="alert">
-                    <span>{state.error || "Your answer was not saved. Check your connection."}</span>
-                    <button type="button" className="btn ghost sm" onClick={machine.retry}>
-                      Retry saving
+                    <span>{state.error || t("saveFailed")}</span>
+                    <button type="button" className="btn ghost sm" onClick={() => { primeMedia(); machine.retry(); }}>
+                      {t("retrySaving")}
                     </button>
                   </div>
                 )}
               </div>
 
-              <nav className="vc-controls" aria-label="Call controls">
+              <nav className="vc-controls" aria-label={t("callControls")}>
                 <button
                   type="button"
                   className={"vc-ctrl" + (holdNext ? " active" : "")}
-                  onClick={() => setHoldNext((value) => !value)}
+                  onClick={togglePause}
                   disabled={state.phase === PHASES.FINISHED}
-                  title={holdNext ? "Resume after this answer" : "Pause after this answer"}
+                  title={holdNext ? t("ctrlResumeTitle") : t("ctrlPauseTitle")}
                   aria-pressed={holdNext}
                 >
                   <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
                     {holdNext ? <path d="M8 5v14l11-7z" /> : <path d="M7 5h3v14H7zM14 5h3v14h-3z" />}
                   </svg>
-                  <span>{holdNext ? "Resume" : "Pause"}</span>
+                  <span>{holdNext ? t("ctrlResume") : t("ctrlPause")}</span>
                 </button>
-                <span className={"vc-ctrl" + (state.phase === PHASES.LISTENING ? " on" : "")} title="Microphone">
+                <span className={"vc-ctrl" + (state.phase === PHASES.LISTENING ? " on" : "")} title={state.phase === PHASES.LISTENING ? t("micOn") : t("micOff")}>
                   <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
                     <rect x="9" y="2" width="6" height="12" rx="3" />
                     <path d="M5 10a7 7 0 0 0 14 0M12 19v3" />
                   </svg>
-                  <span>{state.phase === PHASES.LISTENING ? "Mic on" : "Mic off"}</span>
+                  <span>{state.phase === PHASES.LISTENING ? t("micOn") : t("micOff")}</span>
                 </span>
-                {state.phase === PHASES.ASKING ? (
-                  <button type="button" className="vc-ctrl primary" onClick={skipReading} title="Skip reading">
-                    <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
-                      <path d="M5 5l9 7-9 7zM15 5h3v14h-3z" />
-                    </svg>
-                    <span>Skip reading</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="vc-ctrl primary"
-                    onClick={state.phase === PHASES.READY ? machine.answerNow : machine.submitNow}
-                    disabled={state.phase !== PHASES.LISTENING && state.phase !== PHASES.READY}
-                    title={state.phase === PHASES.READY ? "Answer now" : "Done answering"}
-                  >
-                    <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
-                      <path d="M3 10h2v4H3zM7 7h2v10H7zM11 4h2v16h-2zM15 7h2v10h-2zM19 10h2v4h-2z" />
-                    </svg>
-                    <span>{state.phase === PHASES.READY ? "Answer now" : "Done"}</span>
-                  </button>
-                )}
-                <span className={"vc-ctrl" + (needsCamera && camera.live ? " on" : "")} title="Camera">
+                <PrimaryControl
+                  phase={state.phase}
+                  t={t}
+                  onSkip={skipReading}
+                  onStartNow={startNow}
+                  onDone={done}
+                />
+                <span className={"vc-ctrl" + (needsCamera && camera.live ? " on" : "")}>
                   <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
                     <rect x="2" y="6" width="14" height="12" rx="2" />
                     <path d="M16 10l6-3v10l-6-3z" />
                   </svg>
-                  <span>{needsCamera ? (camera.live ? "Camera on" : "Camera off") : "No camera"}</span>
+                  <span>{needsCamera ? (camera.live ? t("cameraOn") : t("cameraOff")) : t("noCamera")}</span>
                 </span>
                 {confirmLeave ? (
-                  <span className="vc-leave-confirm" role="alertdialog" aria-label="Leave the interview?">
-                    <span>Leave now? You can resume before the deadline.</span>
-                    <button type="button" className="btn sm danger" onClick={exit}>Leave</button>
-                    <button type="button" className="btn ghost sm" onClick={() => setConfirmLeave(false)}>Stay</button>
-                  </span>
+                  <LeaveConfirm t={t} onLeave={exit} onStay={() => setConfirmLeave(false)} />
                 ) : (
                   <button
                     type="button"
                     className="vc-ctrl end"
                     onClick={() => (state.phase === PHASES.FINISHED ? exit() : setConfirmLeave(true))}
-                    title="Leave interview"
+                    title={t("leaveTitle")}
                   >
                     <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true">
                       <path d="M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08a.996.996 0 0 1 0-1.41C3.34 8.78 7.46 7 12 7s8.66 1.78 11.71 4.67c.18.18.29.43.29.71 0 .28-.11.53-.29.71l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.11-.7-.28a11.27 11.27 0 0 0-2.67-1.85.996.996 0 0 1-.56-.9v-3.1C15.15 9.25 13.6 9 12 9z" />
                     </svg>
-                    <span>Leave</span>
+                    <span>{t("leave")}</span>
                   </button>
                 )}
               </nav>
             </section>
 
-            <aside className="vc-transcript" aria-label="Transcript">
+            <aside className="vc-transcript" aria-label={t("transcriptTitle")}>
               <header>
-                <h2>Transcript</h2>
-                <span>{history.length} of {maxNo} answered</span>
+                <h2>{t("transcriptTitle")}</h2>
+                <span>{t("answeredOf", { n: localDigits(history.length, t), total: localDigits(maxNo, t) })}</span>
               </header>
               <ol className="vc-messages">
                 {history.map((item) => (
                   <li key={`turn-${item.turn_no}`} className="vc-pair">
-                    <TranscriptMessage who="ai" at={item.asked_at} text={item.question} />
+                    <TranscriptMessage who="ai" at={item.asked_at} text={item.question} t={t} />
                     <TranscriptMessage
                       who="me"
                       at={item.answered_at}
-                      text={item.answer || "(No speech was captured for this answer.)"}
+                      text={item.answer || t("noSpeech")}
+                      t={t}
                     />
                   </li>
                 ))}
                 {state.question && state.phase !== PHASES.FINISHED && !history.some((item) => item.turn_no === state.question.turn_no) && (
                   <li className="vc-pair current">
-                    <TranscriptMessage who="ai" at={state.question.asked_at} text={state.question.text} />
-                    {(state.phase === PHASES.LISTENING || state.phase === PHASES.CONFIRM || state.phase === PHASES.SUBMITTING) && (
+                    <TranscriptMessage who="ai" at={state.question.asked_at} text={state.question.text} t={t} />
+                    {(answering || state.phase === PHASES.SUBMITTING) && (
                       <TranscriptMessage
                         who="me"
                         live
-                        text={recognition.transcript || (recorder.active ? "Listening…" : "Starting your microphone…")}
+                        text={recognition.transcript || (recorder.active ? t("listeningLive") : t("startingMic"))}
+                        t={t}
                       />
                     )}
                   </li>
                 )}
               </ol>
               <div ref={transcriptEndRef} />
-              {!recognition.supported && (
-                <p className="vi-note">
-                  Live captions are unavailable in this browser. Your answer is still recorded and
-                  transcribed after you submit.
-                </p>
-              )}
-              {state.phase === PHASES.FINISHED && <CandidateInterviewFlags inviteId={inviteId} />}
+              {captionNote && <p className="vi-note">{captionNote}</p>}
+              {state.phase === PHASES.FINISHED && <CandidateInterviewFlags inviteId={inviteId} t={t} />}
               <footer className="vc-transcript-foot">
-                {audioMode === "stored"
-                  ? "Audio is recorded and stored privately."
-                  : "Transcript-only mode: audio is not stored."}{" "}
-                Kept for {retentionDays} days.
+                {audioMode === "stored" ? t("footStored") : t("footTranscriptOnly")}{" "}
+                {t("keptDays", { days: localDigits(retentionDays, t) })}
               </footer>
             </aside>
           </div>
         )}
       </div>
+
+      {showOverlay && (
+        <ProctorOverlay
+          overlay={proctor.overlay}
+          notice={proctor.notice}
+          t={t}
+          onFullscreen={() => proctor.enterFullscreen()}
+          onCamera={() => camera.start()}
+          onShare={() => proctor.startScreenShare()}
+          onClaim={proctor.claimTab}
+          shareError={proctor.shareError}
+        />
+      )}
     </div>
   );
 }
 
-const SECTION_NAME = {
-  intro: "Introduction",
-  job: "About the role",
-  cv: "Your experience",
-  fundamental: "Fundamentals",
-  critical: "Critical thinking",
-  custom: "Company question",
-};
+function DeadlineText({ deadlineAt, t, chip = false, className = "" }) {
+  const now = useNow(1000);
+  const remaining = deadlineRemaining(deadlineAt, now);
+  const text = remaining > 0 ? t("timeLeft", { time: formatRemainingT(remaining, t) }) : t("deadlinePassed");
+  if (chip) return <span className={remaining > 0 ? "vc-chip" : "vc-chip bad"}>{text}</span>;
+  return <span className={className + (remaining > 0 ? "" : " expired")}>{text}</span>;
+}
 
-function clockTime(seconds) {
+function DeadlineGone({ deadlineAt, t }) {
+  const now = useNow(5000);
+  if (deadlineRemaining(deadlineAt, now) > 0) return null;
+  return <p className="vi-error" role="alert">{t("deadlineGone")}</p>;
+}
+
+/** The server's exact recording notice (English server text), collapsed. */
+function RecordingNotice({ text, t }) {
+  return (
+    <details className="vi-recording-notice">
+      <summary>{t("recordingNoticeTitle")}</summary>
+      <p lang="en">{text}</p>
+    </details>
+  );
+}
+
+/** "Get ready — recording starts in 3 s" with Start now; ticks on its own. */
+function ReadyCountdown({ endsAt, held, reading, t, onStartNow, onListen, listenLabel }) {
+  const now = useNow(200, !held);
+  const seconds = Math.max(1, Math.ceil((Number(endsAt || now) - now) / 1000));
+  return (
+    <div className="vc-ready vc-ready-count">
+      <strong className="vc-ready-number" aria-hidden="true">{held ? "‖" : localDigits(seconds, t)}</strong>
+      <span className="vc-ready-label">
+        {held ? t("readyHeld") : t(reading ? "readIn" : "readyIn", { n: localDigits(seconds, t) })}
+      </span>
+      <span className="vc-ready-actions">
+        <button type="button" className="btn sm" onClick={onStartNow}>
+          {t("startNow")}
+        </button>
+        {onListen && (
+          <button type="button" className="btn ghost sm vc-ghost-light" onClick={onListen}>
+            {listenLabel}
+          </button>
+        )}
+      </span>
+    </div>
+  );
+}
+
+function ConfirmCountdown({ remaining, t }) {
+  const seconds = Math.max(1, Math.ceil(Number(remaining || 0) / 1000));
+  return <>{t("confirmSending", { n: localDigits(seconds, t) })}</>;
+}
+
+/** "3:00" for a cap in ms. */
+function formatCap(ms) {
+  const seconds = Math.round(Number(ms) / 1000);
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+/** The answer timer re-renders only itself. */
+function ElapsedClock({ startedAt, warn, label }) {
+  const now = useNow(500, Boolean(startedAt));
+  const elapsed = startedAt ? Math.max(0, now - startedAt) : 0;
+  return (
+    <span className={"vi-timer" + (warn ? " warn" : "")} aria-label={label} title={label}>
+      {formatClock(elapsed)}
+    </span>
+  );
+}
+
+/**
+ * Microphone level meter. Reads the recorder's level ref on animation frames
+ * and writes transforms directly, so the interview page never re-renders for it.
+ */
+function LevelMeter({ levelRef, active }) {
+  const barsRef = useRef([]);
+  const shapes = useMemo(
+    () => Array.from({ length: 16 }, (_, index) => 0.25 + Math.abs(Math.sin((index + 1) * 1.7)) * 0.75),
+    [],
+  );
+  useEffect(() => {
+    const bars = barsRef.current;
+    if (!active) {
+      bars.forEach((bar) => { if (bar) bar.style.transform = "scaleY(0.12)"; });
+      return undefined;
+    }
+    let frame = 0;
+    const draw = () => {
+      const level = Number(levelRef?.current || 0);
+      for (let i = 0; i < bars.length; i += 1) {
+        const bar = bars[i];
+        if (bar) bar.style.transform = `scaleY(${Math.max(0.12, Math.min(1, level * 9 * shapes[i]))})`;
+      }
+      frame = requestAnimationFrame(draw);
+    };
+    frame = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(frame);
+  }, [active, levelRef, shapes]);
+  return (
+    <div className="vi-wave" aria-hidden="true">
+      {shapes.map((_, index) => (
+        <span key={index} ref={(node) => { barsRef.current[index] = node; }} style={{ transform: "scaleY(0.12)" }} />
+      ))}
+    </div>
+  );
+}
+
+function PrimaryControl({ phase, t, onSkip, onStartNow, onDone }) {
+  if (phase === PHASES.ASKING) {
+    return (
+      <button type="button" className="vc-ctrl primary" onClick={onSkip} title={t("skipReading")}>
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
+          <path d="M5 5l9 7-9 7zM15 5h3v14h-3z" />
+        </svg>
+        <span>{t("skipReading")}</span>
+      </button>
+    );
+  }
+  const ready = phase === PHASES.READY;
+  const enabled = ready || phase === PHASES.LISTENING || phase === PHASES.CONFIRM;
+  const label = ready ? t("startNow") : phase === PHASES.CONFIRM ? t("sendNow") : t("done");
+  return (
+    <button
+      type="button"
+      className="vc-ctrl primary"
+      onClick={ready ? onStartNow : onDone}
+      disabled={!enabled}
+      title={label}
+    >
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
+        {ready
+          ? <path d="M8 5v14l11-7z" />
+          : <path d="M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z" />}
+      </svg>
+      <span>{label}</span>
+    </button>
+  );
+}
+
+/** Inline leave confirmation; focus moves into it and Escape closes it. */
+function LeaveConfirm({ t, onLeave, onStay }) {
+  const stayRef = useRef(null);
+  useEffect(() => {
+    const opener = document.activeElement;
+    stayRef.current?.focus();
+    return () => {
+      if (opener && typeof opener.focus === "function" && document.contains(opener)) opener.focus();
+    };
+  }, []);
+  return (
+    <span
+      className="vc-leave-confirm"
+      role="alertdialog"
+      aria-label={t("leaveTitle")}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.stopPropagation();
+          onStay();
+        }
+      }}
+    >
+      <span>{t("leaveBody")}</span>
+      <button type="button" className="btn sm danger" onClick={onLeave}>{t("leave")}</button>
+      <button type="button" className="btn ghost sm" onClick={onStay} ref={stayRef}>{t("stay")}</button>
+    </span>
+  );
+}
+
+function ProctorOverlay({ overlay, notice, t, onFullscreen, onCamera, onShare, onClaim, shareError }) {
+  const actionRef = useRef(null);
+  useEffect(() => {
+    actionRef.current?.focus();
+  }, [overlay.reason]);
+  const noticeKey = notice ? `notice_${notice}` : "";
+  const body = noticeKey && t.has(noticeKey) ? t(noticeKey) : t("overlayBody");
+  const shareMessage = shareError && t.has(shareError) ? t(shareError) : "";
+  return (
+    <div className="vi-proctor-overlay" role="alertdialog" aria-modal="true"
+         aria-labelledby="vi-proctor-title" aria-describedby="vi-proctor-body">
+      <div className="vi-proctor-card">
+        <span className="vi-proctor-icon" aria-hidden="true">!</span>
+        <h2 id="vi-proctor-title">{t(`overlay_${overlay.reason}`)}</h2>
+        <p id="vi-proctor-body">{body}</p>
+        <div className="vi-actions vi-center-row">
+          {overlay.reason === "fullscreen_exit" && (
+            <button type="button" className="btn" ref={actionRef} onClick={onFullscreen}>
+              {t("returnFullscreen")}
+            </button>
+          )}
+          {overlay.reason === "camera_lost" && (
+            <button type="button" className="btn" ref={actionRef} onClick={onCamera}>
+              {t("restoreCamera")}
+            </button>
+          )}
+          {overlay.reason === "screen_share_stopped" && (
+            <button type="button" className="btn" ref={actionRef} onClick={onShare}>
+              {t("shareAgain")}
+            </button>
+          )}
+          {overlay.reason === "second_tab" && (
+            <button type="button" className="btn" ref={actionRef} onClick={onClaim}>
+              {t("useThisTab")}
+            </button>
+          )}
+        </div>
+        {shareMessage && overlay.reason === "screen_share_stopped" && (
+          <p className="vi-error" role="alert">{shareMessage}</p>
+        )}
+        <p className="cr-footnote">{t("overlayFoot")}</p>
+      </div>
+    </div>
+  );
+}
+
+function clockTime(seconds, t) {
   if (!seconds) return "";
   try {
-    return new Date(Number(seconds) * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    return new Date(Number(seconds) * 1000).toLocaleTimeString(t?.lang === "bn" ? "bn-BD" : [], {
+      hour: "numeric", minute: "2-digit",
+    });
   } catch {
     return "";
   }
 }
 
-function TranscriptMessage({ who, text, at, live = false }) {
+function TranscriptMessage({ who, text, at, live = false, t }) {
   return (
     <div className={"vc-msg " + who + (live ? " live" : "")}>
-      <span className="vc-msg-avatar" aria-hidden="true">{who === "ai" ? "AI" : "You"}</span>
+      <span className="vc-msg-avatar" aria-hidden="true">{who === "ai" ? "AI" : t("you")}</span>
       <div>
         <div className="vc-msg-meta">
-          <strong>{who === "ai" ? "AI Interviewer" : "You"}</strong>
-          {live ? <em>speaking…</em> : <time>{clockTime(at)}</time>}
+          <strong>{who === "ai" ? t("aiInterviewer") : t("you")}</strong>
+          {live ? <em>{t("speakingLive")}</em> : <time>{clockTime(at, t)}</time>}
         </div>
         <p>{text}</p>
       </div>
@@ -998,11 +1233,26 @@ function AiInterviewerAvatar({ speaking, listening }) {
 }
 
 /**
+ * Announce a value to screen readers only after it has been stable for a
+ * moment and differs from the last announcement (the face check updates
+ * about 2.5 times a second; it must not be read out every time).
+ */
+function useStableAnnouncement(value, delayMs = 1500) {
+  const [announced, setAnnounced] = useState("");
+  useEffect(() => {
+    if (!value || value === announced) return undefined;
+    const timer = setTimeout(() => setAnnounced(value), delayMs);
+    return () => clearTimeout(timer);
+  }, [value, announced, delayMs]);
+  return announced;
+}
+
+/**
  * Always-visible camera self-view for the whole interview. The same <video>
  * feeds on-device analysis (frames never leave the browser). It sits above the
  * proctoring overlays so the candidate can always see their own face.
  */
-function SelfView({ videoRef, stream, live, floating = false, metrics, analysing, loading, onRestore }) {
+function SelfView({ videoRef, stream, live, floating = false, metrics, analysing, loading, onRestore, t }) {
   // Attach the stream directly so the face stays visible even when on-device
   // analysis is unavailable (model failed to load, slow device).
   useEffect(() => {
@@ -1016,31 +1266,36 @@ function SelfView({ videoRef, stream, live, floating = false, metrics, analysing
     }
   }, [videoRef, stream]);
   const faces = metrics?.face_count;
-  let face = { cls: "", text: loading ? "Starting face check…" : "Face check off" };
+  let face = { cls: "", text: loading ? t("faceStarting") : t("faceOff") };
   if (analysing && metrics) {
     face = faces === 1
-      ? { cls: "ok", text: "Face visible" }
+      ? { cls: "ok", text: t("faceVisible") }
       : faces > 1
-        ? { cls: "bad", text: "More than one face" }
-        : { cls: "bad", text: "Face not visible" };
+        ? { cls: "bad", text: t("faceMany") }
+        : { cls: "bad", text: t("faceNone") };
   }
   const lighting = metrics?.lighting;
+  const spoken = live ? face.text : t("cameraIsOff");
+  const announcement = useStableAnnouncement(spoken);
   return (
-    <aside className={"vi-selfview" + (live ? "" : " is-off") + (floating ? " is-floating" : "")} aria-label="Your camera">
+    <aside className={"vi-selfview" + (live ? "" : " is-off") + (floating ? " is-floating" : "")} aria-label={t("yourCamera")}>
       <video ref={videoRef} autoPlay muted playsInline className="vi-selfview-video" />
       {!live && (
         <div className="vi-selfview-off">
-          <strong>Camera is off</strong>
-          <span className="vi-selfview-you">You</span>
-          <button type="button" className="btn sm" onClick={onRestore}>Turn camera on</button>
+          <strong>{t("cameraIsOff")}</strong>
+          <span className="vi-selfview-you">{t("you")}</span>
+          <button type="button" className="btn sm" onClick={onRestore}>{t("turnCameraOn")}</button>
         </div>
       )}
-      <div className="vi-selfview-status" aria-live="polite">
-        <span className={live ? "ok" : "bad"}>{live ? "● Live" : "● Off"}</span>
+      <div className="vi-selfview-status">
+        <span className={live ? "ok" : "bad"}>{live ? `● ${t("camLive")}` : `● ${t("camOff")}`}</span>
         {live && <span className={face.cls}>{face.text}</span>}
-        {live && analysing && lighting === "low" && <span className="warn">Too dark</span>}
-        {live && analysing && lighting === "bright" && <span className="warn">Too bright</span>}
+        {live && analysing && lighting === "low" && <span className="warn">{t("tooDark")}</span>}
+        {live && analysing && lighting === "bright" && <span className="warn">{t("tooBright")}</span>}
       </div>
+      <span className="vi-sr-only" aria-live="polite">
+        {announcement ? t("faceAnnounce", { status: announcement }) : ""}
+      </span>
     </aside>
   );
 }

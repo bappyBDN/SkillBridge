@@ -9,8 +9,13 @@
  *    countdown finishes. No-speech for 20s never advances.
  *  - The 5-second silence countdown is cancellable by "keep_speaking".
  *  - The 3-minute hard cap forces submission; a warning appears at 2:30.
- *  - After the AI finishes reading, READY gives the candidate 2 seconds before
- *    the microphone opens (like a person pausing before you answer).
+ *  - After the AI finishes reading, READY gives the candidate 3 seconds
+ *    ("Get ready… 3-2-1") and then recording starts by itself: no extra click.
+ *    "Start now" skips the wait. A proctor overlay freezes the READY clock and
+ *    at least 3 seconds remain after it clears.
+ *  - When the question could not be spoken, READY also gives reading time.
+ *  - After Done the answer is sent and the next question is asked right away
+ *    (ASKING), unless the candidate pressed Pause (then IDLE until Continue).
  *
  * No React, timers or browser APIs here: the hook owns effects, tests call
  * reduce() directly with an explicit `now`.
@@ -27,13 +32,30 @@ export const PHASES = Object.freeze({
   ERROR: "error",
 });
 
-export const READY_MS = 2000;
+export const READY_MS = 3000;
 export const SILENCE_MS = 6000;
 export const COUNTDOWN_MS = 5000;
 export const NO_SPEECH_MS = 20000;
 export const CAP_WARNING_MS = 150000;
 export const HARD_CAP_MS = 180000;
 export const MIN_ANSWER_MS = 0;
+const CAP_WARNING_LEAD_MS = HARD_CAP_MS - CAP_WARNING_MS;
+
+/**
+ * The answer time limit for a question: the server's time_limit_seconds
+ * (clamped to 30 s–15 min, like the server) or the default 3 minutes.
+ */
+export function answerCapMs(question) {
+  const seconds = Number(question?.time_limit_seconds);
+  if (!Number.isFinite(seconds) || seconds <= 0) return HARD_CAP_MS;
+  return Math.round(Math.min(900, Math.max(30, seconds)) * 1000);
+}
+
+/** When the "time is almost up" warning appears (30 s before the cap). */
+export function capWarningMs(question) {
+  const cap = answerCapMs(question);
+  return Math.max(Math.round(cap / 2), cap - CAP_WARNING_LEAD_MS);
+}
 
 export function initialInterviewState() {
   return {
@@ -50,6 +72,8 @@ export function initialInterviewState() {
     countdownEndsAt: null,
     countdownReason: null,
     readyEndsAt: null,
+    readyPausedMs: null,
+    readingMs: 0,
     error: null,
     notice: "",
     finished: false,
@@ -105,8 +129,15 @@ function listening(state, now) {
   };
 }
 
-function ready(state, now) {
-  return { ...state, phase: PHASES.READY, readyEndsAt: now + READY_MS };
+function ready(state, now, readingMs = 0) {
+  const extra = Math.max(0, Number(readingMs) || 0);
+  return {
+    ...state,
+    phase: PHASES.READY,
+    readyEndsAt: now + READY_MS + extra,
+    readyPausedMs: null,
+    readingMs: extra,
+  };
 }
 
 function enterConfirm(state, now, reason) {
@@ -122,19 +153,26 @@ function enterConfirm(state, now, reason) {
 
 function tick(state, now, blocked = false) {
   if (state.phase === PHASES.READY) {
-    // A proctor overlay holds the hand-over; the candidate is never rushed.
-    if (blocked) return { ...state, readyEndsAt: now + READY_MS };
+    // A proctor overlay freezes the hand-over; the candidate is never rushed.
+    if (blocked) {
+      if (state.readyPausedMs != null) return state;
+      const left = Math.max(READY_MS, Number(state.readyEndsAt ?? now) - now);
+      return { ...state, readyPausedMs: left };
+    }
+    if (state.readyPausedMs != null) {
+      return { ...state, readyEndsAt: now + state.readyPausedMs, readyPausedMs: null };
+    }
     return now >= Number(state.readyEndsAt ?? now) ? listening(state, now) : state;
   }
   if (state.phase === PHASES.LISTENING) {
     const started = Number(state.answerStartedAt ?? now);
     const elapsed = Math.max(0, now - started);
     let next = state;
-    if (!state.capWarning && elapsed >= CAP_WARNING_MS) {
+    if (!state.capWarning && elapsed >= capWarningMs(state.question)) {
       next = { ...next, capWarning: true };
     }
     // The hard cap continues even while a proctor overlay is covering the UI.
-    if (elapsed >= HARD_CAP_MS) {
+    if (elapsed >= answerCapMs(state.question)) {
       return { ...next, phase: PHASES.SUBMITTING, countdownReason: "cap", countdownRemaining: 0 };
     }
     // While blocked (fullscreen/camera lost) the AI stays silent: no silence
@@ -188,14 +226,20 @@ export function reduce(state, event) {
       if (state.phase !== PHASES.ASKING) return state;
       return ready(state, now);
 
+    // The question is shown as text only: add reading time before recording.
     case "tts_unavailable":
       if (state.phase !== PHASES.ASKING) return state;
-      return { ...ready(state, now), ttsUnavailable: true };
+      return { ...ready(state, now, event.readingMs), ttsUnavailable: true };
 
     // The candidate may start right away instead of waiting out READY.
     case "answer_now":
       if (state.phase !== PHASES.READY) return state;
       return listening(state, now);
+
+    // "Repeat the question" before answering: back to ASKING (mic still off).
+    case "replay":
+      if (state.phase !== PHASES.READY) return state;
+      return { ...state, phase: PHASES.ASKING, readyEndsAt: null, readyPausedMs: null, readingMs: 0 };
 
     // Live preview/analyser noise only counts while the microphone is on.
     case "speech_detected":
@@ -226,10 +270,14 @@ export function reduce(state, event) {
           countdownEndsAt: now + Number(state.countdownRemaining || 0),
         };
       }
+      if (state.phase === PHASES.READY && state.readyPausedMs != null) {
+        return { ...state, readyEndsAt: now + state.readyPausedMs, readyPausedMs: null };
+      }
       return state;
 
+    // Done: from LISTENING, or "Send now" during the silence countdown.
     case "done":
-      if (state.phase !== PHASES.LISTENING) return state;
+      if (state.phase !== PHASES.LISTENING && state.phase !== PHASES.CONFIRM) return state;
       return { ...state, phase: PHASES.SUBMITTING, countdownReason: "manual", countdownRemaining: 0 };
 
     case "still_here":
@@ -261,13 +309,20 @@ export function reduce(state, event) {
           countdownReason: null,
         };
       }
-      // Paused between questions: the next question is shown as text and the
-      // microphone stays off until the candidate starts it.
+      // Like a real call, the next question is asked straight away. Only a
+      // candidate-requested pause (or a missing question) stops in IDLE, with
+      // the next question shown as text and the microphone off.
+      const nextQuestion = event.question || null;
+      const paused = Boolean(event.pause) || !nextQuestion;
       const next = resetAnswer(state, {
-        phase: PHASES.IDLE,
-        question: event.question || null,
+        phase: paused ? PHASES.IDLE : PHASES.ASKING,
+        question: nextQuestion,
         submittedAt: event.submittedAt ?? state.submittedAt,
-        notice: "Answer saved. Pause here if you need to; the deadline still applies.",
+        readyEndsAt: null,
+        readyPausedMs: null,
+        readingMs: 0,
+        ttsUnavailable: false,
+        notice: paused ? "answer_saved_paused" : "",
       });
       next.questionCount = Number(
         event.questionCount ?? event.question?.turn_no ?? state.questionCount + 1,

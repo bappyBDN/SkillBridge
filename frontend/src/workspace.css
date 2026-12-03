@@ -22,7 +22,7 @@
   --tf-line: var(--ws-line);
   color: var(--ws-ink);
   background: #f6f9f8;
-  font-family: Inter, "Segoe UI", "Noto Sans Bengali", system-ui, sans-serif;
+  font-family: Inter, "Noto Sans Bengali", "Segoe UI", system-ui, sans-serif;
   font-size: 15px;
   line-height: 1.6;
   -webkit-font-smoothing: antialiased;
@@ -194,7 +194,7 @@
 .cr-text-btn:disabled { opacity: .45; }
 .cr-outline-btn { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; border-color: #dbe5e4; border-radius: 8px; }
 .cr-panel label, .cr-form-grid label, .profile-editor label { font-size: 12px; color: #48665e; }
-:is(.cr-panel, .cr-form-grid, .profile-editor) :is(input:not([type=checkbox]):not([type=radio]):not([type=file]), select, textarea) { border: 1px solid #d9e2df; background: #fff; color: #2b453e; font-size: 13px; min-height: 42px; border-radius: 9px; padding: 10px 12px; }
+:is(.cr-panel, .cr-form-grid, .profile-editor) :is(input:not([type=checkbox]):not([type=radio]):not([type=file]), select, textarea) { border: 1px solid var(--ds-border-control, #7d8c89); background: #fff; color: #2b453e; font-size: 13px; min-height: 42px; border-radius: 9px; padding: 10px 12px; }
 .cr-panel input[type=checkbox], .cr-panel input[type=radio] { width: auto; min-height: 0; }
 .cr-team-invite { grid-template-columns: minmax(140px, 1fr) minmax(180px, 1.2fr) minmax(145px, .8fr) auto; gap: 16px; }
 .cr-team-invite label { margin: 0; }
@@ -262,14 +262,14 @@
 .ws-loading { display: flex; justify-content: center; align-items: center; gap: 11px; min-height: 100px; color: #536e7a; font-size: 13px; }
 .ws-spinner { width: 20px; height: 20px; border: 2px solid #dcebe5; border-top-color: #127567; border-radius: 50%; animation: ws-spin .7s linear infinite; }
 @keyframes ws-spin { to { transform: rotate(360deg); } }
-.ws-command { width: min(580px, calc(100vw - 32px)); max-height: 80dvh; margin: 14dvh auto auto; padding: 0; border: 1px solid #dce7e4; border-radius: 16px; background: #fff; color: #223e37; box-shadow: 0 24px 100px #17302a47; font-family: Inter, "Segoe UI", sans-serif; }
+.ws-command { width: min(580px, calc(100vw - 32px)); max-height: 80dvh; margin: 14dvh auto auto; padding: 0; border: 1px solid #dce7e4; border-radius: 16px; background: #fff; color: #223e37; box-shadow: 0 24px 100px #17302a47; font-family: Inter, "Noto Sans Bengali", "Segoe UI", sans-serif; }
 .ws-command::backdrop, .ws-candidate-dialog::backdrop { background: #152b2666; backdrop-filter: blur(5px); }
 .ws-command-input { display: flex; gap: 12px; align-items: center; padding: 18px 20px; border-bottom: 1px solid #e3ebe8; }
 .ws-command-input input { width: 100%; margin: 0; padding: 0; border: 0; outline: 0; font: inherit; font-size: 15px; min-width: 0; }
 .ws-command-input button { background: #f3f6f6; border: 0; border-radius: 6px; color: #5d746f; cursor: pointer; display: grid; place-items: center; padding: 6px; }
 .ws-command-results { padding: 14px 10px; max-height: 50dvh; overflow: auto; }
 .ws-command-results > small { display: block; margin: 0 10px 8px; color: var(--ds-text-muted); font-size:12px; letter-spacing: .1em; }
-.ws-command-results > button { display: flex; align-items: center; gap: 12px; padding: 12px; width: 100%; border: 0; border-radius: 8px; background: #fff; color: #3e6158; text-align: left; cursor: pointer; font: 14px "Segoe UI", sans-serif; }
+.ws-command-results > button { display: flex; align-items: center; gap: 12px; padding: 12px; width: 100%; border: 0; border-radius: 8px; background: #fff; color: #3e6158; text-align: left; cursor: pointer; font: 14px Inter, "Noto Sans Bengali", "Segoe UI", sans-serif; }
 .ws-command-results > button svg:last-child { margin-left: auto; }
 .ws-command-results > button.is-selected, .ws-command-results > button:focus-visible { background: #edf7f2; color: #116a59; }
 .ws-command-results > p { padding: 20px 12px; font-size: 13px; color: var(--ds-text-muted); }
@@ -284,7 +284,7 @@
 .ws-cv-toolbar > span { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: #1c5b4f; min-width: 0; overflow-wrap: anywhere; }
 .ws-cv-toolbar a { font-size:12px; white-space: nowrap; }
 .ws-cv-preview iframe { border: 0; width: 100%; height: min(62dvh, 600px); display: block; background: #e6eae9; }
-.ws-cv-fallback { padding: 10px 15px; font:12px/1.7 "Segoe UI", sans-serif; color: #617b74; margin: 0; }
+.ws-cv-fallback { padding: 10px 15px; font:12px/1.7 Inter, "Noto Sans Bengali", "Segoe UI", sans-serif; color: #617b74; margin: 0; }
 .ws-cv-fallback a { color: #11695b; font-weight: 600; }
 .ws-cv-error { padding: 20px; font-size: 13px; color: #9c3f3c; }
 .ws-notifications .assessment-notifications { position: static; width: 100%; }
@@ -402,7 +402,7 @@
 /* ---- Notification bell (all roles), confirm dialog, exam time-up ---- */
 .sb-bell { position: relative; display: inline-flex; }
 .sb-bell-btn { position: relative; }
-.sb-bell-badge { position: absolute; top: -5px; right: -5px; min-width: 17px; height: 17px; padding: 0 4px; border-radius: 9px; background: #b42318; color: #fff; font:700 12px/17px Inter, system-ui, sans-serif; text-align: center; pointer-events: none; }
+.sb-bell-badge { position: absolute; top: -5px; right: -5px; min-width: 17px; height: 17px; padding: 0 4px; border-radius: 9px; background: #b42318; color: #fff; font:700 12px/17px Inter, "Noto Sans Bengali", system-ui, sans-serif; text-align: center; pointer-events: none; }
 .ad-bell-btn { display: grid; place-items: center; width: 31px; height: 31px; border: 1px solid var(--ad-line, #e3e8e7); border-radius: 8px; background: #fff; color: #42645a; cursor: pointer; }
 .sb-bell-panel { position: absolute; right: 0; top: calc(100% + 8px); z-index: 70; width: min(380px, calc(100vw - 24px)); max-height: 70vh; overflow: auto; padding: 14px; border: 1px solid #e3e8e7; border-radius: 12px; background: #fff; box-shadow: 0 18px 60px #102a2433; text-align: left; }
 .sb-bell-panel .panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
@@ -433,3 +433,6 @@
 .copilot-draft-editor { display: grid; gap: 8px; margin-top: 8px; }
 .copilot-draft-field { display: grid; gap: 4px; font-size: 12px; font-weight: 600; }
 .copilot-draft-field input, .copilot-draft-field textarea { width: 100%; padding: 6px 8px; border: 1px solid #dfe8e2; border-radius: 6px; font: inherit; font-weight: 400; }
+
+/* Company list paging ("Load more", NFR-07) */
+.cr-load-more{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 12px;padding:9px 12px;border:1px solid var(--ds-border,#e1eae8);border-radius:9px;background:#fff;font-size:12px;color:var(--ds-text-muted)}

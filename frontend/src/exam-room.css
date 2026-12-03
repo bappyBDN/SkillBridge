@@ -11,7 +11,7 @@
   padding:14px 16px 16px;border-radius:0;box-shadow:none;font-size:.9rem;
 }
 body.exam-live .tech-exam.exam3{background:var(--x-bg);padding:14px 16px 16px}
-body.exam-live:has(.exam3),body.exam-live:has(.exam3) .candidate-page{background:#f4f7f6}
+body.exam-live.exam3-live,body.exam-live.exam3-live .candidate-page{background:#f4f7f6}
 body.exam-live .candidate-mobile-nav{display:none!important}
 
 /* top bar */
@@ -159,7 +159,7 @@ body.exam-live .candidate-mobile-nav{display:none!important}
 }
 @media (max-width:1024px){
   body.exam-live .tech-exam.exam3{height:auto;min-height:100dvh;overflow:visible}
-  body.exam-live:has(.exam3),body.exam-live:has(.exam3) .candidate-main,body.exam-live:has(.exam3) .candidate-page{overflow:auto;height:auto}
+  body.exam-live.exam3-live,body.exam-live.exam3-live .candidate-main,body.exam-live.exam3-live .candidate-page{overflow:auto;height:auto}
   .exam3-top{grid-template-columns:1fr auto}
   .exam3-progress{grid-column:1/-1;grid-row:2}
   .exam3-grid{grid-template-columns:minmax(0,1fr);overflow:visible}

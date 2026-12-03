@@ -1,24 +1,33 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { splitSpeechText } from "./interviewMedia.js";
 
-const MAX_UTTERANCE_MS = 45000;
+const MAX_PART_MS = 30000;
+// Network ("Google …") voices in Chrome stop long utterances after ~15 s, so
+// longer questions prefer an on-device (localService) voice.
+const LONG_TEXT_CHARS = 160;
 
 function normaliseLang(value) {
   return String(value || "").replace("_", "-").toLowerCase();
 }
 
 /**
- * Browser speechSynthesis wrapper.
+ * Browser speechSynthesis wrapper, used when the server AI voice is slow or
+ * unavailable.
  *
- * `cancel()` is intentionally exposed separately and the page calls it ONLY from
- * the candidate's own "Skip reading" button. Nothing here cancels on unmount or
- * on a phase change, so the AI can never be cut off by a state transition.
+ * - Text is spoken as sentence-sized utterances, one after another.
+ * - prime() must run inside a click/tap (iOS only allows speech that was
+ *   started from a user gesture once).
+ * - `cancel()` is called ONLY from the candidate's own "Skip" button and when a
+ *   fresh question replaces a stuck one. Nothing here cancels on a phase
+ *   change, so the AI is never cut off by a state transition.
  */
 export default function useSpeechSynthesis() {
   const supported =
     typeof window !== "undefined" && typeof window.speechSynthesis !== "undefined";
   const [voices, setVoices] = useState([]);
   const [speaking, setSpeaking] = useState(false);
-  const activeRef = useRef(null);
+  const runRef = useRef(0);
+  const primedRef = useRef(false);
 
   useEffect(() => {
     if (!supported) return undefined;
@@ -46,13 +55,17 @@ export default function useSpeechSynthesis() {
   );
 
   const voiceFor = useCallback(
-    (lang) => {
+    (lang, longText = false) => {
       const wanted = normaliseLang(lang);
       const prefix = wanted.slice(0, 2);
-      // Prefer natural / neural voices (Edge "Online (Natural)", Chrome "Google").
-      const quality = (voice) =>
-        /natural|neural|online/i.test(voice.name) ? 2 : /google/i.test(voice.name) ? 1 : 0;
-      const pick = (list) => list.sort((a, b) => quality(b) - quality(a))[0] || null;
+      // Prefer natural / neural voices (Edge "Online (Natural)", Chrome "Google"),
+      // but for long text an on-device voice that cannot time out wins.
+      const quality = (voice) => {
+        let score = /natural|neural|online/i.test(voice.name) ? 2 : /google/i.test(voice.name) ? 1 : 0;
+        if (longText && voice.localService) score += 4;
+        return score;
+      };
+      const pick = (list) => [...list].sort((a, b) => quality(b) - quality(a))[0] || null;
       return (
         pick(voices.filter((voice) => normaliseLang(voice.lang) === wanted)) ||
         pick(voices.filter((voice) => normaliseLang(voice.lang).startsWith(prefix))) ||
@@ -62,64 +75,90 @@ export default function useSpeechSynthesis() {
     [voices],
   );
 
+  /** Unlock speech on iOS: a silent utterance spoken inside the user gesture. */
+  const prime = useCallback(() => {
+    if (!supported || primedRef.current) return;
+    try {
+      const utterance = new window.SpeechSynthesisUtterance(" ");
+      utterance.volume = 0;
+      window.speechSynthesis.speak(utterance);
+      primedRef.current = true;
+    } catch {
+      /* ignore */
+    }
+  }, [supported]);
+
+  const speakPart = useCallback((text, lang, voice, run) =>
+    new Promise((resolve) => {
+      let settled = false;
+      let timer = 0;
+      const finish = (ok, reason) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ ok, reason });
+      };
+      try {
+        const utterance = new window.SpeechSynthesisUtterance(text);
+        utterance.volume = 1;
+        utterance.lang = lang || "en-US";
+        if (voice) utterance.voice = voice;
+        utterance.rate = 1;
+        utterance.pitch = 1;
+        utterance.onend = () => finish(true, "spoken");
+        utterance.onerror = (event) => finish(false, event?.error === "interrupted" || event?.error === "canceled" ? "cancelled" : "blocked");
+        window.speechSynthesis.speak(utterance);
+        // Some engines never fire onend (tab suspended, no output device).
+        // Do NOT start listening on our own: the candidate can tap Skip.
+        timer = setTimeout(() => finish(false, runRef.current === run ? "timeout" : "cancelled"),
+          Math.min(MAX_PART_MS, 6000 + text.length * 90));
+      } catch {
+        finish(false, "blocked");
+      }
+    }), []);
+
   const speak = useCallback(
-    (text, lang) =>
-      new Promise((resolve) => {
-        const clean = String(text || "").trim();
-        if (!supported || !clean) {
-          resolve({ spoken: false, reason: "unsupported" });
-          return;
+    async (text, lang) => {
+      const parts = splitSpeechText(text);
+      if (!supported || !parts.length) return { spoken: false, reason: "unsupported" };
+      if (!hasVoiceFor(lang)) return { spoken: false, reason: "no_voice" };
+      const run = runRef.current + 1;
+      runRef.current = run;
+      const synth = window.speechSynthesis;
+      try {
+        // A stuck earlier utterance or a paused engine silently blocks new
+        // speech in Chrome; clear it before reading the next question.
+        if (synth.speaking || synth.pending) synth.cancel();
+        synth.resume?.();
+      } catch {
+        return { spoken: false, reason: "blocked" };
+      }
+      const voice = voiceFor(lang, String(text || "").length > LONG_TEXT_CHARS);
+      setSpeaking(true);
+      try {
+        for (const part of parts) {
+          if (runRef.current !== run) return { spoken: false, reason: "cancelled" };
+          const result = await speakPart(part, lang, voice, run);
+          if (runRef.current !== run) return { spoken: false, reason: "cancelled" };
+          if (!result.ok) return { spoken: false, reason: result.reason };
         }
-        if (!hasVoiceFor(lang)) {
-          resolve({ spoken: false, reason: "no_voice" });
-          return;
-        }
-        let settled = false;
-        const finish = (spoken, reason) => {
-          if (settled) return;
-          settled = true;
-          setSpeaking(false);
-          resolve({ spoken, reason: reason || (spoken ? "spoken" : "blocked") });
-        };
-        try {
-          const synth = window.speechSynthesis;
-          // A stuck earlier utterance or a paused engine silently blocks new
-          // speech in Chrome; clear it before reading the next question.
-          if (synth.speaking || synth.pending) synth.cancel();
-          synth.resume();
-          const utterance = new window.SpeechSynthesisUtterance(clean);
-          utterance.volume = 1;
-          utterance.lang = lang || "en-US";
-          const voice = voiceFor(lang);
-          if (voice) utterance.voice = voice;
-          utterance.rate = 1;
-          utterance.pitch = 1;
-          utterance.onend = () => finish(true, "spoken");
-          utterance.onerror = () => finish(false, "blocked");
-          activeRef.current = utterance;
-          setSpeaking(true);
-          synth.speak(utterance);
-          // Some engines never fire onend (tab suspended, no output device).
-          // Do NOT cancel the utterance and do NOT start listening: that would
-          // let the AI talk over the candidate. The candidate can tap the
-          // visible "Skip reading" button when ready.
-          setTimeout(() => finish(false, "timeout"), Math.min(MAX_UTTERANCE_MS, 6000 + clean.length * 90));
-        } catch {
-          finish(false, "blocked");
-        }
-      }),
-    [hasVoiceFor, supported, voiceFor],
+        return { spoken: true, reason: "spoken" };
+      } finally {
+        if (runRef.current === run) setSpeaking(false);
+      }
+    },
+    [hasVoiceFor, speakPart, supported, voiceFor],
   );
 
-  /** Only the candidate's Skip button may call this. */
+  /** Only the candidate's Skip button (or a replacing question) may call this. */
   const cancel = useCallback(() => {
+    runRef.current += 1;
     if (!supported) return;
     try {
       window.speechSynthesis.cancel();
     } catch {
       /* ignore */
     }
-    activeRef.current = null;
     setSpeaking(false);
   }, [supported]);
 
@@ -135,7 +174,7 @@ export default function useSpeechSynthesis() {
   }, [supported]);
 
   return useMemo(
-    () => ({ supported, voices, speaking, speak, cancel, pause, resume, hasVoiceFor }),
-    [supported, voices, speaking, speak, cancel, pause, resume, hasVoiceFor],
+    () => ({ supported, voices, speaking, speak, cancel, pause, resume, prime, hasVoiceFor }),
+    [supported, voices, speaking, speak, cancel, pause, resume, prime, hasVoiceFor],
   );
 }

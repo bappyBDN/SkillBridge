@@ -17,7 +17,7 @@ Shared UI lives in `frontend/src/WorkspaceUI.jsx`. Page search supports Ctrl/Cmd
 ## Team access
 
 1. An owner opens **Team**, enters the colleague's email and chooses Recruiter, Hiring Manager or Viewer.
-2. The colleague signs up/signs in with a **company** account using the invited email. If email verification is enabled, verify that email first.
+2. The colleague signs up/signs in with a **company** account using the invited email. (Sign-up email verification is permanently disabled, so no confirmation step is needed.)
 3. On company setup, the colleague uses **Join team** under their invitations, or pastes the securely shared token. They should not create another company first.
 4. The owner can change an active member's role, revoke access, or issue a fresh invitation. A fresh token invalidates the older token. Revoked accounts must accept a new invitation before access is restored.
 
@@ -44,4 +44,4 @@ npm audit
 
 ## Deployment smoke test still required
 
-Use real staging accounts to repeat CV upload → admin preview → apply → company preview, then invite → accept → change role → revoke → re-invite. Test the deployed Vercel/Render API origin, PostgreSQL, production MFA and email verification settings. Browser-local screen sharing, camera/microphone integrations, external AI/model downloads, billing and experimental phase-two delivery are not certified by these UI tests. Existing roadmap/prototype limitations are not removed by this redesign.
+Use real staging accounts to repeat CV upload → admin preview → apply → company preview, then invite → accept → change role → revoke → re-invite. Test the deployed Vercel/Render API origin, PostgreSQL and production settings (`ENV=production`). Browser-local screen sharing, camera/microphone integrations, external AI/model downloads, billing and experimental phase-two delivery are not certified by these UI tests. Existing roadmap/prototype limitations are not removed by this redesign.

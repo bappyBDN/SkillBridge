@@ -1,33 +1,36 @@
-import { useCallback, useEffect, useState } from "react";
-import { api, setToken } from "./api.js";
+import { useCallback, useEffect, useId, useState } from "react";
+import { api } from "./api.js";
+import { useErrorText, useFormat, useT } from "./i18n.js";
 
 /**
- * Shared account-security panel (SB-003): TOTP enrolment plus a revocable
+ * Shared account-security panel (SB-003): password change plus a revocable
  * session list. Used by both the admin console and the company workspace.
  *
+ * Two-step sign-in (MFA) and email verification are not part of this product
+ * (user decision): there is no MFA enrolment, recovery or disable UI here.
+ *
  * ``S`` is the localised string bundle (admin.security / company.security).
+ * ``hasPassword`` is optional: when unknown, the current-password field is
+ * optional so accounts created with Google sign-in can set a first password.
  */
-export default function SecurityPanel({ S, email }) {
-  const [status, setStatus] = useState(null);
+export default function SecurityPanel({ S, hasPassword }) {
   const [sessions, setSessions] = useState([]);
-  const [mode, setMode] = useState("idle");
-  const [password, setPassword] = useState("");
-  const [code, setCode] = useState("");
-  const [enrolment, setEnrolment] = useState(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [loaded, setLoaded] = useState(false);
+  const [error, setError] = useState(null);
   const [toast, setToast] = useState("");
+  const [busySession, setBusySession] = useState("");
+  const errorText = useErrorText();
+  const t = useT();
+  const format = useFormat();
 
   const load = useCallback(async () => {
     try {
-      const [me, list] = await Promise.all([
-        api("/auth/mfa/status"),
-        api("/auth/sessions"),
-      ]);
-      setStatus(me);
+      const list = await api("/auth/sessions");
       setSessions(list.sessions || []);
     } catch (e) {
-      setError(e.message || "Could not load security settings.");
+      setError(e);
+    } finally {
+      setLoaded(true);
     }
   }, []);
 
@@ -35,88 +38,21 @@ export default function SecurityPanel({ S, email }) {
     load();
   }, [load]);
 
-  const startEnrolment = async (e) => {
-    e.preventDefault();
-    setBusy(true);
-    setError("");
-    try {
-      const result = await api("/auth/mfa/enroll", {
-        method: "POST",
-        body: { email: email || status?.email || "", password },
-      });
-      setEnrolment(result);
-      setPassword("");
-      setMode("activate");
-    } catch (x) {
-      setError(x.message || "Could not start two-factor setup.");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const activate = async (e) => {
-    e.preventDefault();
-    setBusy(true);
-    setError("");
-    try {
-      const result = await api("/auth/mfa/activate", {
-        method: "POST",
-        body: { challenge: enrolment?.challenge, code },
-      });
-      if (result.token) setToken(result.token);
-      setToast(S.activated);
-      setMode("idle");
-      setEnrolment(null);
-      setCode("");
-      await load();
-    } catch (x) {
-      setError(x.message || "That code is not valid.");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const disable = async (e) => {
-    e.preventDefault();
-    setBusy(true);
-    setError("");
-    try {
-      await api("/auth/mfa/disable", {
-        method: "POST",
-        body: { email: email || status?.email || "", password },
-      });
-      setToast(S.disabled);
-      setPassword("");
-      setMode("idle");
-      await load();
-    } catch (x) {
-      setError(x.message || "Could not turn off two-factor authentication.");
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const revoke = async (sid) => {
+    if (busySession) return;
+    setBusySession(sid);
     try {
       await api("/auth/sessions/" + encodeURIComponent(sid), { method: "DELETE" });
       setToast(S.sessionRevoked);
       await load();
     } catch (x) {
-      setError(x.message || "Could not sign that session out.");
+      setError(x);
+    } finally {
+      setBusySession("");
     }
   };
 
-  const copy = async (value) => {
-    try {
-      await navigator.clipboard.writeText(value);
-      setToast(S.copied);
-    } catch {
-      setError("Copy failed. Select the text and copy it manually.");
-    }
-  };
-
-  const when = (value) =>
-    value ? new Date(value * 1000).toLocaleString() : "—";
+  const when = (value) => format.dateTime(value);
 
   return (
     <section className="sec-panel">
@@ -125,138 +61,23 @@ export default function SecurityPanel({ S, email }) {
         <p>{S.subtitle}</p>
       </header>
 
-      {toast && (
-        <div className="cr-toast" role="status">
-          <span>✓</span>
-          {toast}
-          <button type="button" aria-label="Dismiss" onClick={() => setToast("")}>×</button>
-        </div>
-      )}
-      {error && (
-        <div className="cr-error-banner" role="alert">
-          {error}
-          <button type="button" aria-label="Dismiss" onClick={() => setError("")}>×</button>
-        </div>
-      )}
-
-      {status && <PasswordCard hasPassword={status.has_password !== false} onSaved={load} />}
-
-      {status?.available !== false && (
-      <div className="card">
-        <div className="sec-row">
-          <div>
-            <strong>{S.mfaTitle}</strong>
-            <small>
-              {status?.enabled ? S.mfaOn : S.mfaOff} ·{" "}
-              {status?.required ? S.required : S.optional}
-            </small>
+      <div className="sec-live" role="status" aria-live="polite">
+        {toast && (
+          <div className="cr-toast">
+            <span aria-hidden="true">✓</span>
+            {toast}
+            <button type="button" aria-label={t("secDismiss")} onClick={() => setToast("")}>×</button>
           </div>
-          {status?.enabled ? (
-            <span className="sec-badge on">{S.mfaOn}</span>
-          ) : (
-            <span className="sec-badge">{S.mfaOff}</span>
-          )}
-        </div>
-
-        {mode === "idle" && !status?.enabled && (
-          <form className="sec-form" onSubmit={(e) => { e.preventDefault(); setMode("enroll"); }}>
-            <p className="muted">{S.enrollHelp}</p>
-            <button className="btn" type="submit">
-              {S.enrollStart}
-            </button>
-          </form>
-        )}
-
-        {mode === "enroll" && (
-          <form className="sec-form" onSubmit={startEnrolment}>
-            <label>
-              {S.password}
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                required
-                autoComplete="current-password"
-                placeholder={S.passwordPh}
-              />
-            </label>
-            <div className="row">
-              <button className="btn" disabled={busy}>
-                {busy ? "…" : S.continue}
-              </button>
-              <button type="button" className="btn ghost" onClick={() => setMode("idle")}>
-                {S.cancel || "Cancel"}
-              </button>
-            </div>
-          </form>
-        )}
-
-        {mode === "activate" && enrolment && (
-          <form className="sec-form" onSubmit={activate}>
-            <div className="sec-secret">
-              <span>{S.secret}</span>
-              <code>{enrolment.secret}</code>
-              <button type="button" className="btn ghost sm" onClick={() => copy(enrolment.secret)}>
-                {S.copy}
-              </button>
-            </div>
-            {enrolment.otpauth_url && (
-              <a className="sec-link" href={enrolment.otpauth_url}>
-                {S.otpauth} ↗
-              </a>
-            )}
-            <div>
-              <strong>{S.recovery}</strong>
-              <div className="sec-codes">
-                {(enrolment.recovery_codes || []).map((value) => (
-                  <code key={value}>{value}</code>
-                ))}
-              </div>
-            </div>
-            <label>
-              {S.code}
-              <input
-                value={code}
-                onChange={(e) => setCode(e.target.value)}
-                required
-                inputMode="numeric"
-                autoComplete="one-time-code"
-                placeholder="123456"
-              />
-            </label>
-            <div className="row">
-              <button className="btn" disabled={busy}>
-                {S.activate}
-              </button>
-              <button type="button" className="btn ghost" onClick={() => { setMode("idle"); setEnrolment(null); }}>
-                {S.cancel || "Cancel"}
-              </button>
-            </div>
-          </form>
-        )}
-
-        {mode === "idle" && status?.enabled && (
-          <form className="sec-form" onSubmit={disable}>
-            <p className="muted">
-              {S.recovery}: {status.recovery_codes_remaining}
-            </p>
-            <label>
-              {S.password}
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                required
-                autoComplete="current-password"
-              />
-            </label>
-            <button className="btn ghost" disabled={busy || status?.required}>
-              {S.disable}
-            </button>
-          </form>
         )}
       </div>
+      {error && (
+        <div className="cr-error-banner" role="alert">
+          {errorText(error)}
+          <button type="button" aria-label={t("secDismiss")} onClick={() => setError(null)}>×</button>
+        </div>
       )}
+
+      <PasswordCard hasPassword={hasPassword} onSaved={load} />
 
       <div className="card">
         <div className="sec-row">
@@ -268,10 +89,10 @@ export default function SecurityPanel({ S, email }) {
         <table className="ad-table">
           <thead>
             <tr>
-              <th>{S.lastSeen}</th>
-              <th>{S.created}</th>
-              <th>IP</th>
-              <th />
+              <th scope="col">{S.lastSeen}</th>
+              <th scope="col">{S.created}</th>
+              <th scope="col">IP</th>
+              <th scope="col"><span className="sb-sr-only">{S.sessionRevoke}</span></th>
             </tr>
           </thead>
           <tbody>
@@ -285,14 +106,21 @@ export default function SecurityPanel({ S, email }) {
                 <td className="mono">{session.ip || "—"}</td>
                 <td>
                   {!session.current && !session.revoked && (
-                    <button className="btn ghost sm" onClick={() => revoke(session.id)}>
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      onClick={() => revoke(session.id)}
+                      disabled={Boolean(busySession)}
+                      aria-busy={busySession === session.id}
+                      aria-label={`${S.sessionRevoke}: ${when(session.last_seen)}${session.ip ? ` · ${session.ip}` : ""}`}
+                    >
                       {S.sessionRevoke}
                     </button>
                   )}
                 </td>
               </tr>
             ))}
-            {!sessions.length && (
+            {loaded && !sessions.length && (
               <tr>
                 <td colSpan={4}>—</td>
               </tr>
@@ -309,35 +137,40 @@ export default function SecurityPanel({ S, email }) {
  * Google sign-in have no password yet, so they only choose a new one.
  */
 function PasswordCard({ hasPassword, onSaved }) {
+  const t = useT();
+  const errorText = useErrorText();
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
   const [confirm, setConfirm] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState(null);
   const [toast, setToast] = useState("");
   const mismatch = Boolean(confirm) && confirm !== next;
+  const mismatchId = useId();
+  const hintId = useId();
+  const unknown = hasPassword === undefined || hasPassword === null;
 
   const save = async (e) => {
     e.preventDefault();
-    setError("");
+    setError(null);
     setToast("");
     if (next !== confirm) {
-      setError("The new passwords do not match.");
+      setError(t("settingsPasswordMismatch"));
       return;
     }
     setBusy(true);
     try {
       const r = await api("/auth/change-password", {
         method: "POST",
-        body: { current_password: hasPassword ? current : "", new_password: next },
+        body: { current_password: hasPassword === false ? "" : current, new_password: next },
       });
-      setToast(hasPassword ? r.message || "Password updated." : "Password set. You can now sign in with your email and password.");
+      setToast(hasPassword === false ? t("secPasswordSetDone") : r.message || t("settingsPasswordUpdated"));
       setCurrent("");
       setNext("");
       setConfirm("");
       onSaved?.();
     } catch (x) {
-      setError(x.message || "Could not save the password.");
+      setError(x);
     } finally {
       setBusy(false);
     }
@@ -347,30 +180,29 @@ function PasswordCard({ hasPassword, onSaved }) {
     <div className="card">
       <div className="sec-row">
         <div>
-          <strong>Password</strong>
-          <small>
-            {hasPassword
-              ? "Change the password you use with your email address."
-              : "This account signs in with Google only. Set a password to also sign in with your email address."}
-          </small>
+          <strong>{t("secPasswordTitle")}</strong>
+          <small>{hasPassword === false ? t("secPasswordGoogleOnly") : t("settingsChangePasswordHelp")}</small>
         </div>
-        <span className={"sec-badge" + (hasPassword ? " on" : "")}>{hasPassword ? "Set" : "Not set"}</span>
+        {!unknown && <span className={"sec-badge" + (hasPassword ? " on" : "")}>{hasPassword ? t("secPasswordSet") : t("secPasswordNotSet")}</span>}
       </div>
       <form className="sec-form" onSubmit={save}>
-        {hasPassword && (
+        {hasPassword !== false && (
           <label>
-            Current password
+            {t("settingsCurrentPassword")}
             <input
               type="password"
               value={current}
               onChange={(e) => setCurrent(e.target.value)}
-              required
+              required={!unknown}
               autoComplete="current-password"
+              aria-label={t("settingsCurrentPassword")}
+              aria-describedby={unknown ? hintId : undefined}
             />
+            {unknown && <small className="muted" id={hintId}>{t("secCurrentPasswordGoogleHint")}</small>}
           </label>
         )}
         <label>
-          New password
+          {t("settingsNewPassword")}
           <input
             type="password"
             value={next}
@@ -382,21 +214,24 @@ function PasswordCard({ hasPassword, onSaved }) {
           />
         </label>
         <label>
-          Confirm new password
+          {t("settingsConfirmPassword")}
           <input
             type="password"
             value={confirm}
             onChange={(e) => setConfirm(e.target.value)}
             required
             autoComplete="new-password"
+            aria-label={t("settingsConfirmPassword")}
+            aria-invalid={mismatch || undefined}
+            aria-describedby={mismatch ? mismatchId : undefined}
           />
-          {mismatch && <small className="err">The new passwords do not match.</small>}
+          {mismatch && <small className="err" id={mismatchId}>{t("settingsPasswordMismatch")}</small>}
         </label>
-        {error && <p className="err" role="alert">{error}</p>}
+        {error && <p className="err" role="alert">{errorText(error)}</p>}
         {toast && <p className="sec-ok" role="status">✓ {toast}</p>}
         <div className="row">
-          <button className="btn" disabled={busy || mismatch}>
-            {busy ? "…" : hasPassword ? "Change password" : "Set password"}
+          <button className="btn" disabled={busy || mismatch} aria-busy={busy}>
+            {busy ? t("saving") : hasPassword === false ? t("secPasswordSetBtn") : t("settingsSavePassword")}
           </button>
         </div>
       </form>

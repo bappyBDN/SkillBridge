@@ -67,11 +67,11 @@ SECTIONS = {
             {"topic": "SQL", "question": "The job needs SQL. How would you find duplicate customers in a table?"},
             {"topic": "Stakeholders", "question": "How would you explain a finding to a non-technical manager?"}],
     "cv": [{"topic": "Internship", "question": "Tell me about the dashboard you built during your internship."},
-           {"topic": "Project", "question": "Walk me through your air quality project and your part in it."},
            {"topic": "Python", "question": "Describe a time you used Python to clean messy data."}],
+    "scenario": [{"topic": "Air quality scale", "question": "In your air quality project, if sensors grew ten times, what would you change first?"},
+                 {"topic": "Dashboard outage", "question": "Your internship dashboard fails on launch day. How would you find the cause?"}],
     "fundamental": [{"topic": "Joins", "question": "Explain the difference between an inner join and a left join."},
-                    {"topic": "Averages", "question": "When is a median more useful than a mean?"},
-                    {"topic": "Charts", "question": "How do you choose the right chart for a comparison?"}],
+                    {"topic": "Averages", "question": "When is a median more useful than a mean?"}],
     "critical": [{"topic": "Deadline", "question": "You find data errors the night before a deadline. What do you do?"},
                  {"topic": "Conflict", "question": "Two teams want different numbers on one report. How do you resolve it?"}],
 }
@@ -108,6 +108,16 @@ def _answer_all(candidate, invite_id, question, limit=25):
         question = body["question"]
         asked.append(question)
     raise AssertionError("the interview never finished")
+
+
+def _mark_all(admin, invite_id, mark=4):
+    """A human reviewer marks every answered question that has no mark yet."""
+    detail = client.get(f"/api/admin/interviews/{invite_id}", headers=headers(admin)).json()
+    for turn in detail["turns"]:
+        if turn["answered_at"] is not None and turn["mark"] is None:
+            response = client.patch(f"/api/admin/interviews/{invite_id}/turns/{turn['turn_id']}",
+                                    headers=headers(admin), json={"mark": mark})
+            assert response.status_code == 200, response.text
 
 
 def _walk_keys(value, out):
@@ -242,6 +252,13 @@ def test_full_flow_review_gate_and_human_marks(monkeypatch):
     assert edited_turn["transcript_source"] == "edited"
     assert edited_turn["mark"] == 4
 
+    # SEC-03: approval needs a human mark on every answer (no silent AI copy).
+    blocked_approve = client.post(f"/api/admin/interviews/{invite_id}/decision",
+                                  headers=headers(admin), json={"decision": "approve"})
+    assert blocked_approve.status_code == 409
+    assert blocked_approve.json()["detail"]["code"] == "unmarked_answers"
+    assert blocked_approve.json()["detail"]["count"] == PLAN_TOTAL - 1
+    _mark_all(admin, invite_id, mark=4)
     decided = client.post(f"/api/admin/interviews/{invite_id}/decision",
                           headers=headers(admin), json={"decision": "approve"})
     assert decided.status_code == 200, decided.text
@@ -254,11 +271,14 @@ def test_full_flow_review_gate_and_human_marks(monkeypatch):
     assert body["turns"][0]["admin_mark"] == 4
     assert body["turns"][0]["admin_note"] == "Clear ownership."
     assert body["audio_mode"] == "transcript_only"
+    assert {turn["mark_source"] for turn in body["turns"]} == {"human"}
+    assert body["marks_are_human_review_only"] is True
+    assert body["marks_summary"] == {"human": PLAN_TOTAL, "ai_accepted": 0}
 
     # Only the human final score reaches the company; no AI draft fields.
     keys = _walk_keys(body, set())
-    assert not [key for key in keys if key.startswith("ai_")]
-    assert body["final_score"] == 80.0  # the only human mark was 4 of 5
+    assert not [key for key in keys if key.startswith("ai_") and key != "ai_accepted"]
+    assert body["final_score"] == 80.0  # every human mark was 4 of 5
 
     # Another company cannot read this result.
     other_owner, *_rest = _company_setup()
@@ -355,10 +375,11 @@ def test_invalid_json_is_retried_once_then_falls_back(monkeypatch):
     payload = _start(candidate, invite_id).json()
     assert calls["plan"] == 2
     body = _answer(candidate, invite_id, payload["question"]["turn_id"]).json()
-    # The structured interview never asks the AI for follow-ups.
-    assert calls["decide"] == 0
+    # One context call per answer; its invalid output falls back to the plan.
+    assert calls["decide"] == 1
     assert body["finished"] is False
     assert body["question"]["kind"] == "opening" and body["question"]["section"] == "job"
+    assert body["question"]["adapted"] is False
     plan = json.loads(main.one("SELECT plan_json FROM ai_interview_sessions WHERE invite_id=?",
                                (invite_id,))["plan_json"])
     assert plan["source"] == "job_template"
@@ -742,6 +763,7 @@ def test_unresolved_appeal_blocks_approval_without_confirmation(monkeypatch):
                           headers=headers(admin),
                           json={"decision": "approve", "note": "Reviewed."})
     assert blocked.status_code == 409
+    _mark_all(admin, invite_id)
     allowed = client.post(f"/api/admin/interviews/{invite_id}/decision",
                           headers=headers(admin),
                           json={"decision": "approve", "note": "Reviewed with the appeal.",
@@ -752,7 +774,9 @@ def test_unresolved_appeal_blocks_approval_without_confirmation(monkeypatch):
     assert result.status_code == 200
     body = result.json()
     assert "events" not in body and "shots" not in body
-    assert body["integrity"]["label"] in {"High trust", "Medium", "Needs review"}
+    # SEC-09: companies only learn that the integrity review was completed.
+    assert body["integrity"]["review_completed"] is True
+    assert not {"label", "points", "confirmed_flags", "confirmed_high", "reviewer_notes"} & set(body["integrity"])
 
 
 def test_proctor_schema_is_portable():
@@ -875,10 +899,13 @@ def test_llm_outage_falls_back_to_cv_grounded_questions(monkeypatch):
     plan = json.loads(session["plan_json"])
     assert plan["source"] == "cv_template" and plan["cv_used"] is True
     cv_questions = " ".join(t["question"] for t in plan["topics"] if t["section"] == "cv")
+    scenario_questions = " ".join(t["question"] for t in plan["topics"] if t["section"] == "scenario")
     assert "Backend Engineer at Acme Logistics" in cv_questions
-    assert "Route Planner" in cv_questions
     assert "Your profile lists Python, which this role needs" in cv_questions
-    assert "Samira" not in cv_questions
+    # Project scenarios are grounded in the candidate's real project.
+    assert "In your project Route Planner, which used Python and OR-Tools" in scenario_questions
+    assert "ten times" in scenario_questions
+    assert "Samira" not in cv_questions + scenario_questions
 
 
 def test_llm_outage_without_cv_uses_job_questions(monkeypatch):
@@ -897,14 +924,14 @@ def test_llm_outage_without_cv_uses_job_questions(monkeypatch):
 # --------------------------------------------------------------------------- structure, AI draft, decision
 
 
-def test_interview_has_the_fixed_twelve_question_structure_without_follow_ups(monkeypatch):
-    monkeypatch.setattr(ai_interview, "_llm_json", _fake_llm(decision="follow_up"))
+def test_interview_has_the_fixed_twelve_question_structure(monkeypatch):
+    monkeypatch.setattr(ai_interview, "_llm_json", _fake_llm(decision="next_topic"))
     owner, _cid, candidate, _jid, aid = _company_setup()
     invite_id = _create_invite(owner, aid).json()["invite_id"]
     _consent(candidate, invite_id)
     asked = _answer_all(candidate, invite_id, _start(candidate, invite_id).json()["question"])
     assert [q["section"] for q in asked] == (
-        ["intro"] + ["job"] * 3 + ["cv"] * 3 + ["fundamental"] * 3 + ["critical"] * 2)
+        ["intro"] + ["job"] * 3 + ["cv"] * 2 + ["scenario"] * 2 + ["fundamental"] * 2 + ["critical"] * 2)
     assert all(q["kind"] == "opening" for q in asked)
     assert asked[1]["text"].startswith("Thank you. Let's talk about the role itself.")
     assert asked[4]["text"].startswith("Thanks. Now I'd like to ask about your own experience.")
@@ -967,7 +994,14 @@ def test_ai_draft_marks_are_admin_only_and_humans_set_the_final_score(monkeypatc
     assert marks[0] == 5 and marks[1] == 4 and set(marks[2:]) == {3}
     assert result["final_score"] == round(sum(marks) / (len(marks) * 5) * 100, 1)
     assert result["reviewer_note"] == "Solid fundamentals."
-    assert not [key for key in _walk_keys(result, set()) if key.startswith("ai_")]
+    # Where each mark came from is explicit; the company is not told "human only".
+    sources = [turn["mark_source"] for turn in result["turns"]]
+    assert sources[:2] == ["human", "human"] and set(sources[2:]) == {"ai_accepted"}
+    assert result["marks_are_human_review_only"] is False
+    assert result["marks_summary"] == {"human": 2, "ai_accepted": PLAN_TOTAL - 2}
+    # No AI draft fields (ai_mark, ai_rationale, ai_score) reach the company;
+    # "ai_accepted" is only the provenance count inside marks_summary.
+    assert not [key for key in _walk_keys(result, set()) if key.startswith("ai_") and key != "ai_accepted"]
     assert {turn["section"] for turn in result["turns"]} >= {"intro", "job", "cv", "fundamental", "critical"}
 
 
@@ -980,6 +1014,11 @@ def test_ai_unavailable_leaves_marking_to_the_human(monkeypatch):
     admin = user("admin", staff_role="trust_safety_reviewer")
     detail = client.get(f"/api/admin/interviews/{invite_id}", headers=headers(admin)).json()
     assert detail["ai_eval_status"] == "unavailable" and detail["ai_score"] is None
+    # Without AI drafts the reviewer marks by hand; accepting drafts cannot help.
+    blocked = client.post(f"/api/admin/interviews/{invite_id}/decision", headers=headers(admin),
+                          json={"decision": "approve", "accept_ai_drafts": True})
+    assert blocked.status_code == 409 and blocked.json()["detail"]["code"] == "unmarked_answers"
+    _mark_all(admin, invite_id)
     approved = client.post(f"/api/admin/interviews/{invite_id}/decision", headers=headers(admin),
                            json={"decision": "approve"})
     assert approved.status_code == 200  # never blocked by the AI
@@ -990,8 +1029,10 @@ def test_company_accepts_or_rejects_after_approval(monkeypatch):
     monkeypatch.setattr(ai_interview, "complete_json",
                         lambda *a, **k: (_ for _ in ()).throw(ai_interview.AgentLLMUnavailable("x")))
     admin = user("admin", staff_role="trust_safety_reviewer")
-    client.post(f"/api/admin/interviews/{invite_id}/decision", headers=headers(admin),
-                json={"decision": "approve"})
+    _mark_all(admin, invite_id)
+    approved = client.post(f"/api/admin/interviews/{invite_id}/decision", headers=headers(admin),
+                           json={"decision": "approve"})
+    assert approved.status_code == 200, approved.text
     no_reason = client.post(f"/api/company/applications/{aid}/interview/decision",
                             headers=headers(owner), json={"decision": "reject"})
     assert no_reason.status_code == 422

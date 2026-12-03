@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "./api.js";
+import { useErrorText, useFormat } from "./i18n.js";
 
 /**
  * AI provider usage for the Admin Billing page.
@@ -8,6 +9,8 @@ import { api } from "./api.js";
  * by the `ai_usage_ledger` table. Read-only; no billing or provider calls.
  */
 export default function AiUsagePanel() {
+  const errText = useErrorText();
+  const F = useFormat();
   const [status, setStatus] = useState(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -21,7 +24,7 @@ export default function AiUsagePanel() {
       setError(
         e.status === 401
           ? "Sign in as an administrator to view AI usage."
-          : e.message || "Could not load AI provider usage.",
+          : e?.message || e?.code ? errText(e) : "Could not load AI provider usage.",
       );
     } finally {
       setBusy(false);
@@ -30,6 +33,8 @@ export default function AiUsagePanel() {
 
   useEffect(() => {
     load();
+    // Load once on mount; the refresh button reloads explicitly.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const budget = status?.ai_budget;
@@ -95,9 +100,9 @@ export default function AiUsagePanel() {
             </article>
             <article>
               <small>Total tokens</small>
-              <strong>{(tokensIn + tokensOut).toLocaleString()}</strong>
+              <strong>{F.number(tokensIn + tokensOut)}</strong>
               <span>
-                {tokensIn.toLocaleString()} in · {tokensOut.toLocaleString()} out
+                {F.number(tokensIn)} in · {F.number(tokensOut)} out
               </span>
             </article>
             <article>
@@ -127,8 +132,8 @@ export default function AiUsagePanel() {
                       <td>
                         <b style={{ textTransform: "capitalize" }}>{row.provider}</b>
                       </td>
-                      <td>{Number(row.tokens_in || 0).toLocaleString()}</td>
-                      <td>{Number(row.tokens_out || 0).toLocaleString()}</td>
+                      <td>{F.number(row.tokens_in || 0)}</td>
+                      <td>{F.number(row.tokens_out || 0)}</td>
                       <td>${cost.toFixed(6)}</td>
                       <td>{share.toFixed(1)}%</td>
                     </tr>

@@ -6,6 +6,7 @@ services:
     build: ./backend
     env_file: .env
     environment:
+      # Always production on a public VM (SEC-05); not overridable from .env.
       ENV: production
       SECRET_KEY: ${SECRET_KEY:?Set a strong SECRET_KEY in the VM's private .env}
       DATABASE_URL: ${DATABASE_URL:?Set an external PostgreSQL DATABASE_URL in the VM's private .env}
@@ -19,8 +20,9 @@ services:
       SEED_QUESTION_BANK_ON_BOOT: ${SEED_QUESTION_BANK_ON_BOOT:-false}
       RETEST_COOLDOWN_HOURS: ${RETEST_COOLDOWN_HOURS:-336}
       WEB_CONCURRENCY: ${WEB_CONCURRENCY:-1}
-      # Only the internal gateway can reach the API; Caddy sanitizes forwarding
-      # headers. Keep this at one hop when exposing Caddy directly to the web.
+      # Caddy -> uvicorn for /api and /mcp (nginx serves only the SPA), so exactly
+      # one hop appends to X-Forwarded-For. The code default is 0 (header ignored).
+      # Use 2 if a load balancer/CDN that appends to the header sits before Caddy.
       TRUSTED_PROXY_HOPS: "1"
       FORWARDED_ALLOW_IPS: "*"
     volumes:
@@ -46,7 +48,7 @@ services:
       timeout: 3s
       retries: 3
   gateway:
-    image: caddy:2-alpine
+    image: caddy:2.10.2-alpine
     environment:
       APP_DOMAIN: ${APP_DOMAIN:?Set APP_DOMAIN to the public domain without https://}
     ports:

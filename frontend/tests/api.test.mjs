@@ -241,3 +241,12 @@ test("project description, technologies and dates are kept", () => {
   assert.equal(saved.description, "d");
   assert.deepEqual(splitTechnologies("SQL, ", { keepEmpty: true }), ["SQL", ""], "typing a comma is not swallowed");
 });
+
+test("CV extraction 429s explain the hourly cap in the app language (WS1 contract)", () => {
+  const err = Object.assign(new Error("You have processed several CVs in the last hour."), { status: 429, path: "/cv/profile-extract", retryAfter: 600 });
+  assert.match(describeError(err).text, /Too many CV extractions.*about 10 min/);
+  assert.match(describeError(err, () => undefined, "bn").text, /সিভি/);
+  const other = Object.assign(new Error("Too many requests"), { status: 429, path: "/jobs" });
+  assert.equal(describeError(other).text, "Too many requests. Please wait a moment and try again.");
+  assert.equal(describeError({ code: "attempt_state_conflict", status: 409 }).code, null);
+});

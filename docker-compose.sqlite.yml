@@ -7,6 +7,9 @@ services:
     build: ./backend
     env_file: .env
     environment:
+      # Local stack: ENV comes from .env and defaults to production (fail closed).
+      # Set ENV=development in .env for local demo seeding and dev conveniences.
+      ENV: ${ENV:-production}
       DATABASE_URL: "" # empty = use SQLite (overrides the value in .env)
       DB_PATH: /data/skillbridge.db
       # SQLite on the volume already persists, so 'local' files are fine here.

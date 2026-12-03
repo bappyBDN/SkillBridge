@@ -58,7 +58,15 @@ Generate the signing key with `openssl rand -hex 32`. Keep it stable across
 redeployments; rotating it invalidates existing session/passport signatures.
 Configure AI provider keys in this same private file if hosted AI extraction is
 wanted. Without provider keys, CV extraction uses the evidence-backed offline
-parser. Configure SMTP before relying on email verification/reset delivery.
+parser. Configure SMTP before relying on password-reset emails (sign-up email
+verification and two-step login are permanently disabled).
+
+Client IPs (login throttles, audit): the app ignores `X-Forwarded-For` unless
+`TRUSTED_PROXY_HOPS` is set. `docker-compose.gcp.yml` sets it to `1` because
+Caddy sends `/api` and `/mcp` directly to the backend (frontend nginx is not in
+the API path). If you add another proxy that appends to `X-Forwarded-For` in
+front of Caddy (for example a Google Cloud load balancer or Cloudflare), raise
+it to `2`.
 
 The production Compose file enforces production mode, disables demo-account
 seeding, keeps CVs/photos in PostgreSQL, and derives the public app URL/CORS
@@ -83,7 +91,8 @@ Replace the example hostname with your domain. If certificates are not ready,
 check DNS/firewall and `docker compose -f docker-compose.gcp.yml logs gateway`.
 First builds can take several minutes.
 
-Create an admin account interactively, then enroll MFA after signing in:
+Create an admin account interactively (sign-in is email + password or Google;
+there is no two-step login to enrol):
 
 ```bash
 docker compose -f docker-compose.gcp.yml exec backend python create_admin.py
@@ -111,3 +120,9 @@ The existing private `.env` and named volumes remain in place. **Do not run
 and any local files. PostgreSQL backups must be managed separately. Container
 recreation during an update can briefly interrupt requests; this is a
 single-VM setup, not a zero-downtime/high-availability deployment.
+
+Automated nightly `pg_dump` backups: `.github/workflows/backup.yml` (set the
+`BACKUP_*` repository secrets). The `sb_data` volume only holds local files when
+`STORAGE_BACKEND=local`; with the default `database` backend everything that
+matters is in PostgreSQL and is covered by the dump. Restore checklist:
+`docs/OPERATIONS.md` section 5.

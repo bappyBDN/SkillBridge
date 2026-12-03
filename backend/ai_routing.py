@@ -102,12 +102,31 @@ def complex_provider() -> str:
     return os.getenv("AI_COMPLEX_PROVIDER", "deepseek").strip().lower()
 
 
+def fast_provider() -> str:
+    """Provider preferred for latency-sensitive calls (Groq by default)."""
+    return os.getenv("AI_FAST_PROVIDER", "groq").strip().lower()
+
+
 def order_for(complexity: str = "simple") -> list:
-    """Return the provider order for a task. Complex tasks prefer DeepSeek."""
+    """Return the provider order for a task.
+
+    - ``"complex"`` prefers ``AI_COMPLEX_PROVIDER`` (DeepSeek by default).
+    - ``"fast"`` prefers ``AI_FAST_PROVIDER`` (Groq by default).
+    - ``"prefer:<provider>"`` puts that provider first.
+    - anything else keeps the configured chain unchanged.
+    Only the preferred provider moves to the front; the rest of the chain keeps
+    its configured order, so every existing fallback still applies.
+    """
     base = _provider_order()
-    if str(complexity).lower() != "complex":
+    value = str(complexity or "").strip().lower()
+    if value == "complex":
+        preferred = complex_provider()
+    elif value == "fast":
+        preferred = fast_provider()
+    elif value.startswith("prefer:"):
+        preferred = value.split(":", 1)[1].strip()
+    else:
         return base
-    preferred = complex_provider()
     if preferred not in PROVIDERS:
         return base
     if preferred in base:
@@ -185,6 +204,12 @@ def reserve(provider: str, model: str, tokens_in: int, max_tokens_out: int, purp
     PostgreSQL), so concurrent callers cannot all pass the same check.
     """
     projected = estimate_cost(provider, tokens_in, max_tokens_out)
+    return _reserve_cost(provider, model, tokens_in, max_tokens_out, projected, purpose)
+
+
+def _reserve_cost(provider: str, model: str, tokens_in: int, tokens_out: int,
+                  projected: float, purpose: str = ""):
+    """Shared reservation body: one write transaction, fail closed."""
     limit = budget_limit()
     reservation_id = "aiu-" + secrets.token_hex(8)
     try:
@@ -207,7 +232,7 @@ def reserve(provider: str, model: str, tokens_in: int, max_tokens_out: int, purp
                 """INSERT INTO ai_usage_ledger(
                     id,provider,model,tokens_in,tokens_out,est_cost_usd,purpose,created_at,status)
                 VALUES (?,?,?,?,?,?,?,?,'reserved')""",
-                (reservation_id, provider, model, int(tokens_in), int(max_tokens_out),
+                (reservation_id, provider, model, int(tokens_in), int(tokens_out),
                  projected, str(purpose)[:80], time.time()),
             )
             conn.execute("COMMIT")
@@ -248,6 +273,55 @@ def release(reservation_id: str) -> None:
         )
     except Exception as exc:
         log.error("AI reservation could not be released for %s (%s)", reservation_id, type(exc).__name__)
+
+
+# --------------------------------------------------------------------------- media (speech) usage
+# Speech-to-text and text-to-speech are not billed per chat token. They use
+# rough unit prices so they still count against the same budget and appear in
+# the same ledger. Override with the env vars named below.
+DEFAULT_MEDIA_PRICES = {
+    # USD per hour of audio (Groq Whisper large-v3-turbo is about $0.04/hour).
+    ("stt", "groq"): ("AI_PRICE_GROQ_STT_PER_HOUR", 0.04, 3600.0),
+    # USD per 1,000 characters of synthesized text (Gemini TTS, rough estimate).
+    ("tts", "gemini"): ("AI_PRICE_GEMINI_TTS_PER_1K_CHARS", 0.02, 1000.0),
+}
+# Minimum billable units per request (Groq bills at least 10 s of audio).
+MEDIA_MIN_UNITS = {("stt", "groq"): 10.0}
+
+
+def estimate_media_cost(kind: str, provider: str, units: float) -> float:
+    """Estimated USD cost of ``units`` (seconds for stt, characters for tts)."""
+    key = (str(kind), str(provider))
+    fallback = ("", 0.05, 3600.0) if kind == "stt" else ("", 0.02, 1000.0)
+    env_name, default_price, per = DEFAULT_MEDIA_PRICES.get(key, fallback)
+    try:
+        price = float(os.getenv(env_name, default_price)) if env_name else default_price
+    except (TypeError, ValueError):
+        price = default_price
+    billable = max(float(units or 0), MEDIA_MIN_UNITS.get(key, 0.0))
+    return round(max(0.0, billable) * price / per, 6)
+
+
+def reserve_media(provider: str, model: str, kind: str, units: float, purpose: str = ""):
+    """Reserve the estimated cost of one speech call under the same fail-closed
+    budget. Returns a reservation id, or None (budget exhausted or ledger
+    unavailable). Units (seconds or characters) are stored in ``tokens_in``."""
+    projected = estimate_media_cost(kind, provider, units)
+    return _reserve_cost(provider, model, int(max(0, units or 0)), 0, projected,
+                         purpose or ("speech_" + str(kind)))
+
+
+def settle_media(reservation_id: str, provider: str, kind: str, units: float) -> float:
+    """Settle a speech reservation with the units actually used."""
+    cost = estimate_media_cost(kind, provider, units)
+    try:
+        _main().run(
+            "UPDATE ai_usage_ledger SET tokens_in=?, tokens_out=0, est_cost_usd=?, status='settled' WHERE id=?",
+            (int(max(0, units or 0)), cost, reservation_id),
+        )
+    except Exception as exc:
+        log.error("AI media usage could not be settled for %s (%s)", reservation_id, type(exc).__name__)
+    return cost
 
 
 def budget_status() -> dict:

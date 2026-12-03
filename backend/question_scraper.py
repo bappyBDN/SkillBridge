@@ -9,13 +9,17 @@ auto-published. No live AI grading is used anywhere in the pipeline.
 """
 import ipaddress
 import json
+import logging
 import os
 import re
 import socket
 from html.parser import HTMLParser
 from urllib.parse import urlparse
 
+import httpcore
 import httpx
+
+log = logging.getLogger("skillbridge.question_scraper")
 
 MAX_BYTES = 5_000_000
 TIMEOUT_SECONDS = 20.0
@@ -84,7 +88,9 @@ def _ip_blocked(ip):
 
 def _assert_public_host(hostname):
     """Reject hosts that are (or resolve to) private, loopback, link-local,
-    cloud-metadata or other reserved addresses, for IPv4 and IPv6 alike."""
+    cloud-metadata or other reserved addresses, for IPv4 and IPv6 alike.
+
+    Returns the validated addresses (as strings), in resolver order."""
     hostname = (hostname or "").strip().rstrip(".").strip("[]")
     if not hostname:
         raise ValueError("URL has no host.")
@@ -97,6 +103,7 @@ def _assert_public_host(hostname):
         raise ValueError("Could not resolve the host.") from exc
     if not infos:
         raise ValueError("Could not resolve the host.")
+    addresses = []
     for info in infos:
         addr = str(info[4][0])
         try:
@@ -105,6 +112,47 @@ def _assert_public_host(hostname):
             raise ValueError("That host resolves to an unrecognised address and is not allowed.")
         if _ip_blocked(ip):
             raise ValueError("That host resolves to a private or reserved address and is not allowed.")
+        if str(ip) not in addresses:
+            addresses.append(str(ip))
+    return addresses
+
+
+class _PinnedNetworkBackend(httpcore.NetworkBackend):
+    """SEC-19: connect only to an address that passed the SSRF check.
+
+    The hostname is resolved and validated here, at connect time, and the TCP
+    connection is opened to that validated IP itself. A DNS-rebinding answer
+    that changes between the check and the connect can therefore never reach
+    an internal address. TLS still uses the original hostname for SNI and
+    certificate verification (httpcore passes the origin host to start_tls).
+    """
+
+    def __init__(self):
+        self._inner = httpcore.SyncBackend()
+
+    def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        addresses = _assert_public_host(host)
+        return self._inner.connect_tcp(addresses[0], port, timeout=timeout,
+                                       local_address=local_address, socket_options=socket_options)
+
+    def connect_unix_socket(self, path, timeout=None, socket_options=None):  # pragma: no cover
+        raise ValueError("That host is not allowed.")
+
+    def sleep(self, seconds):
+        self._inner.sleep(seconds)
+
+
+def _pinned_transport():
+    """An httpx transport whose connections go only to validated public IPs.
+
+    No proxies (the client also sets trust_env=False), so HTTP(S)_PROXY
+    variables cannot route the request somewhere the check never saw."""
+    transport = httpx.HTTPTransport(retries=0)
+    pool = getattr(transport, "_pool", None)
+    if pool is None or not hasattr(pool, "_network_backend"):  # pragma: no cover - httpcore API change
+        raise RuntimeError("question scraper: cannot pin outbound connections on this httpx version")
+    pool._network_backend = _PinnedNetworkBackend()
+    return transport
 
 
 def _validate_url(url):
@@ -122,7 +170,8 @@ def _fetch(url):
     against the SSRF block list and the body is streamed with a hard cap, so a
     huge or endless response is never buffered in memory."""
     current = url
-    with httpx.Client(follow_redirects=False, timeout=TIMEOUT_SECONDS, headers=_browser_headers()) as client:
+    with httpx.Client(follow_redirects=False, timeout=TIMEOUT_SECONDS, headers=_browser_headers(),
+                      trust_env=False, transport=_pinned_transport()) as client:
         for _hop in range(MAX_REDIRECTS + 1):
             _validate_url(current)
             with client.stream("GET", current) as resp:
@@ -401,7 +450,9 @@ def scrape_url(url):
     try:
         status_code, final_url, body = _fetch(url)
     except httpx.HTTPError as exc:
-        raise ValueError("Could not fetch the URL: " + str(exc)[:160]) from exc
+        # SEC-12: the transport error text stays in the server log.
+        log.warning("Question scrape fetch failed: %s", type(exc).__name__)
+        raise ValueError("Could not fetch the URL. Check the address, or paste the page's HTML instead.") from exc
 
     if status_code == 403:
         raise ValueError(

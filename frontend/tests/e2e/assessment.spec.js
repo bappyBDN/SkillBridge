@@ -58,19 +58,40 @@ test("published learning shows retrieved course citations, saved revisions and o
   expect(errors).toEqual([]);
 });
 
-test("public skill passport presents approved topic percentages and a separate honesty score", async ({ page }, testInfo) => {
-  await page.route("**/api/public/passport/synthetic-credential", (route) => route.fulfill({ json: { revoked: false, expired: false, signature_valid: true, passport: credential } }));
+test("public skill passport presents approved topic percentages and the integrity trust label, never a number", async ({ page }, testInfo) => {
+  const labelled = { ...credential, honesty: { ...credential.honesty, trust_label: "High" } };
+  await page.route("**/api/public/passport/synthetic-credential", (route) => route.fulfill({ json: { revoked: false, expired: false, signature_valid: true, passport: labelled } }));
   await page.goto("/#/p/synthetic-credential");
   await expect(page.getByRole("heading", { name: "Sadia Rahman", exact: true })).toBeVisible();
   await page.getByRole("cell", { name: "50%" }).scrollIntoViewIfNeeded();
   await expect(page.getByRole("cell", { name: "50%" })).toBeInViewport();
   expect(await page.locator(".credential-table-wrap").evaluate((table) => table.scrollLeft)).toBe(0);
-  await expect(page.getByText("HONESTY REVIEW", { exact: true })).toBeVisible();
-  await expect(page.getByText("87", { exact: false }).first()).toBeVisible();
+  await expect(page.getByText("INTEGRITY REVIEW", { exact: true })).toBeVisible();
+  await expect(page.locator(".credential-trust")).toHaveText("High");
+  await expect(page.locator(".credential-scores")).not.toContainText("87");
+  await expect(page.locator(".credential-verified")).toHaveAttribute("data-state", "ok");
   await expect(page.getByRole("button", { name: "Print / save PDF" })).toBeVisible();
   expect(await page.getByRole("button", { name: "Print / save PDF" }).evaluate((button) => getComputedStyle(button).backgroundColor)).toBe("rgb(22, 112, 92)"); // --ds-brand-600 primary
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath("skill-passport.png"), fullPage: true });
+});
+
+test("an invalid signature shows a warning, not a check mark, and an unlabelled review reads Reviewed (UI-01)", async ({ page }) => {
+  await page.route("**/api/public/passport/synthetic-credential", (route) => route.fulfill({ json: { revoked: false, expired: false, signature_valid: false, passport: credential } }));
+  await page.goto("/#/p/synthetic-credential");
+  const status = page.locator(".credential-verified");
+  await expect(status).toHaveAttribute("data-state", "warning");
+  await expect(status).toContainText("SIGNATURE NOT VERIFIED");
+  await expect(status).not.toContainText("✓");
+  await expect(page.getByRole("alert").filter({ hasText: /could not be verified/ })).toBeVisible();
+  await expect(page.locator(".credential-trust")).toHaveText("Reviewed");
+});
+
+test("curated learning content is labelled MOCK, not verified (UI-03)", async ({ page }) => {
+  await candidate(page, true);
+  await expect(page.getByText("MOCK · Curated catalogue")).toBeVisible();
+  await expect(page.getByText("✓ Verified catalogue")).toHaveCount(0);
+  await expect(page.locator(".learn-resource").first()).toContainText("Curated · MOCK");
 });
 
 test("withdrawn credentials cannot display the old scores", async ({ page }) => {

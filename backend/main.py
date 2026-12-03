@@ -23,6 +23,49 @@ import identity as ID
 import security as SEC
 from content import TAXONOMY, JOB, QBYID
 
+import contextvars
+
+# ------------------------------------------------------------------ logging (NFR-12)
+# Request context for log lines and audit rows; set by the request-id middleware.
+REQUEST_ID: contextvars.ContextVar[str] = contextvars.ContextVar("sb_request_id", default="")
+REQUEST_IP: contextvars.ContextVar[str] = contextvars.ContextVar("sb_request_ip", default="")
+
+
+class _JsonLineFormatter(logging.Formatter):
+    """One JSON object per line: ts, level, logger, message, request_id (+ exc)."""
+
+    def format(self, record):
+        data = {
+            "ts": round(record.created, 3),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        request_id = REQUEST_ID.get()
+        if request_id:
+            data["request_id"] = request_id
+        if record.exc_info:
+            data["exc"] = self.formatException(record.exc_info)
+        return json.dumps(data, ensure_ascii=False, default=str)
+
+
+def configure_logging() -> None:
+    """Install the single-line JSON handler on the 'skillbridge' logger tree.
+
+    Idempotent. Only the application's own logger is configured, so pytest's
+    log capture and uvicorn's access log keep working. LOG_LEVEL sets the level.
+    """
+    root = logging.getLogger("skillbridge")
+    if any(getattr(handler, "_sb_json", False) for handler in root.handlers):
+        return
+    handler = logging.StreamHandler()
+    handler.setFormatter(_JsonLineFormatter())
+    handler._sb_json = True
+    root.addHandler(handler)
+    root.setLevel(os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO")
+
+
+configure_logging()
 log = logging.getLogger("skillbridge")
 DB_PATH = os.getenv("DB_PATH", "/data/skillbridge.db")
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
@@ -40,17 +83,31 @@ EXPORT_EVIDENCE_MAX_BYTES = int(os.getenv("EXPORT_EVIDENCE_MAX_BYTES", str(8 * 1
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
 LLM_MODEL = os.getenv("LLM_MODEL", "claude-haiku-5-5")
 CONSENT_VERSION = "r0-2"
-ENVIRONMENT = (os.getenv("ENV") or os.getenv("ENVIRONMENT") or "development").strip().lower()
+_RAW_ENVIRONMENT = (os.getenv("ENV") or os.getenv("ENVIRONMENT") or "").strip().lower()
+ENVIRONMENT = _RAW_ENVIRONMENT or "development"
 IS_PRODUCTION = ENVIRONMENT in {"production", "prod", "live"}
+# SEC-05 (fail closed): development conveniences (tokens echoed in API
+# responses, the unlimited-exam QA list) need ENV to be set *explicitly* to a
+# development/test value. An unset or unknown ENV gets none of them.
+EXPLICIT_DEVELOPMENT = _RAW_ENVIRONMENT in {"development", "dev", "local", "test", "testing"}
 SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_SECONDS", str(7 * 86400)))
-# Two-step verification (TOTP) is off unless MFA_ENABLED=true. When off, no
-# sign-in path asks for a code and no role is forced to enrol.
-MFA_ENABLED = os.getenv("MFA_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
-MFA_REQUIRED_ROLES = {
-    role.strip()
-    for role in os.getenv("MFA_REQUIRED_ROLES", "admin,company_owner").split(",")
-    if role.strip()
-}
+# Two-step verification (TOTP) is permanently disabled by product decision.
+# The names stay importable (always off) so older modules keep working; the
+# users.mfa_* columns are left in place, unused (no destructive migration).
+MFA_ENABLED = False
+MFA_REQUIRED_ROLES: frozenset = frozenset()
+
+
+def debug_tokens_enabled() -> bool:
+    """True only when one-time tokens may be echoed in API responses (SEC-05).
+
+    Requires an explicit development/test ENV or DEBUG_TOKENS=true, and is
+    never true on a production deployment.
+    """
+    if IS_PRODUCTION:
+        return False
+    flag = os.getenv("DEBUG_TOKENS", "false").strip().lower() in {"1", "true", "yes", "on"}
+    return EXPLICIT_DEVELOPMENT or flag
 
 
 SECRET_KEY_PLACEHOLDER = "change-me-to-a-long-random-string"
@@ -127,6 +184,10 @@ CREATE TABLE IF NOT EXISTS identity_reviews(id TEXT PRIMARY KEY, user_id INT NOT
 """
 
 
+_DDL_WITH_COLUMNS = re.compile(r"\s*(CREATE\s+TABLE|ALTER\s+TABLE\s+\S+\s+ADD\s+COLUMN)\b", re.IGNORECASE)
+_REAL_TYPE = re.compile(r"\bREAL\b", re.IGNORECASE)
+
+
 class PgCompatConnection:
     """Small DB-API adapter so the prototype can keep parameterized SQL on PostgreSQL.
 
@@ -140,6 +201,13 @@ class PgCompatConnection:
         self.connection = connection
         self._pool = pool
     def execute(self, sql, args=()):
+        # PostgreSQL REAL is a 4-byte float: Unix timestamps (~1.7e9) keep only
+        # ~128 s resolution. Every REAL column in this schema is a timestamp or
+        # a score, so new columns are created as DOUBLE PRECISION (8 bytes, the
+        # same precision SQLite REAL has). Existing columns are widened at start-up
+        # by promote_real_columns_to_double().
+        if _DDL_WITH_COLUMNS.match(sql):
+            sql = _REAL_TYPE.sub("DOUBLE PRECISION", sql)
         # psycopg treats "%" as a placeholder marker: escape literal percent
         # signs (e.g. LIKE 'cv/%') before turning SQLite "?" into "%s".
         return self.connection.execute(sql.replace("%", "%%").replace("?", "%s"), args)
@@ -227,7 +295,27 @@ def db():
         return PgCompatConnection(connection, pool)
     c = sqlite3.connect(DB_PATH, timeout=10)
     c.row_factory = sqlite3.Row
+    _sqlite_pragmas(c)
     return c
+
+
+_SQLITE_WAL_READY: set = set()
+SQLITE_BUSY_TIMEOUT_MS = max(1000, int(os.getenv("SQLITE_BUSY_TIMEOUT_MS", "10000")))
+
+
+def _sqlite_pragmas(c) -> None:
+    """NFR-23: WAL (readers never block the writer) and an explicit busy timeout.
+
+    journal_mode=WAL is persistent in the database file, so it is switched once
+    per process and path; busy_timeout is per connection.
+    """
+    try:
+        c.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+        if DB_PATH not in _SQLITE_WAL_READY:
+            c.execute("PRAGMA journal_mode=WAL")
+            _SQLITE_WAL_READY.add(DB_PATH)
+    except sqlite3.DatabaseError:
+        log.warning("Could not apply SQLite pragmas", exc_info=True)
 
 
 from contextlib import contextmanager
@@ -295,6 +383,19 @@ def init_db():
         # Candidate replies to a reviewer's "needs more information" decision.
         c.execute("CREATE TABLE IF NOT EXISTS attempt_review_responses(id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, user_id INTEGER NOT NULL, note TEXT NOT NULL, created DOUBLE PRECISION NOT NULL)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_attempt_review_responses_attempt ON attempt_review_responses(attempt_id, created)")
+        # SEC-10 / NFR-09: shared fixed-window rate-limit counters (DB-backed,
+        # so limits hold across workers and instances).
+        c.execute("CREATE TABLE IF NOT EXISTS rate_limits(key TEXT PRIMARY KEY, window_start DOUBLE PRECISION NOT NULL, count INTEGER NOT NULL DEFAULT 0)")
+        # NFR-17: request context on audit rows (additive columns).
+        if DATABASE_URL:
+            audit_columns = {row["column_name"] for row in c.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema=current_schema() AND table_name='audit'").fetchall()}
+        else:
+            audit_columns = {row["name"] for row in c.execute("PRAGMA table_info(audit)").fetchall()}
+        for column in ("ip", "request_id"):
+            if column not in audit_columns:
+                c.execute(f"ALTER TABLE audit ADD COLUMN {column} TEXT")
         # Additive migration for existing databases.
         if DATABASE_URL:
             event_columns = {row["column_name"] for row in c.execute("SELECT column_name FROM information_schema.columns WHERE table_name='events'").fetchall()}
@@ -493,8 +594,20 @@ def _dummy_password_hash() -> str:
     return _DUMMY_PASSWORD_HASH
 
 
-def audit(actor, action, target=""):
-    run("INSERT INTO audit(ts,actor,action,target) VALUES (?,?,?,?)", (time.time(), actor, action, str(target)))
+def audit(actor, action, target="", *, conn=None):
+    """Append one audit row with the request's IP and request id (NFR-17).
+
+    Pass ``conn`` (e.g. the connection yielded by ``transaction()``) to write
+    the row inside the business transaction, so the decision and its audit
+    record commit or roll back together. Without it the row is written on its
+    own connection, as before.
+    """
+    args = (time.time(), actor, action, str(target), REQUEST_IP.get() or None, REQUEST_ID.get() or None)
+    sql = "INSERT INTO audit(ts,actor,action,target,ip,request_id) VALUES (?,?,?,?,?,?)"
+    if conn is not None:
+        conn.execute(sql, args)
+        return
+    run(sql, args)
 
 
 # ------------------------------------------------------------------ auth
@@ -517,10 +630,18 @@ def rehash_password(uid, password):
 
 
 def _trusted_proxy_hops() -> int:
+    """How many reverse proxies in front of the app append to X-Forwarded-For.
+
+    SEC-16: defaults to 0, i.e. X-Forwarded-For is ignored and the TCP peer is
+    the client. A deployment behind N trusted proxies (Render/Caddy/nginx/a
+    load balancer) must set TRUSTED_PROXY_HOPS=N explicitly; trusting the
+    header when uvicorn is reachable directly would let any caller pick the IP
+    used by the throttles.
+    """
     try:
-        return max(0, int(os.getenv("TRUSTED_PROXY_HOPS", "1")))
+        return max(0, int(os.getenv("TRUSTED_PROXY_HOPS", "0")))
     except ValueError:
-        return 1
+        return 0
 
 
 def _client_ip(request: Optional[Request]) -> str:
@@ -594,17 +715,53 @@ def throttle_check(key: str) -> int:
 
 
 def throttle_fail(key: str):
+    """Count one failure atomically (NFR-16).
+
+    The increment is a single INSERT ... ON CONFLICT DO UPDATE (SQLite >= 3.24
+    and PostgreSQL), so parallel failures can never lose a count. The lock time
+    is then derived from the stored total; ``MAX`` keeps a longer lock that a
+    concurrent request already set.
+    """
     now = time.time()
-    row = _throttle_state(key)
-    failures = (int(row["failures"] or 0) if row else 0) + 1
-    wait = SEC.backoff_seconds(failures)
-    locked_until = now + wait if wait else None
-    if row:
-        run("UPDATE auth_throttle SET failures=?, last_failure=?, locked_until=? WHERE key=?",
-            (failures, now, locked_until, key))
-    else:
-        run("INSERT INTO auth_throttle(key,failures,first_failure,last_failure,locked_until) VALUES (?,?,?,?,?)",
-            (key, failures, now, now, locked_until))
+    with transaction() as conn:
+        conn.execute(
+            "INSERT INTO auth_throttle(key,failures,first_failure,last_failure,locked_until) VALUES (?,1,?,?,NULL) "
+            "ON CONFLICT(key) DO UPDATE SET failures=auth_throttle.failures+1, last_failure=excluded.last_failure",
+            (key, now, now))
+        row = conn.execute("SELECT failures,locked_until FROM auth_throttle WHERE key=?", (key,)).fetchone()
+        failures = int(row["failures"] or 0) if row else 1
+        wait = SEC.backoff_seconds(failures)
+        if wait:
+            locked_until = max(now + wait, float(row["locked_until"] or 0) if row else 0.0)
+            conn.execute("UPDATE auth_throttle SET locked_until=? WHERE key=?", (locked_until, key))
+
+
+def rate_limit(key: str, limit: int, window_seconds: int, message: Optional[str] = None) -> int:
+    """Shared fixed-window limiter backed by the database (SEC-10, NFR-09).
+
+    Raises a friendly 429 with Retry-After once ``limit`` calls happened in the
+    current window; returns the count otherwise. Atomic on SQLite and PostgreSQL
+    (single upsert inside a write transaction), so it holds across workers.
+    """
+    now = time.time()
+    with transaction() as conn:
+        conn.execute(
+            "INSERT INTO rate_limits(key,window_start,count) VALUES (?,?,1) "
+            "ON CONFLICT(key) DO UPDATE SET "
+            "count=CASE WHEN rate_limits.window_start<=? THEN 1 ELSE rate_limits.count+1 END, "
+            "window_start=CASE WHEN rate_limits.window_start<=? THEN excluded.window_start ELSE rate_limits.window_start END",
+            (key, now, now - window_seconds, now - window_seconds))
+        row = conn.execute("SELECT window_start,count FROM rate_limits WHERE key=?", (key,)).fetchone()
+    count = int(row["count"] or 0) if row else 1
+    if count > limit:
+        retry = max(1, int(float(row["window_start"]) + window_seconds - now))
+        minutes = max(1, (retry + 59) // 60)
+        raise HTTPException(
+            429,
+            message or f"Too many requests. Please try again in about {minutes} minute{'s' if minutes != 1 else ''}.",
+            headers={"Retry-After": str(retry)},
+        )
+    return count
 
 
 def throttle_reset(key: str):
@@ -612,26 +769,46 @@ def throttle_reset(key: str):
 
 
 def _is_verified(u) -> bool:
-    try:
-        return bool(u["email_verified"])
-    except (KeyError, IndexError, TypeError):
-        return False
+    """Email verification is permanently off: every account counts as verified."""
+    return True
 
 
 def require_verified_email(u):
-    if not _is_verified(u):
-        raise HTTPException(403, "email_not_verified")
-
-
-def _roles_requiring_mfa(u) -> set[str]:
-    return _user_roles(u["id"]) & MFA_REQUIRED_ROLES
+    """Kept for callers; email verification is permanently disabled (no-op)."""
+    return None
 
 
 def mfa_required_for(u) -> bool:
-    """MFA is mandatory for privileged roles in production (SB-003 / AUTH-04)."""
-    if not MFA_ENABLED or not MFA_REQUIRED_ROLES or not IS_PRODUCTION:
-        return False
-    return bool(_roles_requiring_mfa(u))
+    """Two-step verification is permanently disabled: never required."""
+    return False
+
+
+# Session-check columns are aliased with a prefix no users column can collide with.
+_CURRENT_USER_SQL = (
+    "SELECT u.*, s.revoked AS sbsess_revoked, s.expires AS sbsess_expires, s.last_seen AS sbsess_last_seen, "
+    "st.status AS sbsess_admin_status "
+    "FROM users u JOIN auth_sessions s ON s.user_id=u.id AND s.id=? "
+    "LEFT JOIN admin_user_status st ON st.user_id=u.id WHERE u.id=?"
+)
+
+
+def _current_user_row(uid, sid):
+    """One joined query for user + session + suspension (NFR-08).
+
+    Falls back to the separate lookups when admin_user_status does not exist
+    yet (an early migration on a fresh database)."""
+    try:
+        row = one(_CURRENT_USER_SQL, (sid, uid))
+        return dict(row) if row else None
+    except Exception as ex:
+        if "admin_user_status" not in str(ex):
+            raise
+    u = one("SELECT * FROM users WHERE id=?", (uid,))
+    session = one("SELECT * FROM auth_sessions WHERE id=? AND user_id=?", (sid, uid))
+    if not u or not session:
+        return None
+    return {**dict(u), "sbsess_revoked": session["revoked"], "sbsess_expires": session["expires"],
+            "sbsess_last_seen": session["last_seen"], "sbsess_admin_status": None}
 
 
 def current_user(authorization: Optional[str] = Header(None)):
@@ -643,32 +820,27 @@ def current_user(authorization: Optional[str] = Header(None)):
         if data["exp"] < time.time(): raise ValueError
     except Exception:
         raise HTTPException(401, "Invalid or expired session")
-    u = one("SELECT * FROM users WHERE id=?", (data["uid"],))
-    if not u: raise HTTPException(401, "Unknown user")
     # Revocable sessions (AUTH-05): a signed-out token stops working immediately.
     # make_token always embeds a session id; a token without one could never be
     # revoked, so it is rejected outright.
     sid = data.get("sid")
     if not sid:
         raise HTTPException(401, "Session revoked or expired")
-    session = one("SELECT * FROM auth_sessions WHERE id=? AND user_id=?", (sid, data["uid"]))
-    if not session or session["revoked"] or (session["expires"] or 0) < time.time():
+    row = _current_user_row(data["uid"], sid)
+    if not row:
         raise HTTPException(401, "Session revoked or expired")
-    if time.time() - (session["last_seen"] or 0) > 300:
-        run("UPDATE auth_sessions SET last_seen=? WHERE id=?", (time.time(), sid))
+    now = time.time()
+    if row["sbsess_revoked"] or (row["sbsess_expires"] or 0) < now:
+        raise HTTPException(401, "Session revoked or expired")
+    if now - (row["sbsess_last_seen"] or 0) > 300:
+        run("UPDATE auth_sessions SET last_seen=? WHERE id=?", (now, sid))
     # Suspended accounts lose access on their next authenticated request.
-    try:
-        status = one("SELECT status FROM admin_user_status WHERE user_id=?", (data["uid"],))
-        if status and status["status"] == "suspended":
-            raise HTTPException(403, "account_suspended")
-    except sqlite3.OperationalError:
-        pass  # Admin schema may not have been initialised during an early migration.
-    if MFA_ENABLED and IS_PRODUCTION and not data.get("mfa") and mfa_required_for(u):
-        if int(u["mfa_enabled"] or 0):
-            raise HTTPException(403, "mfa_required")
-    payload = dict(u)
+    if row["sbsess_admin_status"] == "suspended":
+        raise HTTPException(403, "account_suspended")
+    payload = {k: v for k, v in row.items() if not k.startswith("sbsess_")}
     payload["_session_id"] = sid
-    payload["_mfa_verified"] = bool(data.get("mfa"))
+    # MFA is permanently off; the flag stays for callers that still read it.
+    payload["_mfa_verified"] = False
     return payload
 
 
@@ -681,7 +853,48 @@ def need_consent(u):
 app = FastAPI(title="TalentForge Global R0 API", version="0.1.0")
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:5173,http://localhost:8080").split(","),
-                   allow_methods=["*"], allow_headers=["*"])
+                   allow_methods=["*"], allow_headers=["*"], expose_headers=["X-Request-ID"])
+
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{8,64}$")
+
+
+class RequestIdMiddleware:
+    """NFR-12: give every request an id (X-Request-ID) for logs and audit rows.
+
+    A well-formed incoming X-Request-ID (from a trusted proxy) is reused,
+    anything else is replaced. Pure ASGI, so streaming responses are untouched.
+    """
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            return await self.inner(scope, receive, send)
+        incoming = ""
+        for name, value in scope.get("headers") or []:
+            if name == b"x-request-id":
+                incoming = value.decode("latin-1").strip()
+                break
+        request_id = incoming if _REQUEST_ID_RE.match(incoming or "") else uuid.uuid4().hex
+        id_token = REQUEST_ID.set(request_id)
+        ip_token = REQUEST_IP.set(_client_ip(Request(scope)))
+
+        async def send_with_id(message):
+            if message.get("type") == "http.response.start":
+                headers = [(k, v) for k, v in (message.get("headers") or []) if k.lower() != b"x-request-id"]
+                headers.append((b"x-request-id", request_id.encode("latin-1")))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        try:
+            await self.inner(scope, receive, send_with_id)
+        finally:
+            REQUEST_ID.reset(id_token)
+            REQUEST_IP.reset(ip_token)
+
+
+app.add_middleware(RequestIdMiddleware)
 
 
 SWEEP_INTERVAL_SECONDS = max(10, int(os.getenv("ATTEMPT_SWEEP_INTERVAL_SECONDS", "60")))
@@ -734,11 +947,78 @@ def _sweep_once() -> None:
         log.exception("Deferred storage delete retry failed")
 
 
-def _purge_evidence_once() -> None:
+def _retention_days(name: str, default: int, minimum: int = 1) -> int:
     try:
-        run("DELETE FROM exam_evidence WHERE expires_at<?", (time.time(),))
+        return max(minimum, int(os.getenv(name, str(default))))
+    except ValueError:
+        return max(minimum, default)
+
+
+# Audit rows are evidence: never deleted before one year, whatever is configured.
+AUDIT_MIN_RETENTION_DAYS = 365
+
+
+def retention_policy() -> dict:
+    """Configurable TTLs (days) for the hourly purge (NFR-14)."""
+    return {
+        "events": _retention_days("EVENTS_RETENTION_DAYS", 180),
+        "auth_sessions": _retention_days("AUTH_SESSION_RETENTION_DAYS", 30),
+        "auth_throttle": _retention_days("AUTH_THROTTLE_RETENTION_DAYS", 1),
+        "one_time_tokens": _retention_days("TOKEN_RETENTION_DAYS", 7),
+        "notifications": _retention_days("NOTIFICATION_RETENTION_DAYS", 365),
+        "audit": _retention_days("AUDIT_RETENTION_DAYS", 730, minimum=AUDIT_MIN_RETENTION_DAYS),
+    }
+
+
+def purge_retention_once(now: Optional[float] = None) -> dict:
+    """Delete rows past their retention window. Idempotent; each table is
+    purged independently so one failure never blocks the others."""
+    now = time.time() if now is None else now
+    days = retention_policy()
+    day = 86400
+    jobs = (
+        ("exam_evidence", "DELETE FROM exam_evidence WHERE expires_at<?", (now,)),
+        ("events", "DELETE FROM events WHERE ts<?", (now - days["events"] * day,)),
+        # Expired, or revoked and idle beyond the window (the session list stays useful).
+        ("auth_sessions", "DELETE FROM auth_sessions WHERE expires<? OR (revoked<>0 AND last_seen<?)",
+         (now - day, now - days["auth_sessions"] * day)),
+        ("auth_throttle", "DELETE FROM auth_throttle WHERE COALESCE(locked_until,0)<? AND COALESCE(last_failure,0)<?",
+         (now, now - days["auth_throttle"] * day)),
+        ("password_resets", "DELETE FROM password_resets WHERE (used IS NOT NULL AND used<?) OR expires<?",
+         (now - days["one_time_tokens"] * day, now - days["one_time_tokens"] * day)),
+        # Email verification is retired and its legacy tokens were stored in
+        # plaintext (SEC-15): none is ever valid again, so all rows go.
+        ("email_verifications", "DELETE FROM email_verifications", ()),
+        ("notifications", "DELETE FROM notifications WHERE created<?", (now - days["notifications"] * day,)),
+        ("rate_limits", "DELETE FROM rate_limits WHERE window_start<?", (now - 2 * day,)),
+        ("audit", "DELETE FROM audit WHERE ts<?",
+         (now - max(AUDIT_MIN_RETENTION_DAYS, days["audit"]) * day,)),
+    )
+    purged = {}
+    for table, sql, args in jobs:
+        conn = db()
+        try:
+            cur = conn.execute(sql, args)
+            purged[table] = max(0, int(getattr(cur, "rowcount", 0) or 0))
+            conn.commit()
+        except Exception as ex:
+            log.warning("Retention purge of %s failed: %s", table, type(ex).__name__)
+            purged[table] = None
+        finally:
+            conn.close()
+    removed = sum(n for n in purged.values() if n)
+    if removed:
+        log.info("Retention purge removed %d rows: %s", removed, json.dumps(purged))
+    return purged
+
+
+def _purge_evidence_once() -> None:
+    # NFR-14 / NFR-25: expired exam evidence and every other TTL'd table are
+    # purged here, hourly, never on a request path.
+    try:
+        purge_retention_once()
     except Exception:
-        log.exception("Could not purge expired exam evidence")
+        log.exception("Retention purge failed")
     # Voice AI interview retention: recordings/transcripts are removed after
     # AI_INTERVIEW_RETENTION_DAYS, independent of the evidence window.
     try:
@@ -788,7 +1068,10 @@ async def _shutdown():
 
 
 @app.get("/api/health")
-def health(): return {"ok": True, "llm_configured": bool(ANTHROPIC_API_KEY), "version": "r0"}
+async def health():
+    """Liveness only (NFR-01/NFR-22): runs on the event loop, never waits for the
+    worker threadpool or the database, and reveals no configuration."""
+    return {"ok": True, "version": "r0"}
 
 
 READY_TIMEOUT_SECONDS = float(os.getenv("READY_TIMEOUT_SECONDS", "2"))
@@ -815,10 +1098,14 @@ def _database_ping() -> None:
 
 
 @app.get("/api/ready")
-def ready(response: Response):
-    """Readiness: 200 only when the database answers SELECT 1 quickly (health stays cheap)."""
+async def ready(response: Response):
+    """Readiness: 200 only when the database answers SELECT 1 quickly (health stays cheap).
+
+    The blocking ping runs in the threadpool under a hard deadline: when every
+    worker thread is busy the instance is reported not-ready instead of hanging.
+    """
     try:
-        _database_ping()
+        await asyncio.wait_for(run_in_threadpool(_database_ping), timeout=READY_TIMEOUT_SECONDS + 1)
     except Exception as ex:
         log.warning("Readiness check failed: %s", type(ex).__name__)
         response.status_code = 503
@@ -842,15 +1129,6 @@ class GoogleLogin(BaseModel):
     credential: str = Field(min_length=20, max_length=4096)
     # Only used when the Google identity has no account yet.
     role: str = "candidate"
-
-
-class MfaCode(BaseModel):
-    code: str = Field(min_length=6, max_length=32)
-
-
-class MfaChallenge(BaseModel):
-    challenge: str
-    code: str = Field(min_length=6, max_length=32)
 
 
 class EmailToken(BaseModel):
@@ -878,16 +1156,17 @@ def _smtp_configured() -> bool:
 
 
 def _email_verification_required() -> bool:
-    """Confirm new addresses by email only when asked to. SMTP alone (used for
-    password reset) does not change sign-up, which verifies automatically."""
-    flag = os.getenv("REQUIRE_EMAIL_VERIFICATION", "false").strip().lower() in {"1", "true", "yes", "on"}
-    return flag and _smtp_configured()
+    """Email verification is permanently disabled by product decision: sign-up
+    accepts the address as entered and no verification mail is ever sent."""
+    return False
 
 
 def _send_email(to: str, subject: str, body: str, html: Optional[str] = None) -> bool:
-    """Send transactional mail. Returns False when no transport is configured."""
+    """Send transactional mail. Returns False when no transport is configured.
+
+    Logs carry email_fingerprint(), never the raw address (SEC-20 / NFR-13)."""
     if not _smtp_configured():
-        log.warning("SMTP is not configured; transactional mail to %s was not sent", to)
+        log.warning("SMTP is not configured; transactional mail to %s was not sent", email_fingerprint(to))
         return False
     import smtplib
     from email.message import EmailMessage
@@ -907,27 +1186,9 @@ def _send_email(to: str, subject: str, body: str, html: Optional[str] = None) ->
                 smtp.login(os.environ["SMTP_USER"], os.getenv("SMTP_PASSWORD", ""))
             smtp.send_message(message)
         return True
-    except Exception:
-        log.exception("Could not send mail to %s", to)
+    except Exception as ex:
+        log.error("Could not send mail to %s: %s", email_fingerprint(to), type(ex).__name__)
         return False
-
-
-def _issue_verification(uid, email: str) -> str:
-    token = secrets.token_urlsafe(32)
-    now = time.time()
-    run("DELETE FROM email_verifications WHERE user_id=? AND used IS NULL", (uid,))
-    run("INSERT INTO email_verifications(token,user_id,email,created,expires,used) VALUES (?,?,?,?,?,NULL)",
-        (token, uid, email, now, now + 48 * 3600))
-    base = os.getenv("APP_BASE_URL", "").rstrip("/")
-    link = f"{base}/#verify-email?token={token}" if base else f"verify-email?token={token}"
-    _send_email(
-        email,
-        "Confirm your TalentForge email",
-        "Welcome to TalentForge.\n\n"
-        f"Confirm your email address within 48 hours:\n{link}\n\n"
-        "If you did not create this account you can ignore this message.",
-    )
-    return token
 
 
 def _issue_password_reset(uid, email: str) -> str:
@@ -963,25 +1224,17 @@ def _issue_password_reset(uid, email: str) -> str:
 
 
 def _registration_result(uid, email: str, role: str) -> dict:
-    """Verify the address when required, otherwise mark it verified and say so."""
-    if _email_verification_required():
-        token = _issue_verification(uid, email)
-        result = {
-            "ok": True,
-            "email_verification": "sent",
-            "message": "Check your inbox to confirm your email address before uploading a CV or applying.",
-        }
-        if not IS_PRODUCTION:
-            result["verification_token"] = token
-        return result
-    # Verification not required: the address is accepted as entered.
-    run("UPDATE users SET email_verified=? WHERE id=?", (time.time(), uid))
+    """Email verification is permanently off: the address is accepted as entered.
+
+    A sign-in token is echoed only on explicit development/test deployments
+    (SEC-05); everywhere else the user signs in normally."""
     result = {
         "ok": True,
         "email_verification": "auto",
-        "message": "Email verification is not configured on this deployment, so the address was verified automatically.",
+        "email_verified": True,
+        "message": "If that address can be used, your account is ready. You can sign in.",
     }
-    if not IS_PRODUCTION:
+    if debug_tokens_enabled():
         result["token"] = make_token(uid)
     return result
 
@@ -1004,67 +1257,30 @@ def register(b: Reg, request: Request):
         audit(None, "register_duplicate_email")
         return {
             "ok": True,
-            "email_verification": "sent" if _email_verification_required() else "auto",
-            "message": "If that address can be used, we have emailed next steps. You can also sign in.",
+            "email_verification": "auto",
+            "email_verified": True,
+            "message": "If that address can be used, your account is ready. You can sign in.",
         }
     if not IS_PRODUCTION:
         throttle_reset(ip_key)
+    now = time.time()
     uid = run(
-        "INSERT INTO users(email,name,salt,pw_hash,created,email_verified) VALUES (?,?,?,?,?,NULL)",
-        (email, b.name.strip(), secrets.token_hex(16), SEC.hash_password(b.password), time.time()),
+        "INSERT INTO users(email,name,salt,pw_hash,created,email_verified) VALUES (?,?,?,?,?,?)",
+        (email, b.name.strip(), secrets.token_hex(16), SEC.hash_password(b.password), now, now),
     )
     run("INSERT INTO user_roles(user_id,role) VALUES (?,?)", (uid, b.role))
     audit(uid, "register", b.role)
     return _registration_result(uid, email, b.role)
 
 
-def _mfa_challenge(uid) -> str:
-    payload = {"uid": uid, "purpose": "mfa", "exp": time.time() + 300}
-    body = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
-    return body + "." + hmac.new(SECRET.encode(), body.encode(), hashlib.sha256).hexdigest()
-
-
-def _read_challenge(token: str) -> dict:
-    try:
-        body, sig = token.split(".")
-        if not hmac.compare_digest(sig, hmac.new(SECRET.encode(), body.encode(), hashlib.sha256).hexdigest()):
-            raise ValueError
-        data = json.loads(base64.urlsafe_b64decode(body))
-        if data.get("purpose") != "mfa" or data["exp"] < time.time():
-            raise ValueError
-        return data
-    except Exception:
-        raise HTTPException(401, "This verification step expired. Sign in again.")
-
-
-def _mfa_recovery_codes(uid) -> list[str]:
-    codes = [f"{secrets.token_hex(2)}-{secrets.token_hex(2)}" for _ in range(8)]
-    hashed = [hashlib.sha256(c.encode()).hexdigest() for c in codes]
-    run("UPDATE users SET mfa_recovery=? WHERE id=?", (json.dumps(hashed), uid))
-    return codes
-
-
-def _check_mfa_code(u, code: str) -> bool:
-    code = code.strip()
-    if u["mfa_secret"] and SEC.verify_totp(u["mfa_secret"], code):
-        return True
-    try:
-        stored = json.loads(u["mfa_recovery"] or "[]")
-    except (TypeError, ValueError):
-        stored = []
-    digest = hashlib.sha256(code.lower().encode()).hexdigest()
-    if digest in stored:
-        stored.remove(digest)
-        run("UPDATE users SET mfa_recovery=? WHERE id=?", (json.dumps(stored), u["id"]))
-        return True
-    return False
-
-
 @app.post("/api/auth/login")
 def login(b: Login, request: Request):
     email = b.email.strip().lower()
     ip = _client_ip(request)
-    keys = [f"login:ip:{ip}", f"login:email:{email}"]
+    # SEC-17: the per-account key is scoped to the caller's IP, so a third
+    # party hammering an address from elsewhere cannot lock its owner out from
+    # every network. Brute force is still bounded per IP and per (email, IP).
+    keys = [f"login:ip:{ip}", f"login:email-ip:{email_fingerprint(email)}:{ip}"]
     for key in keys:
         throttle_check(key)
     u = one("SELECT * FROM users WHERE email=?", (email,))
@@ -1086,10 +1302,9 @@ def login(b: Login, request: Request):
     if needs_rehash:
         rehash_password(u["id"], b.password)
     audit(u["id"], "login")
-    if MFA_ENABLED and int(u["mfa_enabled"] or 0):
-        return {"mfa_required": True, "challenge": _mfa_challenge(u["id"])}
-    token = make_token(u["id"])
-    return {"token": token, "email_verified": _is_verified(u)}
+    # Two-step verification is permanently off: every role gets a token directly.
+    token = make_token(u["id"], create_session(u["id"], request))
+    return {"token": token, "email_verified": True}
 
 
 # ------------------------------------------------------------------ Google sign-in
@@ -1140,13 +1355,27 @@ def login_google(b: GoogleLogin, request: Request):
     if not u:
         u = one("SELECT * FROM users WHERE email=?", (email,))
         if u:
-            # Link Google to the existing account. Google has proven the mailbox,
-            # so the address becomes verified. The existing password is never
-            # touched: accounts provisioned out of band (create_admin.py, seeds)
-            # are unverified but legitimate, and must keep password sign-in.
-            run("UPDATE users SET google_sub=?, email_verified=COALESCE(email_verified, ?) WHERE id=?",
-                (sub, now, u["id"]))
-            audit(u["id"], "google_linked")
+            # Link Google to the existing account. Google has proven the mailbox.
+            # SEC-04 (account pre-hijack): email ownership is never proven for
+            # password sign-ups (verification is off), so a password set on an
+            # account that was never Google-linked may belong to whoever
+            # registered the address first. The Google proof wins: that password
+            # is cleared and every existing session is revoked. The owner can
+            # set a new password later from Security settings or the reset flow.
+            password_cleared = bool(not u["google_sub"] and _has_password(u))
+            with transaction() as conn:
+                if password_cleared:
+                    conn.execute("UPDATE users SET google_sub=?, email_verified=COALESCE(email_verified, ?), "
+                                 "pw_hash='', salt=NULL WHERE id=?", (sub, now, u["id"]))
+                    conn.execute("UPDATE auth_sessions SET revoked=1 WHERE user_id=?", (u["id"],))
+                    conn.execute("DELETE FROM password_resets WHERE user_id=?", (u["id"],))
+                    audit(u["id"], "google_linked_password_cleared", "sessions_revoked", conn=conn)
+                else:
+                    conn.execute("UPDATE users SET google_sub=?, email_verified=COALESCE(email_verified, ?) WHERE id=?",
+                                 (sub, now, u["id"]))
+                audit(u["id"], "google_linked", conn=conn)
+            if password_cleared:
+                log.warning("Google sign-in linked an existing password account; password cleared and sessions revoked")
         else:
             if b.role not in ("candidate", "company"):
                 raise HTTPException(422, "Role must be candidate or company")
@@ -1162,80 +1391,39 @@ def login_google(b: GoogleLogin, request: Request):
             created = True
         u = one("SELECT * FROM users WHERE id=?", (u["id"] if u else uid,))
     audit(u["id"], "login_google")
-    if MFA_ENABLED and int(u["mfa_enabled"] or 0):
-        return {"mfa_required": True, "challenge": _mfa_challenge(u["id"])}
+    # Two-step verification is permanently off: Google sign-in returns a token.
     return {"token": make_token(u["id"], create_session(u["id"], request)),
             "email_verified": True, "created": created}
 
 
-def _require_mfa_feature():
-    if not MFA_ENABLED:
-        raise HTTPException(404, "Two-step verification is turned off on this deployment.")
+# ------------------------------------------------------------------ two-step verification (retired)
+# Two-step verification (TOTP) is permanently disabled. The routes stay so
+# older clients get a clean 404 instead of a 405/422; nothing is read or written.
+MFA_UNAVAILABLE = "Two-step verification is not available"
+
+
+def _mfa_unavailable():
+    raise HTTPException(404, MFA_UNAVAILABLE)
 
 
 @app.post("/api/auth/mfa/verify")
-def mfa_verify(b: MfaChallenge, request: Request):
-    data = _read_challenge(b.challenge)
-    key = f"mfa:ip:{_client_ip(request)}"
-    throttle_check(key)
-    u = one("SELECT * FROM users WHERE id=?", (data["uid"],))
-    if not u or not _check_mfa_code(dict(u), b.code):
-        throttle_fail(key)
-        raise HTTPException(401, "That code is not valid. Try the next one from your authenticator.")
-    throttle_reset(key)
-    audit(u["id"], "login_mfa")
-    return {"token": make_token(u["id"], mfa=True), "email_verified": _is_verified(u)}
+def mfa_verify():
+    _mfa_unavailable()
 
 
 @app.post("/api/auth/mfa/enroll")
-def mfa_enroll(b: Login, request: Request):
-    """Start MFA enrolment. Requires the password, so it is safe before sign-in."""
-    _require_mfa_feature()
-    email = b.email.strip().lower()
-    key = f"mfa-enroll:ip:{_client_ip(request)}"
-    throttle_check(key)
-    u = one("SELECT * FROM users WHERE email=?", (email,))
-    ok = False
-    if u:
-        ok, _ = verify_pw(dict(u), b.password)
-    if not u or not ok:
-        throttle_fail(key)
-        raise HTTPException(401, "Wrong email or password")
-    secret = SEC.new_totp_secret()
-    run("UPDATE users SET mfa_secret=?, mfa_enabled=0 WHERE id=?", (secret, u["id"]))
-    return {
-        "secret": secret,
-        "otpauth_url": SEC.otpauth_url(secret, email),
-        "recovery_codes": _mfa_recovery_codes(u["id"]),
-        "challenge": _mfa_challenge(u["id"]),
-        "message": "Add the secret to your authenticator app, then confirm with a 6-digit code.",
-    }
+def mfa_enroll():
+    _mfa_unavailable()
 
 
 @app.post("/api/auth/mfa/activate")
-def mfa_activate(b: MfaChallenge, request: Request):
-    _require_mfa_feature()
-    data = _read_challenge(b.challenge)
-    u = one("SELECT * FROM users WHERE id=?", (data["uid"],))
-    if not u or not _check_mfa_code(dict(u), b.code):
-        raise HTTPException(401, "That code is not valid.")
-    run("UPDATE users SET mfa_enabled=1 WHERE id=?", (u["id"],))
-    audit(u["id"], "mfa_enabled")
-    revoke_all_sessions(u["id"])
-    return {"token": make_token(u["id"], mfa=True), "enabled": True}
+def mfa_activate():
+    _mfa_unavailable()
 
 
 @app.post("/api/auth/mfa/disable")
-def mfa_disable(b: Login, u=Depends(current_user)):
-    """Turn MFA off with the account password. Blocked for roles that require it."""
-    if mfa_required_for(u):
-        raise HTTPException(403, "mfa_required_for_role")
-    ok, _ = verify_pw(u, b.password)
-    if not ok:
-        raise HTTPException(401, "Wrong password")
-    run("UPDATE users SET mfa_enabled=0, mfa_secret=NULL, mfa_recovery=NULL WHERE id=?", (u["id"],))
-    audit(u["id"], "mfa_disabled")
-    return {"enabled": False}
+def mfa_disable():
+    _mfa_unavailable()
 
 
 def _has_password(u) -> bool:
@@ -1244,14 +1432,15 @@ def _has_password(u) -> bool:
 
 @app.get("/api/auth/mfa/status")
 def mfa_status(u=Depends(current_user)):
+    """Account security summary. Two-step verification is never available."""
     return {
         "email": u["email"],
         "has_password": _has_password(u),
-        "available": MFA_ENABLED,
-        "enabled": MFA_ENABLED and bool(int(u["mfa_enabled"] or 0)),
-        "required": mfa_required_for(u),
+        "available": False,
+        "enabled": False,
+        "required": False,
         "roles": sorted(_user_roles(u["id"])),
-        "recovery_codes_remaining": len(json.loads(u["mfa_recovery"] or "[]")) if u["mfa_recovery"] else 0,
+        "recovery_codes_remaining": 0,
     }
 
 
@@ -1288,23 +1477,14 @@ def end_session(sid: str, u=Depends(current_user)):
 
 @app.post("/api/auth/verify-email")
 def verify_email(b: "EmailToken"):
-    row = one("SELECT * FROM email_verifications WHERE token=?", (b.token.strip(),))
-    if not row or row["used"] or row["expires"] < time.time():
-        raise HTTPException(400, "This verification link is invalid or has expired.")
-    run("UPDATE email_verifications SET used=? WHERE token=?", (time.time(), row["token"]))
-    run("UPDATE users SET email_verified=? WHERE id=?", (time.time(), row["user_id"]))
-    audit(row["user_id"], "email_verified")
+    """Email verification is permanently off: a harmless no-op for old links."""
     return {"ok": True, "verified": True}
 
 
 @app.post("/api/auth/resend-verification")
 def resend_verification(u=Depends(current_user)):
-    if _is_verified(u):
-        return {"ok": True, "verified": True}
-    token = _issue_verification(u["id"], u["email"])
-    audit(u["id"], "verification_resent")
-    return {"ok": True, "email_verification": "sent" if _email_verification_required() else "auto",
-            **({} if IS_PRODUCTION else {"verification_token": token})}
+    """Email verification is permanently off: nothing is sent."""
+    return {"ok": True, "verified": True, "email_verification": "auto"}
 
 
 @app.post("/api/auth/change-password")
@@ -1349,7 +1529,7 @@ def forgot_password(b: ForgotPassword, request: Request):
     if u:
         token = _issue_password_reset(u["id"], u["email"])
         audit(u["id"], "password_reset_requested")
-        if not IS_PRODUCTION:
+        if debug_tokens_enabled():
             result["reset_token"] = token
     for key in (ip_key, email_key):
         throttle_fail(key)
@@ -1358,11 +1538,15 @@ def forgot_password(b: ForgotPassword, request: Request):
 
 @app.post("/api/auth/reset-password")
 def reset_password(b: ResetPassword, request: Request):
-    """Consume a one-time reset token and replace the account password."""
+    """Consume a one-time reset token and replace the account password.
+
+    SEC-15: the token is claimed with a conditional UPDATE (used IS NULL) and a
+    rowcount check inside one transaction, so two parallel requests can never
+    both use the same token. Only the SHA-256 of the token is stored."""
     key = f"reset-password:ip:{_client_ip(request)}"
     throttle_check(key)
-    row = one("SELECT * FROM password_resets WHERE token_hash=?",
-              (hashlib.sha256(b.token.strip().encode()).hexdigest(),))
+    token_hash = hashlib.sha256(b.token.strip().encode()).hexdigest()
+    row = one("SELECT * FROM password_resets WHERE token_hash=?", (token_hash,))
     if not row or row["used"] or row["expires"] < time.time():
         throttle_fail(key)
         raise HTTPException(400, "This reset link is invalid or has expired.")
@@ -1373,12 +1557,18 @@ def reset_password(b: ResetPassword, request: Request):
     problems = SEC.password_errors(b.password, email=u["email"], name=u["name"])
     if problems:
         raise HTTPException(422, " ".join(problems))
+    now = time.time()
+    with transaction() as conn:
+        claimed = conn.execute(
+            "UPDATE password_resets SET used=? WHERE token_hash=? AND used IS NULL AND expires>=?",
+            (now, token_hash, now)).rowcount
+        if claimed != 1:
+            raise HTTPException(400, "This reset link is invalid or has expired.")
+        conn.execute("UPDATE users SET pw_hash=?, salt=NULL WHERE id=?", (SEC.hash_password(b.password), u["id"]))
+        conn.execute("DELETE FROM password_resets WHERE user_id=? AND used IS NULL", (u["id"],))
+        conn.execute("UPDATE auth_sessions SET revoked=1 WHERE user_id=?", (u["id"],))
+        audit(u["id"], "password_reset_completed", conn=conn)
     throttle_reset(key)
-    rehash_password(u["id"], b.password)
-    run("UPDATE password_resets SET used=? WHERE token_hash=?", (time.time(), row["token_hash"]))
-    run("DELETE FROM password_resets WHERE user_id=? AND used IS NULL", (u["id"],))
-    revoke_all_sessions(u["id"])
-    audit(u["id"], "password_reset_completed")
     return {"ok": True, "message": "Password updated. Sign in with your new password."}
 
 
@@ -1902,7 +2092,7 @@ def state(u=Depends(current_user)):
             "auto": bool(p["source_attempt"]),
         })
     return {
-        "user": {"name": u["name"], "email": u["email"]},
+        "user": {"name": u["name"], "email": u["email"], "has_password": _has_password(u)},
         "consented": bool(one("SELECT 1 FROM consents WHERE user_id=? AND version=?", (u["id"], CONSENT_VERSION))),
         "has_cv": bool(prof and prof["extracted"]),
         "confirmed": json.loads(prof["confirmed"]) if prof and prof["confirmed"] else None,
@@ -3466,6 +3656,19 @@ def _record_cv_identity_signal(uid, signal: dict) -> None:
         _supersede_identity_reviews(uid, "A later CV upload matched the account holder.")
 
 
+# Generic, user-safe status returned in extraction.ai_error (SEC-12).
+CV_AI_UNAVAILABLE = "AI extraction was unavailable; the offline parser was used."
+# SEC-10: per-user cap on CV parsing/OCR/AI extraction (shared AI budget).
+CV_EXTRACT_LIMIT = max(1, int(os.getenv("CV_EXTRACT_LIMIT_PER_HOUR", "10")))
+
+
+def _cv_extract_throttle(uid) -> None:
+    rate_limit(
+        f"cv-extract:user:{uid}", CV_EXTRACT_LIMIT, 3600,
+        "You have processed several CVs in the last hour. Please wait a little and try again.",
+    )
+
+
 def _extract_cv_upload(u: dict, filename: str, file_bytes: bytes) -> dict:
     """Parse, extract and store one uploaded CV. Blocking: run it in a worker thread.
 
@@ -3515,8 +3718,10 @@ def _extract_cv_upload(u: dict, filename: str, file_bytes: bytes) -> dict:
             identity=identity,
         )
     except AIExtractionError as ex:
-        ai_error = str(ex)
-        log.warning("CV AI extraction unavailable, using offline parser: %s", ai_error)
+        # SEC-12: provider detail (status codes, env var names, parser errors)
+        # stays in the server log; the user only learns that AI was unavailable.
+        ai_error = CV_AI_UNAVAILABLE
+        log.warning("CV AI extraction unavailable, using offline parser: %s", str(ex)[:300])
 
     if extraction_result:
         profile = _merge_profiles(
@@ -3581,8 +3786,6 @@ def _extract_cv_upload(u: dict, filename: str, file_bytes: bytes) -> dict:
             "The CV text was read, but no supported profile information could be extracted. "
             "Please try another CV or create your profile manually."
         )
-        if ai_error:
-            detail += f" AI extraction status: {ai_error}"
         raise HTTPException(422, detail)
 
     import cv_store
@@ -3695,6 +3898,7 @@ def upload_cv_profile(
             "Your profile is already confirmed. Update it from My Profile.",
         )
 
+    _cv_extract_throttle(u["id"])
     filename, file_bytes = _read_cv_upload(file)
     result = _extract_cv_upload(u, filename, file_bytes)
     profile, document, method, message = (
@@ -3778,6 +3982,7 @@ def update_cv_profile(
     elif not one("SELECT user_id FROM candidate_profiles WHERE user_id=?", (u["id"],)):
         raise HTTPException(409, "Create your profile first, then update your CV.")
 
+    _cv_extract_throttle(u["id"])
     filename, file_bytes = _read_cv_upload(file)
     result = _extract_cv_upload(u, filename, file_bytes)
     audit(u["id"], "candidate_cv_updated", result["document"]["id"])
@@ -3810,6 +4015,7 @@ def list_my_cv_documents(u=Depends(current_user)):
 def upload_cv(text: str = Form(""), file: Optional[UploadFile] = File(None), u=Depends(current_user)):
     need_consent(u)
     require_verified_email(u)
+    _cv_extract_throttle(u["id"])
     raw, file_bytes = text, None
     if file is not None:
         file_bytes = _read_bounded(file, MAX_CV_UPLOAD_BYTES, "CV file must be 5 MB or smaller")
@@ -3824,10 +4030,10 @@ def upload_cv(text: str = Form(""), file: Optional[UploadFile] = File(None), u=D
         try:
             document = cv_store.save_document(u["id"], file.filename or "cv", file_bytes, text=raw)
         except StorageError as ex:
-            log.error("CV storage failed: %s", ex)
+            log.error("CV storage failed: %s", type(ex).__name__)
             raise HTTPException(503, "Could not store the CV file, please try again")
         except ValueError as ex:
-            log.error("CV document rejected: %s", ex)
+            log.error("CV document rejected: %s", type(ex).__name__)
             raise HTTPException(415, "Could not read that CV file")
     else:
         # Pasted CV text: store it as a document too, with a generated PDF so the
@@ -4537,7 +4743,10 @@ def sync_skill_question_edges():
 
 def _unlimited_exam_emails() -> set[str]:
     # Never honoured in production: a timer bypass there is an integrity hole.
-    return set() if IS_PRODUCTION else set(UNLIMITED_EXAM_EMAILS)
+    # SEC-05: and only when ENV is explicitly a development/test value.
+    if IS_PRODUCTION or not EXPLICIT_DEVELOPMENT:
+        return set()
+    return set(UNLIMITED_EXAM_EMAILS)
 
 
 def unlimited_exam_user(uid, state=None):
@@ -4624,21 +4833,12 @@ def view(att, include_session=False):
         current = questions[index] if questions else None
         page = G.question_page(questions, index // G.QUESTION_PAGE_SIZE, st.get("answers", {}))
 
-        def _public(item, position):
-            data = {k: item.get(k) for k in ("id", "assessment_section", "assessment_topic",
-                "skill_id", "question_type", "difficulty_level", "marks", "time_allocation")}
-            data["prompt"] = item.get("question_text", "")
-            data["options"] = item.get("options", [])
-            if "sql" in str(item.get("question_type", "")).lower():
-                data["schema"] = E.SQL_SCHEMA
-            data["index"] = position
-            data["total"] = len(questions)
-            return data
-
         # The whole public question set ships with the attempt view so the client
         # can switch questions instantly and persist the previous answer in the
-        # background. Answer keys are never included.
-        all_questions = [_public(item, position) for position, item in enumerate(questions)]
+        # background. Answer keys are never included: engine.public_bank_question
+        # is the allowlisted serializer (SEC-21).
+        all_questions = [E.public_bank_question(item, position, len(questions))
+                         for position, item in enumerate(questions)]
         public = all_questions[index] if all_questions else None
         return {"attempt_id": att["id"], "kind": att["kind"], "status": att["status"],
             "remaining": remaining, "answered": _answered_count(st.get("answers", {})), "total": len(questions),
@@ -4669,20 +4869,64 @@ def view(att, include_session=False):
     return out
 
 
-def save(att_id, st, **kw):
+class AttemptStateConflict(HTTPException):
+    """The attempt state changed after it was read (lost-update guard, SEC-14)."""
+    def __init__(self):
+        super().__init__(409, "attempt_state_conflict")
+
+
+def save(att_id, st, *, expected_state=None, **kw):
     """Write an in-progress attempt's state. Refuses (409) once the attempt left
-    'active', so a late answer/goto can never overwrite a finalized attempt."""
+    'active', so a late answer/goto can never overwrite a finalized attempt.
+
+    SEC-14: with ``expected_state`` (the exact state text that was read) the
+    write is a compare-and-swap; a concurrent writer makes it raise
+    AttemptStateConflict instead of silently dropping the other answer. Every
+    write bumps ``state_version`` so two writes never produce the same text.
+    """
+    st["state_version"] = int(st.get("state_version") or 0) + 1
     sets, args = ["state=?"], [json.dumps(st)]
     for k, v in kw.items(): sets.append(f"{k}=?"); args.append(v)
+    where, where_args = "id=? AND status='active'", [att_id]
+    if expected_state is not None:
+        where += " AND state=?"
+        where_args.append(expected_state)
     conn = db()
     try:
-        cur = conn.execute(f"UPDATE attempts SET {', '.join(sets)} WHERE id=? AND status='active'", (*args, att_id))
+        cur = conn.execute(f"UPDATE attempts SET {', '.join(sets)} WHERE {where}", (*args, *where_args))
         changed = cur.rowcount
         conn.commit()
     finally:
         conn.close()
     if changed != 1:
+        if expected_state is not None:
+            current = one("SELECT status FROM attempts WHERE id=?", (att_id,))
+            if current and current["status"] == "active":
+                raise AttemptStateConflict()
         raise HTTPException(409, "attempt_not_active")
+
+
+def update_attempt_state(att, uid, mutate, retries: int = 3):
+    """Read-modify-write an active attempt's state with compare-and-swap.
+
+    ``mutate(state)`` applies the change in place (and may raise HTTPException
+    to reject it). On a concurrent write the fresh state is re-read and the
+    mutation re-applied, so neither request's answer is lost. Returns the
+    saved state and the mutation's return value.
+    """
+    for attempt_no in range(retries):
+        st = json.loads(att["state"])
+        outcome = mutate(st)
+        try:
+            save(att["id"], st, expected_state=att["state"])
+            return st, outcome
+        except AttemptStateConflict:
+            if attempt_no == retries - 1:
+                raise
+            att = get_att(att["id"], uid)
+            if att["status"] != "active":
+                raise HTTPException(409, "attempt_not_active")
+    raise AttemptStateConflict()  # pragma: no cover - loop always returns or raises
 
 
 # ------------------------------------------------------------------ answer evaluations
@@ -4837,18 +5081,32 @@ def recompute_attempt_scores(result, evaluations):
     return result
 
 
+# Per-question fields a candidate may see in their own result (SEC-02). Answer
+# keys, reference answers, explanations, rubrics and AI draft detail are never
+# included, for objective (MCQ/SQL) and descriptive items alike. "answer" here
+# is the candidate's OWN submitted response, not the key.
+CANDIDATE_QUESTION_RESULT_FIELDS = (
+    "question_id", "topic", "topic_key", "section", "question_type", "question",
+    "answer", "objective", "max_marks", "review_status", "awarded_marks",
+    "evaluation_status", "time_seconds",
+)
+
+
 def candidate_result(result):
-    """Strip grading-key detail that must not be shown to candidates."""
+    """Strip grading-key detail that must not be shown to candidates.
+
+    Question rows are rebuilt from an allowlist, and everything else in the
+    result goes through ``strip_key_material`` as a second line of defence."""
     if not isinstance(result, dict):
         return result
-    clean = json.loads(json.dumps(result))
-    for item in clean.get("question_results", []) or []:
-        if _question_is_objective(item):
-            continue
-        item.pop("ai_marks", None)
-        item.pop("ai_confidence", None)
-        item.pop("ai_method", None)
-        item.pop("evaluation", None)
+    source = json.loads(json.dumps(result))
+    questions = source.pop("question_results", None)
+    clean = strip_key_material(source)
+    if isinstance(questions, list):
+        clean["question_results"] = [
+            {key: item.get(key) for key in CANDIDATE_QUESTION_RESULT_FIELDS if key in item}
+            for item in questions if isinstance(item, dict)
+        ]
     summary = clean.get("evaluation_summary")
     if isinstance(summary, dict):
         clean["evaluation_summary"] = {
@@ -4890,7 +5148,7 @@ def finalize(att, st):
             is_sql_auto = "sql" in qtype and bool(str(q.get("reference_answer", "")).strip())
             objective = is_mcq or is_sql_auto
             if is_mcq:
-                correct = (str(raw_answer).strip().casefold() == str(q.get("correct_answer", "")).strip().casefold()) if raw_answer != "" else False
+                correct = E.mcq_is_correct(raw_answer, q.get("correct_answer", ""))
             elif is_sql_auto:
                 correct = E.grade_sql(st["seed"], {"ref": q["reference_answer"]}, str(raw_answer or ""))
             else:
@@ -4988,6 +5246,21 @@ def get_att(att_id, uid):
     return dict(a)
 
 
+# BRW-02 browser-support contract. Chromium reports displaySurface; Firefox and
+# some Safari versions cannot. The client then sends surface="unverified" (or
+# "unknown"): the exam may start, and an advisory screen_surface_unverified
+# event is recorded for HUMAN review. It never fails or flags a candidate
+# automatically (it carries no trust points). An explicit "window" or
+# "browser" (a single tab/window) is still refused.
+SCREEN_SURFACE_VERIFIED = "monitor"
+SCREEN_SURFACE_UNVERIFIED = frozenset({"unverified", "unknown"})
+
+
+def screen_surface_accepted(surface) -> bool:
+    surface = str(surface or "").strip().lower()
+    return surface == SCREEN_SURFACE_VERIFIED or surface in SCREEN_SURFACE_UNVERIFIED
+
+
 def require_screen_share(att_id, session_id=None):
     attempt = one("SELECT state,session_id FROM attempts WHERE id=?", (att_id,))
     policy = json.loads(attempt["state"]).get("proctoring", {}) if attempt else {}
@@ -5005,7 +5278,8 @@ def require_screen_share(att_id, session_id=None):
                          (att_id, policy.get("session_started_at", 0), *types))
             if not signal or signal["type"] != required:
                 raise HTTPException(409, "monitoring_restore_required:" + required)
-            if required == "screen_share_started" and json.loads(signal["metadata"] or "{}").get("surface") != "monitor":
+            if required == "screen_share_started" and not screen_surface_accepted(
+                    json.loads(signal["metadata"] or "{}").get("surface")):
                 raise HTTPException(409, "entire_screen_required")
     latest = one(
         "SELECT type FROM events WHERE attempt_id=? AND type IN ('screen_share_started','screen_share_stopped','screen_share_unavailable') ORDER BY ts DESC, id DESC LIMIT 1",
@@ -5186,9 +5460,17 @@ def answer(aid: str, b: Ans, request: Request, u=Depends(current_user)):
         if b.question_id != st.get("current"):
             raise HTTPException(409, "Navigate to this question before saving its answer")
         answer_value = str(b.answer or "")
-        st.setdefault("answers", {})[b.question_id] = answer_value
-        st["current"] = b.question_id
-        save(aid, st)   # 409 attempt_not_active if it was finalized meanwhile
+
+        def apply_answer(state):
+            # Re-validated against the freshest state on a compare-and-swap retry.
+            if b.question_id != state.get("current"):
+                raise HTTPException(409, "Navigate to this question before saving its answer")
+            state.setdefault("answers", {})[b.question_id] = answer_value
+            state["current"] = b.question_id
+
+        # 409 attempt_not_active if it was finalized meanwhile; CAS (SEC-14)
+        # so a concurrent goto/answer can never silently drop this answer.
+        update_attempt_state(att, u["id"], apply_answer)
         _record_answer_event(aid, b.question_id, answer_value)
         return view(get_att(aid, u["id"]))
     _check_exam_session(att, b.session_id)
@@ -5203,7 +5485,7 @@ def answer(aid: str, b: Ans, request: Request, u=Depends(current_user)):
     else:
         nq = E.pick_question(st, seen_before(u["id"]))
         st["current"], st["served_at"] = nq["id"], time.time()
-        save(aid, st)
+        save(aid, st, expected_state=att["state"])
     return view(get_att(aid, u["id"]))                      # never reveals correctness during the exam
 
 
@@ -5224,15 +5506,18 @@ def navigate_question(aid: str, b: NavigateQuestion, request: Request, u=Depends
     if b.index >= len(st["selected_questions"]):
         raise HTTPException(422, "Question index is outside this assessment")
     now = time.time()
-    previous_id = st.get("current")
-    if previous_id:
-        elapsed = max(0, now - float(st.get("question_viewed_at") or now))
-        times = st.setdefault("question_time_seconds", {})
-        times[previous_id] = round(float(times.get(previous_id, 0)) + elapsed, 1)
-    st["question_index"] = b.index
-    st["current"] = st["selected_questions"][b.index]["id"]
-    st["question_viewed_at"] = now
-    save(aid, st)   # 409 attempt_not_active if it was finalized meanwhile
+
+    def apply_navigation(state):
+        previous_id = state.get("current")
+        if previous_id:
+            elapsed = max(0, now - float(state.get("question_viewed_at") or now))
+            times = state.setdefault("question_time_seconds", {})
+            times[previous_id] = round(float(times.get(previous_id, 0)) + elapsed, 1)
+        state["question_index"] = b.index
+        state["current"] = state["selected_questions"][b.index]["id"]
+        state["question_viewed_at"] = now
+
+    update_attempt_state(att, u["id"], apply_navigation)   # CAS; 409 if finalized meanwhile
     run("INSERT INTO events(attempt_id,type,ts) VALUES (?,?,?)", (aid, "question_navigate", now))
     return view(get_att(aid, u["id"]))
 
@@ -5263,22 +5548,27 @@ def goto_question(aid: str, b: GotoQuestion, request: Request, u=Depends(current
         return view(get_att(aid, u["id"]))
     if b.index >= len(st["selected_questions"]):
         raise HTTPException(422, "Question index is outside this assessment")
-    current_id = st.get("current")
-    if b.question_id and b.question_id != current_id:
-        raise HTTPException(409, "Question mismatch")
-    answer_value = None
-    if current_id and b.answer is not None:
-        answer_value = str(b.answer or "")
-        st.setdefault("answers", {})[current_id] = answer_value
     now = time.time()
-    if current_id:
-        elapsed = max(0, now - float(st.get("question_viewed_at") or now))
-        times = st.setdefault("question_time_seconds", {})
-        times[current_id] = round(float(times.get(current_id, 0)) + elapsed, 1)
-    st["question_index"] = b.index
-    st["current"] = st["selected_questions"][b.index]["id"]
-    st["question_viewed_at"] = now
-    save(aid, st)   # 409 attempt_not_active if it was finalized meanwhile
+
+    def apply_goto(state):
+        current_id = state.get("current")
+        if b.question_id and b.question_id != current_id:
+            raise HTTPException(409, "Question mismatch")
+        answer_value = None
+        if current_id and b.answer is not None:
+            answer_value = str(b.answer or "")
+            state.setdefault("answers", {})[current_id] = answer_value
+        if current_id:
+            elapsed = max(0, now - float(state.get("question_viewed_at") or now))
+            times = state.setdefault("question_time_seconds", {})
+            times[current_id] = round(float(times.get(current_id, 0)) + elapsed, 1)
+        state["question_index"] = b.index
+        state["current"] = state["selected_questions"][b.index]["id"]
+        state["question_viewed_at"] = now
+        return current_id, answer_value
+
+    # Compare-and-swap (SEC-14); 409 attempt_not_active if it was finalized meanwhile.
+    _st, (current_id, answer_value) = update_attempt_state(att, u["id"], apply_goto)
     if answer_value is not None:
         _record_answer_event(aid, current_id, answer_value)
     run("INSERT INTO events(attempt_id,type,ts) VALUES (?,?,?)", (aid, "question_navigate", now))
@@ -5362,7 +5652,7 @@ EVENT_TYPES = {
     "context_menu", "drag_start"
 }
 EVENT_TYPES.update({"camera_started", "microphone_started"})
-EVENT_META_KEYS = {"surface", "editor", "reason", "visibility", "supported", "confidence", "model", "duration_ms", "local_only", "similarity", "distance", "faces", "threshold", "level"}
+EVENT_META_KEYS = {"surface", "editor", "reason", "visibility", "supported", "confidence", "model", "duration_ms", "local_only", "similarity", "distance", "faces", "threshold", "level", "browser_family", "keyboard_lock"}
 
 
 class Ev(BaseModel):
@@ -5415,6 +5705,15 @@ def _accept_sequence(att, seq, aid, request, event_type, client_ts=None, metadat
     run("INSERT INTO events(attempt_id,type,ts,question_id,question_index,seq,client_ts,metadata) VALUES (?,?,?,?,?,?,?,?)",
         (aid, event_type, now, st.get("current"), st.get("index"), seq,
          float(client_ts) if client_ts is not None else None, json.dumps(safe_meta)))
+    if event_type == "screen_share_started" and \
+            str(safe_meta.get("surface") or "").strip().lower() in SCREEN_SURFACE_UNVERIFIED:
+        # BRW-02: the browser could not say whether the entire screen is
+        # shared. Advisory record for a human reviewer; no automatic outcome.
+        run("INSERT INTO events(attempt_id,type,ts,question_id,question_index,seq,client_ts,metadata) VALUES (?,?,?,?,?,?,?,?)",
+            (aid, "screen_surface_unverified", now, st.get("current"), st.get("index"), None, None,
+             json.dumps({"surface": str(safe_meta.get("surface"))[:20], "advisory": True,
+                         "classification": "browser_cannot_report_surface_not_misconduct",
+                         "review_note": PROCTOR.NOTES["screen_surface_unverified"]})))
     run("UPDATE attempts SET last_event_seq=?,session_ip=?,session_ua=? WHERE id=?", (seq, ip, ua, aid))
     return now
 
@@ -5506,7 +5805,7 @@ def upload_exam_evidence(aid: str, request: Request,
              json.dumps(note), "on-device observation + factual review note", server_ts))
     # Raw screen/camera frames never leave this application's protected storage
     # for a remote vision/LLM provider. The AI runs in the candidate's browser.
-    run("DELETE FROM exam_evidence WHERE expires_at<?", (server_ts,))
+    # Expired evidence is purged by the hourly retention job (NFR-25), not here.
     return {"ok": True, "evidence_id": evidence_id, "server_ts": server_ts, "size_bytes": len(payload), "retention_days": policy["retention_days"]}
 
 
@@ -5779,6 +6078,20 @@ def create_passport_for_attempt(user_id, attempt_id, *, issued_by="admin_approve
     return pid
 
 
+def with_honesty_trust_label(payload):
+    """UI-01: every credential payload that carries honesty.score also carries
+    honesty.trust_label ("High" | "Medium" | "Needs review").
+
+    Credentials issued before the label existed get it derived on read; the
+    stored, signed payload is never modified (signature checks stay valid)."""
+    if not isinstance(payload, dict):
+        return payload
+    honesty = payload.get("honesty")
+    if isinstance(honesty, dict) and honesty.get("score") is not None and not honesty.get("trust_label"):
+        return {**payload, "honesty": {**honesty, "trust_label": E.honesty_trust_label(honesty["score"])}}
+    return payload
+
+
 @app.delete("/api/passport/{pid}")
 def revoke_passport(pid: str, u=Depends(current_user)):
     p = one("SELECT 1 FROM passports WHERE id=? AND user_id=?", (pid, u["id"]))
@@ -5809,6 +6122,7 @@ def public_passport(pid: str):
     public_payload = payload
     if isinstance(assessment, dict):
         public_payload = {**payload, "assessment": {key: value for key, value in assessment.items() if key != "attempt_id"}}
+    public_payload = with_honesty_trust_label(public_payload)
     return {"revoked": False, "expired": payload["expires"] < time.strftime("%Y-%m-%d"), "signature_valid": valid, "signature": p["signature"][:16], "passport": public_payload}
 
 

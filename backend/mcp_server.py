@@ -21,6 +21,9 @@ mcp = FastMCP(
         "candidate's saved learning data. No tool writes to scores, marks or "
         "publication state."
     ),
+    # NFR-09: no per-process MCP session state, so any worker/instance can
+    # serve any request (every tool call authenticates with its bearer token).
+    stateless_http=True,
 )
 
 

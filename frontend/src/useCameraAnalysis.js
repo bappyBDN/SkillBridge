@@ -6,35 +6,46 @@ const MODEL_URL =
   "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
 const WASM_PATH = import.meta.env?.VITE_MEDIAPIPE_WASM_PATH || "/mediapipe/wasm";
 
-const GAZE_NAMES = [
+/*
+ * NO EMOTION INFERENCE (AGENTS.md). FaceLandmarker computes all 52 blendshapes
+ * (smile, brow raise, …) because the API has no per-category switch, but this
+ * module reads ONLY the eight eyeLook* gaze categories below and discards every
+ * other score. Never add expression, emotion, personality or demographic
+ * signals here; gazeVector() enforces the allowlist and tests pin it.
+ */
+export const GAZE_NAMES = Object.freeze([
   "eyeLookInLeft", "eyeLookInRight", "eyeLookOutLeft", "eyeLookOutRight",
   "eyeLookUpLeft", "eyeLookUpRight", "eyeLookDownLeft", "eyeLookDownRight",
-];
+]);
 
 let landmarkerPromise = null;
+let cpuLandmarkerPromise = null;
+
+function landmarkerOptions(delegate) {
+  return {
+    baseOptions: { modelAssetPath: MODEL_URL, delegate },
+    runningMode: "VIDEO",
+    numFaces: 3,
+    // Needed for the eyeLook* gaze categories only (see the note above).
+    outputFaceBlendshapes: true,
+    outputFacialTransformationMatrixes: true,
+  };
+}
+
+async function visionFiles() {
+  const vision = await import("@mediapipe/tasks-vision");
+  const files = await vision.FilesetResolver.forVisionTasks(WASM_PATH);
+  return { vision, files };
+}
 
 async function loadLandmarker() {
   if (!landmarkerPromise) {
     landmarkerPromise = (async () => {
-      const vision = await import("@mediapipe/tasks-vision");
-      const files = await vision.FilesetResolver.forVisionTasks(WASM_PATH);
-      const options = {
-        baseOptions: { modelAssetPath: MODEL_URL },
-        runningMode: "VIDEO",
-        numFaces: 3,
-        outputFaceBlendshapes: true,
-        outputFacialTransformationMatrixes: true,
-      };
+      const { vision, files } = await visionFiles();
       try {
-        return await vision.FaceLandmarker.createFromOptions(files, {
-          ...options,
-          baseOptions: { ...options.baseOptions, delegate: "GPU" },
-        });
+        return await vision.FaceLandmarker.createFromOptions(files, landmarkerOptions("GPU"));
       } catch {
-        return vision.FaceLandmarker.createFromOptions(files, {
-          ...options,
-          baseOptions: { ...options.baseOptions, delegate: "CPU" },
-        });
+        return vision.FaceLandmarker.createFromOptions(files, landmarkerOptions("CPU"));
       }
     })().catch((error) => {
       landmarkerPromise = null;
@@ -42,6 +53,24 @@ async function loadLandmarker() {
     });
   }
   return landmarkerPromise;
+}
+
+/**
+ * A CPU-delegate instance, used once when the GPU model fails at runtime
+ * (Safari GPU quirks). It then replaces the shared instance.
+ */
+async function loadCpuLandmarker() {
+  if (!cpuLandmarkerPromise) {
+    cpuLandmarkerPromise = (async () => {
+      const { vision, files } = await visionFiles();
+      return vision.FaceLandmarker.createFromOptions(files, landmarkerOptions("CPU"));
+    })().catch((error) => {
+      cpuLandmarkerPromise = null;
+      throw error;
+    });
+    landmarkerPromise = cpuLandmarkerPromise;
+  }
+  return cpuLandmarkerPromise;
 }
 
 function matrixData(matrix) {
@@ -62,11 +91,15 @@ function poseFromMatrix(matrix) {
   return { yaw, pitch };
 }
 
-function gazeVector(result) {
+/** The eight gaze scores in GAZE_NAMES order; every other blendshape is ignored. */
+export function gazeVector(result) {
   const categories = result?.faceBlendshapes?.[0]?.categories;
   if (!Array.isArray(categories) || !categories.length) return null;
   const byName = {};
-  for (const category of categories) byName[category.categoryName] = category.score;
+  for (const category of categories) {
+    // Allowlist guard: non-gaze categories are never copied anywhere.
+    if (GAZE_NAMES.includes(category?.categoryName)) byName[category.categoryName] = category.score;
+  }
   if (!GAZE_NAMES.every((name) => typeof byName[name] === "number")) return null;
   return GAZE_NAMES.map((name) => byName[name]);
 }
@@ -348,16 +381,34 @@ export default function useCameraAnalysis({
         const result = landmarker.detectForVideo(video, timestamp);
         handle(result);
       } catch {
-        if (!cancelled) {
-          setUnavailable(true);
-          paramsRef.current.onUnavailable?.("face_landmarker_failed");
+        if (cancelled) return;
+        // A GPU runtime failure gets one retry on a fresh CPU-delegate model
+        // before face analysis is reported unavailable.
+        if (!triedCpu) {
+          triedCpu = true;
+          loadCpuLandmarker()
+            .then((instance) => {
+              if (cancelled) return;
+              landmarker = instance;
+              lastTimestamp = 0;
+              schedule(analysisDelayMs(0, false));
+            })
+            .catch(() => {
+              if (cancelled) return;
+              setUnavailable(true);
+              paramsRef.current.onUnavailable?.("face_landmarker_failed");
+            });
+          return;
         }
+        setUnavailable(true);
+        paramsRef.current.onUnavailable?.("face_landmarker_failed");
         return;
       }
       schedule(analysisDelayMs(performance.now() - started, false));
     };
 
     let landmarker;
+    let triedCpu = false;
     setLoading(true);
     loadLandmarker()
       .then((instance) => {
@@ -381,19 +432,34 @@ export default function useCameraAnalysis({
     };
   }, [enabled, stream, videoRef]);
 
-  const sampleBaseline = useCallback((durationMs = 5000) =>
-    new Promise((resolve) => {
+  // Active calibration timers, cleared on unmount so nothing runs afterwards.
+  const calibrationRef = useRef(null);
+  const stopCalibration = useCallback(() => {
+    const running = calibrationRef.current;
+    if (!running) return;
+    calibrationRef.current = null;
+    clearInterval(running.interval);
+    clearTimeout(running.timeout);
+    running.resolve(null);
+  }, []);
+  useEffect(() => stopCalibration, [stopCalibration]);
+
+  const sampleBaseline = useCallback((durationMs = 5000) => {
+    stopCalibration();
+    return new Promise((resolve) => {
       const poses = [];
       const gazes = [];
-      const id = setInterval(() => {
+      const running = { resolve, interval: 0, timeout: 0 };
+      running.interval = setInterval(() => {
         const current = metricsRef.current;
         if (current && current.face_count >= 1) {
           poses.push({ yaw: current.yaw, pitch: current.pitch });
           if (current.gaze_vector) gazes.push(current.gaze_vector);
         }
       }, 120);
-      setTimeout(() => {
-        clearInterval(id);
+      running.timeout = setTimeout(() => {
+        clearInterval(running.interval);
+        if (calibrationRef.current === running) calibrationRef.current = null;
         if (!poses.length) {
           resolve(null);
           return;
@@ -405,7 +471,9 @@ export default function useCameraAnalysis({
           samples: poses.length,
         });
       }, durationMs);
-    }), []);
+      calibrationRef.current = running;
+    });
+  }, [stopCalibration]);
 
   return { loading, unavailable, metrics, sampleBaseline, captureFrame };
 }

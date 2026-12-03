@@ -1,0 +1,7 @@
+# Optional GraphRAG accelerators. Not needed by default: the database knowledge
+# graph (kg_* tables, PostgreSQL full-text + recursive CTE, SQLite fallback) is the
+# built-in retrieval. Install these only when MEILISEARCH_URL / NEO4J_URI are set:
+#   pip install -r requirements.txt -r requirements-graph.txt
+# Docker: --build-arg INSTALL_GRAPH_EXTRAS=true
+meilisearch==0.36.0
+neo4j==5.27.0

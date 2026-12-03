@@ -70,6 +70,47 @@ export function analysisDelayMs(processingMs, hidden = false) {
   return 400;
 }
 
+/**
+ * Attach the proctor's page listeners and return a cleanup that removes the
+ * very same function references (with the same capture flag). Each handler
+ * must be created once by the caller; nothing here wraps it again.
+ *
+ * handlers: { fullscreen, visibility, blur, focus, copy, cut, paste,
+ *             contextmenu, keydown, pagehide } (any may be omitted)
+ */
+export function bindProctorListeners(doc, win, handlers = {}) {
+  const plan = [
+    [doc, "fullscreenchange", handlers.fullscreen, false],
+    [doc, "visibilitychange", handlers.visibility, false],
+    [win, "blur", handlers.blur, false],
+    [win, "focus", handlers.focus, false],
+    [doc, "copy", handlers.copy, true],
+    [doc, "cut", handlers.cut, true],
+    [doc, "paste", handlers.paste, true],
+    [doc, "contextmenu", handlers.contextmenu, true],
+    [doc, "keydown", handlers.keydown, true],
+    [win, "pagehide", handlers.pagehide, false],
+  ].filter(([target, , handler]) => target && typeof target.addEventListener === "function"
+    && typeof handler === "function");
+  plan.forEach(([target, type, handler, capture]) => target.addEventListener(type, handler, capture));
+  let bound = true;
+  return () => {
+    if (!bound) return;
+    bound = false;
+    plan.forEach(([target, type, handler, capture]) => target.removeEventListener(type, handler, capture));
+  };
+}
+
+/** One stable handler per clipboard/context-menu event type. */
+export function clipboardHandlers(report) {
+  return {
+    copy: () => report("copy", {}, 0),
+    cut: () => report("cut", {}, 0),
+    paste: () => report("paste", {}, 0),
+    contextmenu: () => report("context_menu", {}, 0),
+  };
+}
+
 /** Which blocking overlay (if any) the interview must show. */
 export function proctorOverlay({ level, fullscreenActive, cameraLive, shareLive, secondTab }) {
   if (level === "off" || level === "light") return null;

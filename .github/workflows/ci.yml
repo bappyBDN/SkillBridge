@@ -14,26 +14,74 @@ jobs:
   backend-tests:
     runs-on: ubuntu-latest
     env:
-      # Tests always run against throwaway SQLite; never a real database.
+      # This job runs against throwaway SQLite; never a real database.
       DATABASE_URL: ""
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
           cache: pip
-          cache-dependency-path: backend/requirements.txt
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-cloud.txt
       - name: Install backend dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r backend/requirements.txt pytest pytest-cov
+          pip install -r backend/requirements.txt -r backend/requirements-cloud.txt pytest pytest-cov
       - run: python -m compileall -q backend
       # Engine, GraphRAG, security, API and tenant-isolation tests (SB-011).
       # The coverage gate keeps new endpoints from shipping untested; it sits a
-      # little below the measured coverage so it only trips on real regressions.
+      # few points below the measured total (83%) so it only trips on real
+      # regressions. Raise it as coverage grows (TEST-04).
       - name: Tests + coverage gate
         working-directory: backend
-        run: python -m pytest -q tests --cov=. --cov-report=term-missing:skip-covered --cov-fail-under=72
+        run: python -m pytest -q tests --cov=. --cov-report=term-missing:skip-covered --cov-fail-under=78
+
+  backend-postgres:
+    # Production runs on Neon PostgreSQL through main.py's PgCompatConnection
+    # ('?' -> '%s' translation). This job runs the same suite against a real
+    # PostgreSQL 16 server so Postgres-only bugs are caught before deploy
+    # (NFR-02 / TEST-03). It includes the GraphRAG postgres-graph / postgres-fts path.
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16.11-alpine
+        env:
+          POSTGRES_DB: skillbridge_test
+          POSTGRES_USER: skillbridge
+          POSTGRES_PASSWORD: skillbridge_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U skillbridge -d skillbridge_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://skillbridge:skillbridge_ci_password@localhost:5432/skillbridge_test
+      ENV: development
+      # Known PostgreSQL-only failures, tracked for the owning workstreams. Remove
+      # an entry as soon as its fix lands; never add a test here to hide a new bug.
+      #  - test_cv_cleaning ... migrates: the test itself uses SQLite's PRAGMA table_info.
+      PG_KNOWN_FAILURES: >-
+        --deselect tests/test_cv_cleaning.py::test_existing_profile_table_migrates_cv_email_and_optional_sections
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-cloud.txt
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt -r backend/requirements-cloud.txt pytest
+      - name: Tests (PostgreSQL 16)
+        working-directory: backend
+        run: python -m pytest -q tests $PG_KNOWN_FAILURES
 
   web:
     runs-on: ubuntu-latest
@@ -70,8 +118,9 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci --no-audit --no-fund
-      - name: Install Playwright Chromium
-        run: npx playwright install --with-deps chromium
+      # Chromium, Firefox and WebKit projects live in playwright.config.js.
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium firefox webkit
       # playwright.config.js starts its own Vite dev server; the specs mock /api.
       - run: npx playwright test
       - name: Upload Playwright artifacts on failure
@@ -85,27 +134,79 @@ jobs:
           retention-days: 7
 
   dependency-audit:
-    # Reports known-vulnerable dependencies without blocking merges.
+    # Blocking (NFR-21): HIGH/CRITICAL advisories fail the build.
+    # npm: high and critical advisories in runtime dependencies fail.
+    # pip: pip-audit lists every advisory; the step below looks up each GHSA
+    # severity on OSV and fails on HIGH/CRITICAL (or when severity is unknown).
+    # Lower severities are printed but do not block.
     runs-on: ubuntu-latest
-    continue-on-error: true
+    env:
+      # Accepted HIGH advisories, each tracked in docs/OPERATIONS.md section 4 with
+      # owner, reason and review date. Keep this list short and dated.
+      # starlette 0.41.3 / mcp 1.9.4: fixes need Starlette 1.x + a FastAPI/MCP
+      # framework upgrade (main.py lifecycle hooks); review by 2027-01-31.
+      PIP_AUDIT_ACCEPTED: >-
+        GHSA-7f5h-v6xp-fcq8 GHSA-82w8-qh3p-5jfq GHSA-wqp7-x3pw-xc5r
+        GHSA-9h52-p55h-vw2f GHSA-j975-95f5-7wqh GHSA-jpw9-pfvf-9f58 GHSA-qx49-fqc8-xw99 GHSA-vj7q-gjh5-988w
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
           cache: pip
-          cache-dependency-path: backend/requirements.txt
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-cloud.txt
+            backend/requirements-graph.txt
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - name: pip-audit (backend)
-        continue-on-error: true
+      - name: pip-audit (backend, all requirement files; HIGH/CRITICAL blocking)
         run: |
           pip install pip-audit
-          pip-audit -r backend/requirements.txt
-      - name: npm audit (frontend, high and above)
-        continue-on-error: true
+          pip-audit --format json --output pip-audit.json \
+            -r backend/requirements.txt \
+            -r backend/requirements-cloud.txt \
+            -r backend/requirements-graph.txt || true
+          test -s pip-audit.json
+          python - <<'PY'
+          import json, os, sys, urllib.request
+          accepted = set(os.environ.get("PIP_AUDIT_ACCEPTED", "").split())
+          report = json.load(open("pip-audit.json"))
+          blocking, seen = [], set()
+          for dep in report.get("dependencies", []):
+              for vuln in dep.get("vulns", []):
+                  ids = [vuln["id"], *(vuln.get("aliases") or [])]
+                  ghsa = next((i for i in ids if i.startswith("GHSA-")), vuln["id"])
+                  if (dep["name"], ghsa) in seen:
+                      continue
+                  seen.add((dep["name"], ghsa))
+                  severity = "UNKNOWN"
+                  try:
+                      with urllib.request.urlopen(f"https://api.osv.dev/v1/vulns/{ghsa}", timeout=20) as resp:
+                          severity = (json.load(resp).get("database_specific") or {}).get("severity") or "UNKNOWN"
+                  except Exception as exc:
+                      severity = f"UNKNOWN ({type(exc).__name__})"
+                  line = f"{dep['name']} {dep['version']} {ghsa} {severity} fix={vuln.get('fix_versions')}"
+                  if ghsa in accepted:
+                      print("accepted:", line)
+                  elif severity.split()[0] in {"HIGH", "CRITICAL", "UNKNOWN"}:
+                      print("BLOCKING:", line)
+                      blocking.append(line)
+                  else:
+                      print("report:  ", line)
+          print(f"{len(seen)} advisories, {len(blocking)} blocking")
+          sys.exit(1 if blocking else 0)
+          PY
+      # Shipped (production) dependencies: high/critical blocks the build.
+      - name: npm audit (frontend runtime deps, high and above, blocking)
         working-directory: frontend
+        run: npm audit --omit=dev --audit-level=high
+      # Build/test tooling never reaches the browser bundle. Reported, not blocking,
+      # so a tooling advisory is fixed in the next dependency bump (see OPERATIONS.md).
+      - name: npm audit (frontend dev tooling, report only)
+        working-directory: frontend
+        continue-on-error: true
         run: npm audit --audit-level=high

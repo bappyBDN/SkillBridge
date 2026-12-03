@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { api } from "./api.js";
-import { useT, useLangValue } from "./i18n.js";
+import { useErrorText, useT, useLangValue } from "./i18n.js";
+import { formatDateTime } from "./format.js";
 import { WorkspaceIcon } from "./WorkspaceUI.jsx";
 import {
   markServerItemsRead,
@@ -82,11 +83,7 @@ export function useServerNotifications({ enabled = true } = {}) {
 
 export function formatNotificationTime(seconds, lang = "en") {
   if (!seconds) return "";
-  try {
-    return new Date(Number(seconds) * 1000).toLocaleString(lang === "bn" ? "bn-BD" : undefined);
-  } catch {
-    return "";
-  }
+  return formatDateTime(seconds, lang, {}, "");
 }
 
 /** One server notification row. Clicking navigates to its section, if any. */
@@ -120,6 +117,7 @@ export function ServerNotificationItem({ item, unread = false, onOpen }) {
  */
 export function NotificationBell({ workspace, availableSections, onNavigate, buttonClassName = "cr-icon-btn" }) {
   const t = useT();
+  const errorText = useErrorText();
   const center = useServerNotifications();
   const [open, setOpen] = useState(false);
   const [highlight, setHighlight] = useState(() => new Set());
@@ -192,7 +190,7 @@ export function NotificationBell({ workspace, availableSections, onNavigate, but
               <p className="err" role="alert">
                 {t("notificationsLoadFailed")}{" "}
                 <button type="button" className="cr-text-btn" onClick={center.load}>{t("retry")}</button>
-                {error?.code ? <small className="muted"> ({error.code})</small> : null}
+                {error ? <small className="muted"> {errorText(error)}</small> : null}
               </p>
             )}
             {status === "unavailable" && <p className="assessment-notification-empty">{t("notificationsUnavailable")}</p>}

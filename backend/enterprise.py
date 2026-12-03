@@ -8,7 +8,7 @@ from main import (current_user, one, allr, run, audit, QBYID, db, DATABASE_URL,
                   COOLDOWN_HOURS, MAX_ATTEMPTS_90D, profile_skill_entries,
                   attempt_evaluations, upsert_answer_evaluation,
                   recompute_attempt_scores, evaluation_view, require_verified_email,
-                  IS_PRODUCTION, MFA_ENABLED, MFA_REQUIRED_ROLES, revoke_all_sessions)
+                  IS_PRODUCTION, revoke_all_sessions)
 import engine as E
 from ai_providers import normalize_project
 from content import RESOURCES, JOB, TAXONOMY
@@ -37,11 +37,8 @@ def role_of(user):
 def require_role(user, *roles):
     if role_of(user) not in roles:
         raise HTTPException(403, "This action is not allowed for your account role")
-    # AUTH-04: when two-step verification is switched on (MFA_ENABLED),
-    # privileged roles must use it on a production deployment.
-    if (MFA_ENABLED and IS_PRODUCTION and role_of(user) in MFA_REQUIRED_ROLES
-            and not user.get("_mfa_verified")):
-        raise HTTPException(403, "mfa_enrollment_required")
+    # Two-step verification is permanently disabled: no role is ever gated on
+    # it (the former mfa_enrollment_required check was removed).
 
 def company_for(user):
     company = one("SELECT * FROM companies WHERE owner_user_id=?", (user["id"],))
@@ -908,17 +905,23 @@ def create_job(body:JobCreate,user=Depends(current_user)):
     return {"id":jid,"status":status}
 
 @router.get("/api/company/jobs")
-def company_jobs(user=Depends(current_user)):
+def company_jobs(user=Depends(current_user), limit: int = 500, offset: int = 0):
     require_role(user,"company"); company=company_for(user)
-    rows=allr("SELECT * FROM jobs WHERE company_id=? ORDER BY created DESC",(company["id"],))
+    limit, offset = _page(limit, offset, 500, 1000)
+    # NFR-07: one LEFT JOIN instead of a job_details query per job, and a page bound.
+    rows=allr("""SELECT j.*,d.details_json AS sb_details_json,d.revision AS sb_details_revision
+                 FROM jobs j LEFT JOIN job_details d ON d.job_id=j.id
+                 WHERE j.company_id=? ORDER BY j.created DESC, j.id LIMIT ? OFFSET ?""",
+              (company["id"],limit,offset))
     items=[]
     for row in rows:
         item=dict(row); item["skills"]=json.loads(item["skills"] or "[]"); item["is_mock"]=bool(item["is_mock"])
-        detail=one("SELECT details_json,revision,updated FROM job_details WHERE job_id=?",(item["id"],))
-        item["details"]=json.loads(detail["details_json"]) if detail else {}
-        item["revision"]=detail["revision"] if detail else 1
+        details_json=item.pop("sb_details_json",None); revision=item.pop("sb_details_revision",None)
+        item["details"]=json.loads(details_json) if details_json else {}
+        item["revision"]=revision if details_json is not None else 1
         items.append(item)
-    return {"items":items}
+    total=one("SELECT COUNT(*) AS n FROM jobs WHERE company_id=?",(company["id"],))["n"]
+    return {"items":items,"limit":limit,"offset":offset,"total":total}
 
 @router.post("/api/jobs/{job_id}/apply")
 def apply_to_job(job_id:str,user=Depends(current_user)):
@@ -1000,29 +1003,67 @@ def withdraw_application(application_id: str, body: Optional[WithdrawApplication
     return {"application_id": application_id, "from": row["status"], "status": "withdrawn"}
 
 @router.get("/api/company/applications")
-def company_applications(user=Depends(current_user)):
+def company_applications(user=Depends(current_user), limit: int = 500, offset: int = 0):
     require_role(user,"company"); company=company_for(user); require_company_permission(user, company, "owner", "recruiter", "hiring_manager")
     if not company["verified"]:
         raise HTTPException(403, "Company verification is required before accessing applicant records")
-    rows=allr("SELECT a.id AS application_id,a.status,a.results_shared,a.created,a.shortlisted,a.interview_method,j.id AS job_id,j.title AS job_title,u.id AS candidate_id,u.name AS candidate_name FROM applications a JOIN jobs j ON j.id=a.job_id JOIN users u ON u.id=a.candidate_id WHERE j.company_id=? ORDER BY a.created DESC",(company["id"],))
+    limit, offset = _page(limit, offset, 500, 1000)
+    rows=allr("SELECT a.id AS application_id,a.status,a.results_shared,a.created,a.shortlisted,a.interview_method,j.id AS job_id,j.title AS job_title,u.id AS candidate_id,u.name AS candidate_name FROM applications a JOIN jobs j ON j.id=a.job_id JOIN users u ON u.id=a.candidate_id WHERE j.company_id=? ORDER BY a.created DESC, a.id LIMIT ? OFFSET ?",(company["id"],limit,offset))
+    # NFR-07: the latest finished attempt of every sharing candidate in one
+    # query instead of one per application.
+    sharing=sorted({row["candidate_id"] for row in rows
+                    if row["results_shared"] and not candidate_data_blocked(row["status"])})
+    latest=_latest_done_attempts(sharing)
     items=[]
     for row in rows:
         item=dict(row); item["results_shared"]=bool(item["results_shared"]); item["latest_assessment"]=None
         item["shortlisted"]=bool(item["shortlisted"]); item["interview_method"]=row["interview_method"] or "none"
-        if item["results_shared"]:
-            item["latest_assessment"]=company_assessment_summary(item["candidate_id"])
+        # SEC-11: a withdrawn/closed application exposes no candidate data.
+        item["candidate_data_available"]=not candidate_data_blocked(item["status"])
+        if item["results_shared"] and item["candidate_data_available"]:
+            item["latest_assessment"]=company_assessment_summary(item["candidate_id"], attempt=latest.get(item["candidate_id"]))
         items.append(item)
-    return {"items":items}
+    total=one("SELECT COUNT(*) AS n FROM applications a JOIN jobs j ON j.id=a.job_id WHERE j.company_id=?",(company["id"],))["n"]
+    return {"items":items,"limit":limit,"offset":offset,"total":total}
 
 
-def company_assessment_summary(candidate_id):
+# SEC-11: once an application is withdrawn by the candidate or ended without a
+# hire, the company keeps the pipeline record (stage, history) but loses access
+# to the candidate's CV, assessment results, passport and shortlist actions.
+CANDIDATE_DATA_BLOCKED_STAGES = frozenset({"withdrawn", "rejected", "closed", "offer_declined"})
+
+
+def candidate_data_blocked(status) -> bool:
+    return str(status or "") in CANDIDATE_DATA_BLOCKED_STAGES
+
+
+def _latest_done_attempts(candidate_ids):
+    """{candidate_id: latest finished attempt row} for many candidates at once."""
+    ids=[cid for cid in candidate_ids if cid is not None]
+    if not ids:
+        return {}
+    latest={}
+    for start in range(0,len(ids),500):
+        chunk=ids[start:start+500]
+        placeholders=",".join("?" for _ in chunk)
+        for row in allr(f"SELECT id,user_id,result,finished FROM attempts WHERE status='done' AND user_id IN ({placeholders}) "
+                        "ORDER BY finished DESC", tuple(chunk)):
+            latest.setdefault(row["user_id"], row)
+    return latest
+
+
+_NO_ATTEMPT = object()
+
+
+def company_assessment_summary(candidate_id, attempt=_NO_ATTEMPT):
     """Recruiter-safe summary of a candidate's latest completed assessment.
 
     Scores appear only after human publication (assessment_workflow) and the
     integrity/trust label is never sent to a company (AGENTS.md). Shared by
     the applications list and the hiring copilot shortlist.
     """
-    att=one("SELECT id,result,finished FROM attempts WHERE user_id=? AND status='done' ORDER BY finished DESC LIMIT 1",(candidate_id,))
+    att=(one("SELECT id,result,finished FROM attempts WHERE user_id=? AND status='done' ORDER BY finished DESC LIMIT 1",(candidate_id,))
+         if attempt is _NO_ATTEMPT else attempt)
     if not att or not att["result"]:
         return None
     import assessment_workflow as workflow
@@ -1605,10 +1646,13 @@ def company_application_cv(application_id: str, user=Depends(current_user)):
     require_company_permission(user, company, "owner", "recruiter", "hiring_manager")
     if not company["verified"]:
         raise HTTPException(403, "Company verification is required before accessing applicant records")
-    row = one("""SELECT a.candidate_id FROM applications a JOIN jobs j ON j.id=a.job_id
+    row = one("""SELECT a.candidate_id,a.status FROM applications a JOIN jobs j ON j.id=a.job_id
                  WHERE a.id=? AND j.company_id=?""", (application_id, company["id"]))
     if not row:
         raise HTTPException(404, "Application not found")
+    if candidate_data_blocked(row["status"]):
+        # SEC-11: withdrawn/closed applications no longer share the CV.
+        raise HTTPException(403, "candidate_data_unavailable")
     import cv_store
     doc = cv_store.latest_pdf(row["candidate_id"])
     if not doc:
@@ -1622,6 +1666,33 @@ def company_application_cv(application_id: str, user=Depends(current_user)):
             "Cache-Control": "private, no-store",
         },
     )
+
+
+def _restricted_application_detail(item, application_id, company, user):
+    """SEC-11: the pipeline record of a withdrawn/closed application, with every
+    piece of candidate data (CV, results, passport, skills, interview) removed.
+    Same response shape as the full detail, so the pipeline UI keeps working."""
+    required = json.loads(item.pop("job_skills") or "[]")
+    notes = allr("SELECT id,body,author_id,created FROM application_notes WHERE application_id=? AND company_id=? ORDER BY created DESC",
+                 (application_id, company["id"]))
+    history = allr("SELECT from_stage,to_stage,reason,actor_id,created FROM application_history WHERE application_id=? AND company_id=? ORDER BY created DESC",
+                   (application_id, company["id"]))
+    item.update({
+        "results_shared": False,
+        "candidate_data_available": False,
+        "candidate_cv": {"available": False, "filename": None, "uploaded": None, "url": None},
+        "passport": None,
+        "required_skills": required,
+        "assessment_history": [],
+        "candidate_skills": [],
+        "skill_evidence_summary": {"verified": 0, "claimed": 0, "missing": 0, "not_shared": 0},
+        "notes": [dict(n) for n in notes] if company_role_for(user, company) in ("owner", "recruiter", "hiring_manager") else [],
+        "history": [dict(h) for h in history],
+        "profile_visibility": ("This application was withdrawn or closed, so the candidate's CV, "
+                               "assessment results and Skill Passport are no longer shared with your organisation."),
+        "interview": None,
+    })
+    return item
 
 
 @router.get("/api/company/applications/{application_id}")
@@ -1641,6 +1712,9 @@ def company_application_detail(application_id: str, user=Depends(current_user)):
     item["results_shared"] = bool(item["results_shared"])
     item["shortlisted"] = bool(item.get("shortlisted"))
     item["interview_method"] = item.get("interview_method") or "none"
+    if candidate_data_blocked(item["status"]):
+        return _restricted_application_detail(item, application_id, company, user)
+    item["candidate_data_available"] = True
     import cv_store
     cv_doc = cv_store.latest_pdf(item["candidate_id"])
     # The candidate applied to this company's job, so their CV is available to
@@ -2079,13 +2153,14 @@ class CompanyReviewDecision(BaseModel):
 
 
 @router.get("/api/admin/company-verifications")
-def admin_company_verifications(user=Depends(current_user)):
+def admin_company_verifications(user=Depends(current_user), limit: int = 500, offset: int = 0):
     admin_only(user, "company_verification")
+    limit, offset = _page(limit, offset, 500, 1000)
     rows = allr("""SELECT v.company_id,v.legal_name,v.country,v.business_id,v.evidence_note,v.status,
                    v.decision_reason,v.submitted_at,c.name AS company_name,c.website
                    FROM company_verification v JOIN companies c ON c.id=v.company_id
-                   ORDER BY v.submitted_at DESC""")
-    return {"items": [dict(r) for r in rows]}
+                   ORDER BY v.submitted_at DESC, v.company_id LIMIT ? OFFSET ?""", (limit, offset))
+    return {"items": [dict(r) for r in rows], "limit": limit, "offset": offset}
 
 
 @router.post("/api/admin/companies/{company_id}/verification-decision")
@@ -2111,12 +2186,13 @@ def admin_company_verification_decision(company_id: str, body: CompanyReviewDeci
 
 
 @router.get("/api/admin/job-review-queue")
-def admin_job_review_queue(user=Depends(current_user)):
+def admin_job_review_queue(user=Depends(current_user), limit: int = 500, offset: int = 0):
     admin_only(user, "job_moderation")
+    limit, offset = _page(limit, offset, 500, 1000)
     rows = allr("""SELECT j.id,j.title,j.description,j.location,j.employment_type,j.created,c.name AS company_name,c.id AS company_id
                    FROM jobs j JOIN companies c ON c.id=j.company_id
-                   WHERE j.status='pending_review' ORDER BY j.created ASC""")
-    return {"items": [dict(r) for r in rows]}
+                   WHERE j.status='pending_review' ORDER BY j.created ASC, j.id LIMIT ? OFFSET ?""", (limit, offset))
+    return {"items": [dict(r) for r in rows], "limit": limit, "offset": offset}
 
 
 @router.post("/api/admin/jobs/{job_id}/moderation-decision")
@@ -2371,24 +2447,29 @@ def admin_set_user_status(user_id: int, body: AdminUserStatusInput, user=Depends
 
 
 @router.get("/api/admin/console/company-verifications")
-def admin_company_verifications_v2(user=Depends(current_user)):
+def admin_company_verifications_v2(user=Depends(current_user), limit: int = 100, offset: int = 0):
     admin_only(user, "company_verification")
+    limit, offset = _page(limit, offset, 100, 500)
+    total = int(one("SELECT COUNT(*) AS n FROM company_verification v JOIN companies c ON c.id=v.company_id")["n"])
     rows = allr("""SELECT v.company_id,v.legal_name,v.country,v.business_id,v.evidence_note,v.status,
                    v.decision_reason,v.submitted_at,v.reviewed_at,c.name AS company_name,c.website
                    FROM company_verification v JOIN companies c ON c.id=v.company_id
-                   ORDER BY CASE WHEN v.status='pending_review' THEN 0 ELSE 1 END,v.submitted_at DESC""")
-    return {"items": [dict(r) for r in rows]}
+                   ORDER BY CASE WHEN v.status='pending_review' THEN 0 ELSE 1 END,v.submitted_at DESC,v.company_id
+                   LIMIT ? OFFSET ?""", (limit, offset))
+    return {"items": [dict(r) for r in rows], "total": total, "limit": limit, "offset": offset}
 
 
 @router.get("/api/admin/console/job-review-queue")
-def admin_job_review_queue_v2(user=Depends(current_user)):
+def admin_job_review_queue_v2(user=Depends(current_user), limit: int = 100, offset: int = 0):
     admin_only(user, "job_moderation")
+    limit, offset = _page(limit, offset, 100, 500)
+    where = "FROM jobs j JOIN companies c ON c.id=j.company_id WHERE j.status IN ('pending_review','needs_changes','rejected')"
+    total = int(one("SELECT COUNT(*) AS n " + where)["n"])
     rows = allr("""SELECT j.id,j.title,j.description,j.location,j.employment_type,j.status,j.created,
-                   c.name AS company_name,c.id AS company_id,c.verified
-                   FROM jobs j JOIN companies c ON c.id=j.company_id
-                   WHERE j.status IN ('pending_review','needs_changes','rejected')
-                   ORDER BY CASE WHEN j.status='pending_review' THEN 0 ELSE 1 END,j.created ASC""")
-    return {"items": [dict(r) for r in rows]}
+                   c.name AS company_name,c.id AS company_id,c.verified """ + where + """
+                   ORDER BY CASE WHEN j.status='pending_review' THEN 0 ELSE 1 END,j.created ASC,j.id
+                   LIMIT ? OFFSET ?""", (limit, offset))
+    return {"items": [dict(r) for r in rows], "total": total, "limit": limit, "offset": offset}
 
 
 INTEGRITY_FLAG_TYPES = {
@@ -2398,6 +2479,8 @@ INTEGRITY_FLAG_TYPES = {
     "ai_gaze_away", "ai_multiple_faces", "ai_no_face", "ai_phone_detected",
     "ai_audio_level", "ai_model_unavailable", "identity_mismatch", "identity_skipped",
     "microphone_stopped",
+    # BRW-02: advisory, for human review only (carries no trust points).
+    "screen_surface_unverified",
 }
 
 
@@ -2575,6 +2658,8 @@ def admin_integrity_attempt_detail(attempt_id: str, response: Response, user=Dep
         "reviewer_id": honesty["reviewer_id"] if honesty else None,
         "reviewed_at": honesty["reviewed_at"] if honesty else None,
     }
+    item["honesty"]["trust_label"] = E.honesty_trust_label(
+        item["honesty"]["score"], None if honesty else integrity.get("trust_hard_flags"))
     flag_counts = {}
     for event in item["events"]:
         if event["type"] in INTEGRITY_FLAG_TYPES:
@@ -2658,6 +2743,7 @@ def admin_honesty_review(attempt_id: str, body: HonestyReviewInput, user=Depends
     publication = workflow.sync_release(attempt_id)
     return {"attempt_id": attempt_id, "honesty": {
         "auto_score": auto_score, "score": score, "source": "admin",
+        "trust_label": E.honesty_trust_label(score),
         "status": decision, "reason": reason,
         "reviewer_id": reviewer_id, "reviewed_at": reviewed_at}, **publication}
 
@@ -3197,14 +3283,18 @@ def admin_appeal_decision(attempt_id: str, body: AdminReviewInput, user=Depends(
 
 
 @router.get("/api/admin/phase-two-requests")
-def admin_phase_two_requests(user=Depends(current_user)):
+def admin_phase_two_requests(user=Depends(current_user), limit: int = 500, offset: int = 0):
     admin_only(user, "phase_two")
+    limit, offset = _page(limit, offset, 500, 1000)
     rows=allr("""SELECT p.id,p.title,p.requirements,p.config_json,p.status,p.deadline,p.created,p.version,p.updated,
                  c.name AS company_name,j.title AS job_title,u.name AS candidate_name
                  FROM phase_two_invites p JOIN companies c ON c.id=p.company_id
                  JOIN jobs j ON j.id=p.job_id JOIN applications a ON a.id=p.application_id
-                 JOIN users u ON u.id=a.candidate_id ORDER BY p.created DESC""")
-    return {"items":[{**dict(r),"config":json.loads(r["config_json"])} for r in rows]}
+                 JOIN users u ON u.id=a.candidate_id ORDER BY p.created DESC, p.id LIMIT ? OFFSET ?""", (limit, offset))
+    total=int(one("""SELECT COUNT(*) AS n FROM phase_two_invites p JOIN companies c ON c.id=p.company_id
+                 JOIN jobs j ON j.id=p.job_id JOIN applications a ON a.id=p.application_id
+                 JOIN users u ON u.id=a.candidate_id""")["n"])
+    return {"items":[{**dict(r),"config":json.loads(r["config_json"])} for r in rows],"total":total,"limit":limit,"offset":offset}
 
 
 @router.post("/api/admin/phase-two-requests/{request_id}/decision")
@@ -3243,17 +3333,22 @@ def admin_phase_two_decision(request_id: str, body: AdminReviewInput, user=Depen
 
 
 @router.get("/api/admin/audit-logs")
-def admin_audit_logs(user=Depends(current_user), limit: int = 100, action: str = ""):
+def admin_audit_logs(user=Depends(current_user), limit: int = 100, action: str = "", offset: int = 0):
     admin_only(user, "audit")
-    limit=max(1,min(limit,300))
+    limit, offset = _page(limit, offset, 100, 300)
+    # ip / request_id are recorded since NFR-17 (NULL on older rows).
+    columns = "a.id,a.ts,a.actor,a.action,a.target,a.ip,a.request_id,u.name AS actor_name,u.email AS actor_email"
     if action.strip():
-        rows=allr("""SELECT a.id,a.ts,a.actor,a.action,a.target,u.name AS actor_name,u.email AS actor_email
+        pattern = "%"+action.strip()+"%"
+        total=int(one("SELECT COUNT(*) AS n FROM audit a WHERE a.action LIKE ?",(pattern,))["n"])
+        rows=allr(f"""SELECT {columns}
                      FROM audit a LEFT JOIN users u ON u.id=a.actor WHERE a.action LIKE ?
-                     ORDER BY a.ts DESC LIMIT ?""",("%"+action.strip()+"%",limit))
+                     ORDER BY a.ts DESC, a.id DESC LIMIT ? OFFSET ?""",(pattern,limit,offset))
     else:
-        rows=allr("""SELECT a.id,a.ts,a.actor,a.action,a.target,u.name AS actor_name,u.email AS actor_email
-                     FROM audit a LEFT JOIN users u ON u.id=a.actor ORDER BY a.ts DESC LIMIT ?""",(limit,))
-    return {"items":[dict(r) for r in rows]}
+        total=int(one("SELECT COUNT(*) AS n FROM audit")["n"])
+        rows=allr(f"""SELECT {columns}
+                     FROM audit a LEFT JOIN users u ON u.id=a.actor ORDER BY a.ts DESC, a.id DESC LIMIT ? OFFSET ?""",(limit,offset))
+    return {"items":[dict(r) for r in rows],"total":total,"limit":limit,"offset":offset}
 
 
 
@@ -3528,13 +3623,16 @@ def _question_row(row):
     return item
 
 @router.get("/api/admin/questions")
-def admin_questions(user=Depends(current_user)):
+def admin_questions(user=Depends(current_user), limit: int = 5000, offset: int = 0):
     admin_only(user, "questions")
     _seed_question_bank()
-    items=[_question_row(r) for r in allr("SELECT * FROM question_bank ORDER BY created_at DESC")]
+    # NFR-07: the item list is bounded; counts come from SQL aggregates so the
+    # summary and category counts still describe the whole bank.
+    limit, offset = _page(limit, offset, 5000, 5000)
+    items=[_question_row(r) for r in allr("SELECT * FROM question_bank ORDER BY created_at DESC, id LIMIT ? OFFSET ?", (limit, offset))]
     category_rows=allr("SELECT * FROM question_categories ORDER BY lower(name)")
-    counts={}
-    for q in items: counts[q["category_id"]]=counts.get(q["category_id"],0)+1
+    counts={r["category_id"]: int(r["n"]) for r in allr("SELECT category_id,COUNT(*) AS n FROM question_bank GROUP BY category_id")}
+    status_counts={r["status"]: int(r["n"]) for r in allr("SELECT status,COUNT(*) AS n FROM question_bank GROUP BY status")}
     categories=[]
     for row in category_rows:
         c=dict(row)
@@ -3542,10 +3640,10 @@ def admin_questions(user=Depends(current_user)):
         except Exception: c["subcategories"]=[]
         c["count"]=counts.get(c["id"],0)
         categories.append(c)
-    return {"items":items,"categories":categories,
-        "summary":{"total":len(items),"active":sum(q["status"]=="active" for q in items),
-        "draft":sum(q["status"]=="draft" for q in items),"archived":sum(q["status"]=="archived" for q in items),
-        "practice":sum(q["status"]=="practice" for q in items)},
+    return {"items":items,"categories":categories,"limit":limit,"offset":offset,
+        "summary":{"total":sum(status_counts.values()),"active":status_counts.get("active",0),
+        "draft":status_counts.get("draft",0),"archived":status_counts.get("archived",0),
+        "practice":status_counts.get("practice",0)},
         "governance":"Database-backed question bank with versioned edits, explicit status and audited imports."}
 
 @router.post("/api/admin/questions/categories")
@@ -3631,7 +3729,10 @@ def admin_preview_question_import(file: UploadFile=File(...), category_id: str=F
                     "time_allocation_minutes":2,"status":"draft"}]
         else: raise HTTPException(415,"Upload a CSV, JSON or PDF file.")
     except HTTPException: raise
-    except Exception as exc: raise HTTPException(422,"Could not read this file: "+str(exc)[:180])
+    except Exception as exc:
+        # SEC-12: parser detail stays in the server log.
+        log.warning("Question import preview could not parse %s: %s", name[-8:], type(exc).__name__)
+        raise HTTPException(422,"Could not read this file. Check that it is valid CSV, JSON or text-based PDF.")
     if not isinstance(records,list) or not records: raise HTTPException(422,"No question records were found in the uploaded file.")
     if len(records)>1000: raise HTTPException(413,"A single import can contain at most 1,000 questions.")
     preview=[]
@@ -4037,14 +4138,20 @@ def billing_checkout(user=Depends(current_user)):
     raise HTTPException(503,"Online checkout is not enabled. TalentForge must complete merchant onboarding and verified SSLCommerz integration before collecting payments.")
 
 
+def _retention_policy():
+    import main as core
+    return core.retention_policy()
+
+
 @router.get("/api/admin/privacy")
 def admin_privacy(user=Depends(current_user)):
     admin_only(user, "privacy")
     return {"consented_users":one("SELECT COUNT(DISTINCT user_id) AS n FROM consents")["n"],
             "consent_records":one("SELECT COUNT(*) AS n FROM consents")["n"],
             "export_capability":True,"self_service_deletion":True,
-            "retention_jobs_configured":False,
-            "note":"Consent history, candidate self-service export and deletion endpoints exist. Admin-managed requests, regional retention schedules and scheduled deletion workers are not configured."}
+            "retention_jobs_configured":True,
+            "retention_days":_retention_policy(),
+            "note":"Consent history, candidate self-service export and deletion endpoints exist. An hourly retention job purges expired evidence, old proctoring events, sessions, one-time tokens and notifications; audit rows are kept at least one year. Admin-managed requests and regional retention schedules are not configured."}
 
 
 @router.get("/api/admin/quality")
@@ -4448,7 +4555,10 @@ def explain_candidate_learning_plan(user=Depends(current_user)):
     try:
         advice = AIP.explain_learning_resources({"gaps": [{"topic": gap["skill"], "score": gap["score"]} for gap in plan["gaps"]], "resources": resources})
     except AIP.AIExtractionError as exc:
-        return {"status": "unavailable", "message": str(exc)}
+        # SEC-12: never relay provider/configuration detail to the candidate.
+        log.warning("Learning advice unavailable: %s", str(exc)[:300])
+        return {"status": "unavailable",
+                "message": "AI study explanations are unavailable right now. Your reviewed, retrieval-grounded courses are still available."}
     # Never attach a late provider response to a changed/withdrawn result.
     current = workflow.current_release(latest["id"])
     if not current or current["id"] != release["id"]:

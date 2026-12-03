@@ -15,7 +15,7 @@
   --ds-n-100: #ebefee;
   --ds-n-200: #dde3e2;
   --ds-n-300: #c5cfcd;
-  --ds-n-400: #8e9b98;
+  --ds-n-400: #7d8c89; /* 3.5:1 on white: the lightest neutral allowed for control borders */
   --ds-n-500: #6a7774;
   --ds-n-600: #55625f;
   --ds-n-700: #3d4846;
@@ -57,7 +57,12 @@
   --ds-surface-muted: var(--ds-n-25);
   --ds-surface-sunken: var(--ds-n-50);
   --ds-border: var(--ds-n-200);
-  --ds-border-strong: var(--ds-n-300);
+  /* Form-control and other UI-component borders must reach 3:1 against white
+     (WCAG 1.4.11, A11Y-04): --ds-n-400 #7d8c89 is 3.5:1, the hover colour
+     --ds-n-500 #6a7774 is 4.7:1. --ds-border stays for decorative dividers. */
+  --ds-border-strong: var(--ds-n-400);
+  --ds-border-control: var(--ds-n-400);
+  --ds-border-control-hover: var(--ds-n-500);
   --ds-text: var(--ds-n-900);
   --ds-text-secondary: var(--ds-n-700);
   --ds-text-muted: var(--ds-n-600);
@@ -79,7 +84,7 @@
   --ds-chrome-accent: #7fd1b8;
 
   /* Typography */
-  --ds-font-sans: Inter, "Noto Sans Bengali", "Hind Siliguri", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --ds-font-sans: Inter, "Noto Sans Bengali", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --ds-font-mono: ui-monospace, "SFMono-Regular", "Cascadia Code", Menlo, Consolas, monospace;
   --ds-text-xs: 12px;   /* floor: nothing smaller */
   --ds-text-sm: 13px;

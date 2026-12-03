@@ -124,12 +124,12 @@ def test_invitation_email_role_and_account_validation():
     assert client.get("/api/company/invitations", headers=candidate).status_code == 403
 
 
-def test_unverified_email_cannot_discover_or_accept_team_invitations():
+def test_email_verification_is_off_so_a_legacy_unverified_flag_never_blocks_invitations():
+    # Product decision: email verification is permanently disabled, so a stale
+    # email_verified=0 row must not lock a teammate out.
     _, headers = owner()
     email, teammate = account()
     invitation = invite(headers, email)
     main.run("UPDATE users SET email_verified=0 WHERE email=?", (email,))
-    assert client.get("/api/company/invitations", headers=teammate).status_code == 403
-    assert accept(teammate, invitation).status_code == 403
-    row = main.one("SELECT status FROM company_members WHERE id=?", (invitation["id"],))
-    assert row["status"] == "invited"
+    assert client.get("/api/company/invitations", headers=teammate).status_code == 200
+    assert accept(teammate, invitation).status_code == 200

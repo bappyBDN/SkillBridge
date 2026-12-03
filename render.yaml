@@ -71,7 +71,9 @@ services:
         value: https://skillbridge-seven-peach.vercel.app,https://skillbridge.onrender.com
       - key: LLM_MODEL
         value: claude-haiku-5-5
-      # Optional GraphRAG accelerators (empty = deterministic relational fallback).
+      # GraphRAG retrieval uses the Postgres knowledge graph (kg_* tables, built
+      # automatically). Meilisearch/Neo4j are optional extra rankings and need the
+      # image built with INSTALL_GRAPH_EXTRAS=true (backend/requirements-graph.txt).
       - key: MEILISEARCH_URL
         sync: false
       - key: MEILISEARCH_API_KEY

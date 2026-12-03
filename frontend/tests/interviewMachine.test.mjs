@@ -9,7 +9,9 @@ import {
   PHASES,
   SILENCE_MS,
   READY_MS,
+  answerCapMs,
   canStartInterview,
+  capWarningMs,
   deadlineRemaining,
   formatRemaining,
   initialInterviewState,
@@ -76,7 +78,115 @@ test("ASKING keeps the microphone off and ignores speech", () => {
   assert.equal(after.phase, PHASES.ASKING, "ASKING has no listening clock");
 });
 
-test("TTS end gives a 2-second READY hand-over, then LISTENING starts the clock", () => {
+test("READY is a 3-second hand-over", () => {
+  assert.equal(READY_MS, 3000);
+});
+
+test("recording auto-starts 3 seconds after the AI finishes, with no click", () => {
+  const ended = T0 + 4000;
+  let state = reduce(asking(), { type: "tts_end", now: ended });
+  assert.equal(state.phase, PHASES.READY);
+  assert.equal(state.readyEndsAt, ended + 3000);
+  // The hook ticks every 200 ms; nothing else is dispatched.
+  for (let at = ended + 200; at < ended + 3000; at += 200) {
+    state = reduce(state, { type: "tick", now: at });
+    assert.equal(state.phase, PHASES.READY, `still READY at +${at - ended} ms`);
+  }
+  state = reduce(state, { type: "tick", now: ended + 3000 });
+  assert.equal(state.phase, PHASES.LISTENING, "recording starts by itself");
+  assert.equal(state.answerStartedAt, ended + 3000);
+});
+
+test("Start now skips the countdown; Repeat question returns to ASKING", () => {
+  const ready = reduce(asking(), { type: "tts_end", now: T0 });
+  const now = reduce(ready, { type: "answer_now", now: T0 + 1200 });
+  assert.equal(now.phase, PHASES.LISTENING);
+  assert.equal(now.answerStartedAt, T0 + 1200);
+
+  const replay = reduce(ready, { type: "replay", now: T0 + 500 });
+  assert.equal(replay.phase, PHASES.ASKING, "mic stays off while the question is repeated");
+  assert.equal(reduce(replay, { type: "tick", now: T0 + 60000 }).phase, PHASES.ASKING);
+  const again = reduce(replay, { type: "tts_end", now: T0 + 9000 });
+  assert.equal(again.phase, PHASES.READY);
+  assert.equal(again.readyEndsAt, T0 + 9000 + READY_MS);
+  // Replay is never possible while recording.
+  assert.equal(reduce(listening(), { type: "replay", now: T0 }).phase, PHASES.LISTENING);
+});
+
+test("a proctor overlay freezes READY and leaves at least 3 seconds after it clears", () => {
+  let state = reduce(asking(), { type: "tts_end", now: T0 });
+  state = reduce(state, { type: "tick", now: T0 + 2500, blocked: true });
+  assert.equal(state.phase, PHASES.READY);
+  assert.equal(state.readyPausedMs, READY_MS, "never less than the full hand-over");
+  const frozen = reduce(state, { type: "tick", now: T0 + 60000, blocked: true });
+  assert.strictEqual(frozen, state, "blocked ticks do not change state");
+  // Unblocked: the clock restarts from the frozen remainder.
+  state = reduce(frozen, { type: "resume", now: T0 + 61000 });
+  assert.equal(state.phase, PHASES.READY);
+  assert.equal(state.readyEndsAt, T0 + 61000 + READY_MS);
+  assert.equal(reduce(state, { type: "tick", now: T0 + 61000 + READY_MS - 1 }).phase, PHASES.READY);
+  assert.equal(reduce(state, { type: "tick", now: T0 + 61000 + READY_MS }).phase, PHASES.LISTENING);
+  // The same also works when the first unblocked tick arrives before "resume".
+  let viaTick = reduce(reduce(asking(), { type: "tts_end", now: T0 }), { type: "tick", now: T0 + 100, blocked: true });
+  viaTick = reduce(viaTick, { type: "tick", now: T0 + 20000 });
+  assert.equal(viaTick.phase, PHASES.READY);
+  assert.ok(viaTick.readyEndsAt >= T0 + 20000 + READY_MS - 100);
+});
+
+test("a question without voice gets reading time before recording", () => {
+  const state = reduce(asking(), { type: "tts_unavailable", readingMs: 6000, now: T0 });
+  assert.equal(state.phase, PHASES.READY);
+  assert.equal(state.ttsUnavailable, true);
+  assert.equal(state.readingMs, 6000);
+  assert.equal(reduce(state, { type: "tick", now: T0 + READY_MS + 5999 }).phase, PHASES.READY);
+  assert.equal(reduce(state, { type: "tick", now: T0 + READY_MS + 6000 }).phase, PHASES.LISTENING);
+});
+
+test("Done → submit → the next question is asked immediately", () => {
+  let state = speak(listening(), T0 + 1000);
+  state = reduce(state, { type: "done", now: T0 + 9000 });
+  assert.equal(state.phase, PHASES.SUBMITTING);
+  assert.equal(state.countdownReason, "manual");
+  const next = { ...QUESTION, turn_id: "turn-2", turn_no: 2, text: "What did you learn?" };
+  state = reduce(state, {
+    type: "submitted",
+    finished: false,
+    question: next,
+    questionCount: 2,
+    maxQuestions: 12,
+    now: T0 + 10000,
+  });
+  assert.equal(state.phase, PHASES.ASKING, "no extra click between questions");
+  assert.equal(state.question.turn_id, "turn-2");
+  assert.equal(state.questionCount, 2);
+  assert.equal(state.maxQuestions, 12);
+  assert.equal(state.speechDetected, false, "previous answer state is cleared");
+  assert.equal(state.answerStartedAt, null);
+  assert.equal(state.readyEndsAt, null);
+  // And the new question flows on: read → 3 s → recording.
+  state = reduce(state, { type: "tts_end", now: T0 + 14000 });
+  state = reduce(state, { type: "tick", now: T0 + 14000 + READY_MS });
+  assert.equal(state.phase, PHASES.LISTENING);
+  // A reply without a question (and not finished) stops safely in IDLE.
+  const missing = reduce(reduce(listening(), { type: "done", now: T0 }), {
+    type: "submitted", finished: false, question: null, now: T0 + 1,
+  });
+  assert.equal(missing.phase, PHASES.IDLE);
+});
+
+test("Send now during the silence countdown submits", () => {
+  let state = speak(listening(), T0 + 1000);
+  state = reduce(state, { type: "tick", now: T0 + 1000 + SILENCE_MS });
+  assert.equal(state.phase, PHASES.CONFIRM);
+  state = reduce(state, { type: "done", now: T0 + 1000 + SILENCE_MS + 500 });
+  assert.equal(state.phase, PHASES.SUBMITTING);
+  assert.equal(state.countdownReason, "manual");
+  // Done is still ignored outside answering.
+  const ready = reduce(asking(), { type: "tts_end", now: T0 });
+  assert.equal(reduce(ready, { type: "done", now: T0 }).phase, PHASES.READY);
+});
+
+test("TTS end gives a 3-second READY hand-over, then LISTENING starts the clock", () => {
   const ready = reduce(asking(), { type: "tts_end", now: T0 + 4000 });
   assert.equal(ready.phase, PHASES.READY);
   const noisy = reduce(ready, { type: "speech_detected", now: T0 + 4500 });
@@ -164,7 +274,43 @@ test("three-minute hard cap warns at 2:30 and submits at 3:00", () => {
   assert.equal(state.countdownReason, "cap");
 });
 
-test("submission moves to a paused IDLE question and only the candidate starts ASKING", () => {
+test("the answer cap follows the server's time_limit_seconds", () => {
+  assert.equal(answerCapMs(QUESTION), HARD_CAP_MS, "default 3:00");
+  assert.equal(answerCapMs({ time_limit_seconds: 120 }), 120000);
+  assert.equal(capWarningMs({ time_limit_seconds: 120 }), 90000, "warning 30 s before");
+  assert.equal(answerCapMs({ time_limit_seconds: 5 }), 30000, "clamped like the server");
+  assert.equal(answerCapMs({ time_limit_seconds: 5000 }), 900000);
+  assert.equal(answerCapMs({ time_limit_seconds: "x" }), HARD_CAP_MS);
+  let state = reduce(initialInterviewState(), {
+    type: "question_loaded",
+    question: { ...QUESTION, time_limit_seconds: 120 },
+    now: T0,
+  });
+  state = reduce(reduce(state, { type: "tts_end", now: T0 }), { type: "answer_now", now: T0 });
+  state = reduce(state, { type: "tick", now: T0 + 90000 });
+  assert.equal(state.capWarning, true);
+  assert.equal(state.phase, PHASES.LISTENING);
+  state = reduce(state, { type: "tick", now: T0 + 120000 });
+  assert.equal(state.phase, PHASES.SUBMITTING);
+  assert.equal(state.countdownReason, "cap");
+});
+
+test("a follow-up question also auto-starts recording after the same 3 s READY", () => {
+  let state = reduce(listening(), { type: "done", now: T0 + 2000 });
+  state = reduce(state, {
+    type: "submitted",
+    finished: false,
+    question: { ...QUESTION, turn_id: "turn-2", turn_no: 2, kind: "follow_up" },
+    now: T0 + 3000,
+  });
+  assert.equal(state.phase, PHASES.ASKING);
+  state = reduce(state, { type: "tts_end", now: T0 + 4000 });
+  assert.equal(state.readyEndsAt, T0 + 4000 + READY_MS);
+  state = reduce(state, { type: "tick", now: T0 + 4000 + READY_MS });
+  assert.equal(state.phase, PHASES.LISTENING);
+});
+
+test("a candidate-requested pause stops in IDLE and only the candidate starts ASKING", () => {
   let state = reduce(listening(), { type: "done", now: T0 + 2000 });
   state = reduce(state, {
     type: "submitted",
@@ -172,9 +318,11 @@ test("submission moves to a paused IDLE question and only the candidate starts A
     question: { ...QUESTION, turn_id: "turn-2", turn_no: 2, kind: "follow_up" },
     questionCount: 2,
     maxQuestions: 10,
+    pause: true,
     now: T0 + 3000,
   });
   assert.equal(state.phase, PHASES.IDLE, "paused between questions");
+  assert.equal(state.notice, "answer_saved_paused");
   assert.equal(state.question.turn_id, "turn-2");
   assert.equal(state.speechDetected, false);
   assert.equal(state.answerStartedAt, null);

@@ -121,6 +121,9 @@ export async function api(path, { method = "GET", body, form, responseType, sign
     const err = new Error(formatApiError(data?.detail, res.statusText || fallback));
     err.status = res.status; err.code = typeof data?.detail === "string" ? data.detail : null;
     err.detail = data?.detail ?? null;
+    err.path = path;
+    const retryAfter = Number(res.headers?.get?.("Retry-After"));
+    if (Number.isFinite(retryAfter) && retryAfter > 0) err.retryAfter = retryAfter;
     throw err;
   }
   return data;

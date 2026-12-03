@@ -1,6 +1,9 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
-import { useSetLang, useLangValue } from "./i18n.js";
+import { useErrorText, useFormat, useSetLang, useLangValue } from "./i18n.js";
+import { BRAND, BrandMark } from "./brand.jsx";
+import { closeDialog, dialogOpener, showDialog } from "./browserSupport.js";
+import ConfirmDialog from "./ConfirmDialog.jsx";
 import SecurityPanel from "./SecurityPanel.jsx";
 import { useConsoleT } from "./consoleI18n.js";
 import { CvPreview, WorkspaceIcon, WorkspaceLoading, WorkspaceSearch } from "./WorkspaceUI.jsx";
@@ -17,7 +20,7 @@ const AiUsagePanel = lazy(() => import("./AiUsagePanel.jsx"));
 
 /* ---------- platform administration ---------- */
 /** Open an authenticated PDF in a new tab (the API requires the bearer token). */
-async function openAuthedPdf(url) {
+async function openAuthedPdf(url, { popupBlocked, onError }) {
   // Reserve the tab during the user gesture, before fetching authenticated bytes.
   const tab = window.open("about:blank", "_blank");
   if (tab) tab.opener = null;
@@ -27,53 +30,158 @@ async function openAuthedPdf(url) {
     if (tab) tab.location.replace(objectUrl);
     else {
       URL.revokeObjectURL(objectUrl);
-      throw new Error("Your browser blocked the PDF tab. Allow pop-ups for this site, or use the CV preview download.");
+      throw new Error(popupBlocked);
     }
     setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
   } catch (e) {
     tab?.close();
-    alert(e.message || "Could not open that file.");
+    onError(e);
   }
 }
 
+/** Turns caught errors into readable, translated text (FUNC-06). */
+function useErrMsg() {
+  const errText = useErrorText();
+  // Stable identity so effects that list it as a dependency do not re-run on
+  // every render (useErrorText returns a new function each time).
+  const latest = useRef(errText);
+  useEffect(() => { latest.current = errText; });
+  return useCallback((x, fallback) => (x && (x.message || x.code) ? latest.current(x) : fallback), []);
+}
+
+/**
+ * Modal shell for admin forms and reports (A11Y-01). Uses the native <dialog>
+ * (focus trap, inert background, Escape), returns focus to the opener, and
+ * never silently discards a half-written form: when the form `snapshot`
+ * differs from its baseline, Escape, the backdrop and the close buttons ask
+ * "Discard changes?" first. The baseline is re-taken whenever `resetKey`
+ * changes (for example after a save).
+ *
+ * `children` is a render function receiving `requestClose`.
+ */
+function AdminDialog({ labelledBy, snapshot, resetKey, busy = false, focusFirstField = false, onClose, children }) {
+  const C = useConsoleT();
+  const ref = useRef(null);
+  const opener = useRef(null);
+  const [confirming, setConfirming] = useState(false);
+  const [baseline, setBaseline] = useState(snapshot);
+  const [seenKey, setSeenKey] = useState(resetKey);
+  if (seenKey !== resetKey) {
+    setSeenKey(resetKey);
+    setBaseline(snapshot);
+  }
+  const dirty = snapshot !== undefined && snapshot !== baseline;
+  useEffect(() => {
+    const dialog = ref.current;
+    opener.current = dialogOpener();
+    showDialog(dialog);
+    // Forms start in their first field; reports start on their close button
+    // (the native default) so a long report is not scrolled to a field.
+    const field = focusFirstField
+      ? dialog?.querySelector("input:not([type='hidden']):not([disabled]), select:not([disabled]), textarea:not([disabled])")
+      : null;
+    if (field) field.focus();
+    else if (dialog && !dialog.contains(document.activeElement)) {
+      dialog.querySelector("button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])")?.focus();
+    }
+    return () => {
+      closeDialog(dialog);
+      const previous = opener.current;
+      if (previous && previous.isConnected && typeof previous.focus === "function") previous.focus();
+    };
+    // Runs once per open: the dialog mounts open and unmounts closed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const requestClose = () => {
+    if (busy) return;
+    if (dirty) setConfirming(true);
+    else onClose();
+  };
+  return (
+    <dialog
+      ref={ref}
+      className="sb-confirm-dialog ad-dialog-shell"
+      style={{ padding: 0, border: 0, background: "transparent", boxShadow: "none", maxWidth: "none", maxHeight: "none", overflow: "visible" }}
+      aria-labelledby={labelledBy}
+      onCancel={(event) => {
+        // Escape inside the nested confirm dialog bubbles through React; only
+        // handle our own dialog's cancel here.
+        if (event.target !== ref.current) return;
+        event.preventDefault();
+        requestClose();
+      }}
+      onClick={(event) => { if (event.target === ref.current) requestClose(); }}
+      onClose={(event) => {
+        // Some browsers close a modal dialog on a repeated Escape without a
+        // cancelable cancel event. Never lose a half-written form that way:
+        // reopen and ask; a clean form simply closes.
+        if (event.target !== ref.current) return;
+        if (dirty) {
+          showDialog(ref.current);
+          setConfirming(true);
+        } else {
+          onClose();
+        }
+      }}
+    >
+      {children(requestClose)}
+      <ConfirmDialog
+        open={confirming}
+        title={C.dialogs.discardTitle}
+        body={C.dialogs.discardBody}
+        confirmLabel={C.dialogs.discard}
+        cancelLabel={C.dialogs.keepEditing}
+        danger
+        onConfirm={() => { setConfirming(false); onClose(); }}
+        onCancel={() => setConfirming(false)}
+      />
+    </dialog>
+  );
+}
+
 function CandidateDetailModal({ userId, onClose }) {
+  const C = useConsoleT();
+  const R = C.admin.record;
+  const F = useFormat();
+  const errMsg = useErrMsg();
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const dialog = useRef(null);
-  useEffect(() => { dialog.current?.showModal(); }, []);
+  useEffect(() => { showDialog(dialog.current); }, []);
 
   useEffect(() => {
     let alive = true;
     api(`/admin/candidates/${userId}`)
       .then((result) => alive && setData(result))
-      .catch((e) => alive && setError(e.message || "Could not load this candidate."));
+      .catch((e) => alive && setError(errMsg(e, R.loadFailed)));
     return () => {
       alive = false;
     };
-  }, [userId]);
+  }, [userId, errMsg, R.loadFailed]);
 
-  const when = (value) => (value ? new Date(value * 1000).toLocaleString() : "—");
+  const when = (value) => F.dateTime(value);
+  const openPdf = (url) => openAuthedPdf(url, { popupBlocked: R.popupBlocked, onError: (e) => setError(errMsg(e, R.openFailed)) });
 
   return (
     <dialog ref={dialog} className="ws-candidate-dialog" aria-labelledby="candidate-record-title" onCancel={onClose} onClick={(event) => { if (event.target === dialog.current) onClose(); }}>
       <div className="ad-candidate-modal">
         <header>
           <div>
-            <div className="ad-eyebrow">Candidate record</div>
-            <h2 id="candidate-record-title">{data?.user?.name || "Loading…"}</h2>
+            <div className="ad-eyebrow">{R.eyebrow}</div>
+            <h2 id="candidate-record-title">{data?.user?.name || C.common.loading}</h2>
             <p>{data?.user?.email}</p>
           </div>
-          <button type="button" onClick={onClose} aria-label="Close candidate record">×</button>
+          <button type="button" onClick={onClose} aria-label={R.close}>×</button>
         </header>
         {error && <div className="ad-error" role="alert">{error}</div>}
         {data && (
           <div className="ad-candidate-body">
             <section>
-              <h3>CV on file</h3>
+              <h3>{R.cvOnFile}</h3>
               {data.cv?.has_pdf ? (
                 <CvPreview url={data.cv.pdf_url} filename={data.cv.filename} />
               ) : (
-                <p className="muted">No CV uploaded yet.</p>
+                <p className="muted">{R.noCv}</p>
               )}
               {data.cv?.documents?.length > 1 && (
                 <ul className="ad-doc-list">
@@ -82,11 +190,13 @@ function CandidateDetailModal({ userId, onClose }) {
                       {doc.filename} · {when(doc.created)}
                       <button
                         className="btn ghost sm"
+                        type="button"
+                        aria-label={`${R.open}: ${doc.filename}`}
                         onClick={() =>
-                          openAuthedPdf(`/admin/candidates/${userId}/cv?document_id=${doc.id}`)
+                          openPdf(`/admin/candidates/${userId}/cv?document_id=${doc.id}`)
                         }
                       >
-                        Open
+                        {R.open}
                       </button>
                     </li>
                   ))}
@@ -95,32 +205,32 @@ function CandidateDetailModal({ userId, onClose }) {
             </section>
 
             <section>
-              <h3>Profile</h3>
+              <h3>{R.profile}</h3>
               {data.profile ? (
                 <dl className="ad-dl">
-                  <dt>Headline</dt><dd>{data.profile.headline || "—"}</dd>
-                  <dt>Location</dt><dd>{data.profile.location || "—"}</dd>
-                  <dt>Phone</dt><dd>{data.profile.phone || "—"}</dd>
-                  <dt>Summary</dt><dd>{data.profile.summary || "—"}</dd>
-                  <dt>Skills</dt>
+                  <dt>{R.headline}</dt><dd>{data.profile.headline || "—"}</dd>
+                  <dt>{R.location}</dt><dd>{data.profile.location || "—"}</dd>
+                  <dt>{R.phone}</dt><dd>{data.profile.phone || "—"}</dd>
+                  <dt>{R.summary}</dt><dd>{data.profile.summary || "—"}</dd>
+                  <dt>{R.skills}</dt>
                   <dd>
                     {(data.profile.skills || []).map((s) => (typeof s === "string" ? s : s.name)).join(", ") || "—"}
                   </dd>
                 </dl>
               ) : (
                 <p className="muted">
-                  No structured profile yet. CV-extracted skills:{" "}
+                  {R.noProfile}{" "}
                   {(data.journey?.extracted || []).map((s) => s.name).join(", ") || "—"}
                 </p>
               )}
             </section>
 
             <section>
-              <h3>Assessments</h3>
+              <h3>{R.assessments}</h3>
               {data.attempts.length ? (
                 <table className="ad-table">
                   <thead>
-                    <tr><th>Kind</th><th>Score</th><th>Level</th><th>Trust</th><th>Finished</th></tr>
+                    <tr><th>{R.kind}</th><th>{R.score}</th><th>{R.level}</th><th>{R.trust}</th><th>{R.finished}</th></tr>
                   </thead>
                   <tbody>
                     {data.attempts.map((a) => (
@@ -135,19 +245,19 @@ function CandidateDetailModal({ userId, onClose }) {
                   </tbody>
                 </table>
               ) : (
-                <p className="muted">No assessment attempts yet.</p>
+                <p className="muted">{R.noAttempts}</p>
               )}
             </section>
 
             <section>
-              <h3>Skill Passport</h3>
+              <h3>{R.passport}</h3>
               {data.passports.length ? (
                 data.passports.map((passport) => (
                   <div className="ad-passport" key={passport.pid}>
                     <strong>{passport.holder || data.user.name}</strong>
                     <small>
-                      Issued {passport.issued} · expires {passport.expires}
-                      {passport.revoked ? " · revoked" : ""}
+                      {R.issued} {passport.issued} · {R.expires} {passport.expires}
+                      {passport.revoked ? " · " + R.revoked : ""}
                     </small>
                     <div className="cr-tags">
                       {(passport.skills || []).map((s) => (
@@ -157,28 +267,28 @@ function CandidateDetailModal({ userId, onClose }) {
                       ))}
                     </div>
                     <a href={passport.public_url} target="_blank" rel="noreferrer">
-                      Open public passport ↗
+                      {R.openPassport} ↗
                     </a>
                   </div>
                 ))
               ) : (
-                <p className="muted">No passport issued yet.</p>
+                <p className="muted">{R.noPassport}</p>
               )}
             </section>
 
             <section>
-              <h3>Applications</h3>
+              <h3>{R.applications}</h3>
               {data.applications.length ? (
                 <ul className="ad-doc-list">
                   {data.applications.map((a) => (
                     <li key={a.id}>
                       {a.job_title} · {a.company_name} · {a.status}
-                      {a.results_shared ? " · results shared" : ""}
+                      {a.results_shared ? " · " + R.resultsShared : ""}
                     </li>
                   ))}
                 </ul>
               ) : (
-                <p className="muted">No applications yet.</p>
+                <p className="muted">{R.noApplications}</p>
               )}
             </section>
           </div>
@@ -190,6 +300,8 @@ function CandidateDetailModal({ userId, onClose }) {
 
 function IdentityReviewQueue({ A, onFlash, onError }) {
   const I = A.identity;
+  const F = useFormat();
+  const errMsg = useErrMsg();
   const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState("");
@@ -203,11 +315,11 @@ function IdentityReviewQueue({ A, onFlash, onError }) {
       const result = await api("/admin/identity-reviews");
       setItems(result.items || []);
     } catch (e) {
-      onError?.(e.message || "Could not load identity reviews.");
+      onError?.(errMsg(e, I.loadFailed));
     } finally {
       setLoading(false);
     }
-  }, [onError]);
+  }, [onError, errMsg, I.loadFailed]);
 
   useEffect(() => {
     load();
@@ -223,7 +335,7 @@ function IdentityReviewQueue({ A, onFlash, onError }) {
       onFlash?.(I.decided);
       await load();
     } catch (e) {
-      onError?.(e.message || "Could not save that decision.");
+      onError?.(errMsg(e, I.saveFailed));
     } finally {
       setBusyId("");
     }
@@ -310,12 +422,8 @@ function IdentityReviewQueue({ A, onFlash, onError }) {
               {visible.map((item) => {
                 const signal = item.signal || {};
                 const pending = item.status === "open" || item.status === "needs_review";
-                const detected = item.created
-                  ? new Date(item.created * 1000).toLocaleString()
-                  : "—";
-                const decided = item.reviewed_at
-                  ? new Date(item.reviewed_at * 1000).toLocaleString()
-                  : "";
+                const detected = F.dateTime(item.created);
+                const decided = F.dateTime(item.reviewed_at, undefined, "");
                 return (
                   <tr key={item.id}>
                     <td>
@@ -358,6 +466,7 @@ function IdentityReviewQueue({ A, onFlash, onError }) {
                               setNotes((current) => ({ ...current, [item.id]: event.target.value }))
                             }
                             placeholder={I.notePlaceholder}
+                            aria-label={`${I.notePlaceholder} (${item.account_name || item.account_email || item.id})`}
                           />
                           <div className="row">
                             <button
@@ -410,11 +519,19 @@ const ADMIN_PAGED_ENDPOINTS = {
   assessments: "/admin/assessment-reviews",
   integrity: "/admin/integrity/attempts",
   appeals: "/admin/appeals",
+  companies: "/admin/console/company-verifications",
+  jobs: "/admin/console/job-review-queue",
+  phaseTwo: "/admin/phase-two-requests",
+  audit: "/admin/audit-logs",
 };
 
 export default function AdminConsole({ onLogout }) {
   const C = useConsoleT();
   const A = C.admin;
+  const U = A.ui;
+  const F = useFormat();
+  const errMsg = useErrMsg();
+  const errText = useErrorText();
   const lang = useLangValue();
   const setLang = useSetLang();
   const [page, setPage] = useState("overview");
@@ -501,7 +618,7 @@ export default function AdminConsole({ onLogout }) {
     ["questions", A.nav.questions, "questions"],
     ["learning", A.nav.learning, "learning"],
     ["ai", A.nav.ai, "ai"],
-    ["agent", "AI Agents", "agent"],
+    ["agent", A.nav.agent, "agent"],
     ["billing", A.nav.billing, "billing"],
     ["privacy", A.nav.privacy, "privacy"],
     ["quality", A.nav.quality, "quality"],
@@ -522,7 +639,7 @@ export default function AdminConsole({ onLogout }) {
           .catch(() => {});
       }
     } catch (x) {
-      setError(x.message || "Admin identity unavailable");
+      setError(errMsg(x, U.identityUnavailable));
       setBusy(false);
       return;
     }
@@ -530,8 +647,8 @@ export default function AdminConsole({ onLogout }) {
       overview: "/admin/console/overview",
       users: `/admin/console/users?limit=${ADMIN_PAGE_SIZE}&offset=0`,
       staff: "/admin/console/staff",
-      companies: "/admin/console/company-verifications",
-      jobs: "/admin/console/job-review-queue",
+      companies: `/admin/console/company-verifications?limit=${ADMIN_PAGE_SIZE}&offset=0`,
+      jobs: `/admin/console/job-review-queue?limit=${ADMIN_PAGE_SIZE}&offset=0`,
       assessments: `/admin/assessment-reviews?limit=${ADMIN_PAGE_SIZE}&offset=0`,
       integrity: `/admin/integrity/attempts?limit=${ADMIN_PAGE_SIZE}&offset=0`,
       appeals: `/admin/appeals?limit=${ADMIN_PAGE_SIZE}&offset=0`,
@@ -543,8 +660,8 @@ export default function AdminConsole({ onLogout }) {
       billing: "/admin/billing",
       privacy: "/admin/privacy",
       quality: "/admin/quality",
-      audit: "/admin/audit-logs",
-      phaseTwo: "/admin/phase-two-requests",
+      audit: `/admin/audit-logs?limit=${ADMIN_PAGE_SIZE}&offset=0`,
+      phaseTwo: `/admin/phase-two-requests?limit=${ADMIN_PAGE_SIZE}&offset=0`,
     };
     const keys = Object.keys(endpoints);
     const results = await Promise.allSettled(
@@ -553,14 +670,12 @@ export default function AdminConsole({ onLogout }) {
     const next = {};
     results.forEach((r, i) => {
       if (r.status === "fulfilled") next[keys[i]] = r.value;
-      else next[keys[i]] = { error: r.reason?.message || "Unavailable" };
+      else next[keys[i]] = { error: errMsg(r.reason, C.common.notAvailable) };
     });
     setData(next);
     const failures = results.filter((r) => r.status === "rejected");
     if (failures.length === keys.length)
-      setError(
-        "Admin services could not be reached. Check your session and backend connection.",
-      );
+      setError(U.servicesUnreachable);
     setBusy(false);
   };
   useEffect(() => {
@@ -585,11 +700,9 @@ export default function AdminConsole({ onLogout }) {
         admin_role: "support_agent",
       });
       await load();
-      flash(
-        "Admin account created. Share the credentials securely with the new admin.",
-      );
+      flash(U.adminCreated);
     } catch (x) {
-      setError(x.message || "Could not create admin account.");
+      setError(errMsg(x, U.createAdminFailed));
     } finally {
       setCreatingAdmin(false);
     }
@@ -603,9 +716,9 @@ export default function AdminConsole({ onLogout }) {
     try {
       await api(`/admin/console/staff/${staff.id}/revoke`, { method: "POST" });
       await load();
-      flash(`Admin access revoked for ${staff.name}.`);
+      flash(U.adminRevoked.replace("{name}", staff.name));
     } catch (x) {
-      setError(x.message || "Could not revoke this admin.");
+      setError(errMsg(x, U.revokeFailed));
     }
   };
   const deleteAdmin = async (staff) => {
@@ -617,9 +730,9 @@ export default function AdminConsole({ onLogout }) {
     try {
       await api(`/admin/console/staff/${staff.id}`, { method: "DELETE" });
       await load();
-      flash(`Admin account deleted: ${staff.name}.`);
+      flash(U.adminDeleted.replace("{name}", staff.name));
     } catch (x) {
-      setError(x.message || "Could not delete this admin.");
+      setError(errMsg(x, U.deleteFailed));
     }
   };
   const syncEvaluationEdits = (report) => {
@@ -677,7 +790,7 @@ export default function AdminConsole({ onLogout }) {
       syncEvaluationEdits(merged);
       await load();
     } catch (x) {
-      setEvaluationError(x.message || "Could not run the AI evaluation.");
+      setEvaluationError(errMsg(x, U.evaluationFailed));
     } finally {
       setEvaluationBusy(false);
     }
@@ -730,10 +843,10 @@ export default function AdminConsole({ onLogout }) {
       const currentReport = queue.items.find((item) => item.id === report.id) || merged;
       setSelectedReport(currentReport);
       syncEvaluationEdits(currentReport);
-      flash("Mark saved. Approve the revised academic result to publish it; previous credentials are withdrawn when marks change.");
+      flash(U.markSaved);
       await load();
     } catch (x) {
-      setEvaluationError(x.message || "Could not save this evaluation.");
+      setEvaluationError(errMsg(x, U.evaluationSaveFailed));
     } finally {
       setEvaluationBusy(false);
     }
@@ -756,7 +869,7 @@ export default function AdminConsole({ onLogout }) {
         reason: detail.honesty?.reason || "",
       });
     } catch (x) {
-      setError(x.message || "Could not load attempt details.");
+      setError(errMsg(x, U.attemptLoadFailed));
     } finally {
       setIntegrityLoading(false);
     }
@@ -790,7 +903,7 @@ export default function AdminConsole({ onLogout }) {
       const list = await api("/admin/integrity/attempts");
       setData((prev) => ({ ...prev, integrity: list }));
     } catch (x) {
-      setHonestyError(x.message || "Could not save the honesty score.");
+      setHonestyError(errMsg(x, U.honestySaveFailed));
     } finally {
       setHonestyBusy(false);
     }
@@ -868,27 +981,27 @@ export default function AdminConsole({ onLogout }) {
         ? (action.decision === "overturned"
             ? (actionResult?.publication?.ready
                 ? (actionResult?.passport_id
-                    ? "Appeal overturned. The assessment was republished and a new Skill Passport was issued."
-                    : "Appeal overturned. The assessment was republished.")
-                : "Appeal overturned. The academic decision is restored; publication still needs honesty and evaluation approval.")
+                    ? U.appealOverturnedPassport
+                    : U.appealOverturnedRepublished)
+                : U.appealOverturnedRestored)
             : action.decision === "upheld"
-              ? "Appeal upheld. The original assessment decision stands."
-              : "More information requested. The candidate can add details and the appeal returns to the queue.")
+              ? U.appealUpheld
+              : U.appealMoreInfo)
           + (actionResult?.single_admin_override
-              ? " Single-admin override recorded in the audit trail."
+              ? " " + U.singleAdminOverride
               : "")
         : "";
       flash(
         appealMessage ||
         (actionResult?.passport_id
-          ? "Result approved. The learning path is now verified and a Skill Passport was created automatically."
+          ? U.resultApprovedPassport
           : actionResult?.learning_path_updated
-            ? "Result approved. The candidate learning path has been updated."
-             : actionResult?.publication?.stage === "honesty_review" ? "Academic marks approved. Learning and the passport remain locked until honesty approval." : "Decision saved and recorded in the audit trail."),
+            ? U.resultApprovedLearning
+             : actionResult?.publication?.stage === "honesty_review" ? U.academicApproved : U.decisionSaved),
       );
       await load();
     } catch (x) {
-      setError(x.message || "Action failed.");
+      setError(errMsg(x, U.actionFailed));
     } finally {
       setSaving(false);
     }
@@ -950,7 +1063,7 @@ export default function AdminConsole({ onLogout }) {
       );
       await load();
     } catch (x) {
-      setError(x.message || "Could not save question.");
+      setError(errMsg(x, U.questionSaveFailed));
     } finally {
       setQuestionSaving(false);
     }
@@ -969,7 +1082,7 @@ export default function AdminConsole({ onLogout }) {
         await api("/admin/questions/import/preview", { method: "POST", form }),
       );
     } catch (x) {
-      setError(x.message || "Could not preview this file.");
+      setError(errMsg(x, U.previewFailed));
     } finally {
       setImportBusy(false);
     }
@@ -1004,7 +1117,7 @@ export default function AdminConsole({ onLogout }) {
       );
       await load();
     } catch (x) {
-      setError(x.message || "Import could not be completed.");
+      setError(errMsg(x, U.importFailed));
     } finally {
       setImportBusy(false);
     }
@@ -1025,10 +1138,10 @@ export default function AdminConsole({ onLogout }) {
       });
       setCategoryDraft("");
       setScrapeCategory(created.id);
-      flash("Category created: " + created.name);
+      flash(U.categoryCreated.replace("{name}", created.name));
       await load();
     } catch (x) {
-      setError(x.message || "Could not create category.");
+      setError(errMsg(x, U.categoryFailed));
     } finally {
       setCategoryBusy(false);
     }
@@ -1060,7 +1173,7 @@ export default function AdminConsole({ onLogout }) {
       );
       await load();
     } catch (x) {
-      setError(x.message || "Scraping failed.");
+      setError(errMsg(x, U.scrapeFailed));
     } finally {
       setScrapeBusy(false);
     }
@@ -1076,7 +1189,7 @@ export default function AdminConsole({ onLogout }) {
   const commitStaging = async () => {
     const ids = Object.keys(stagingSelected).filter((k) => stagingSelected[k]);
     if (!ids.length) {
-      flash("Select at least one staged question to import.");
+      flash(U.selectStaged);
       return;
     }
     setStagingBusy(true);
@@ -1098,7 +1211,7 @@ export default function AdminConsole({ onLogout }) {
       );
       await load();
     } catch (x) {
-      setError(x.message || "Could not import selected questions.");
+      setError(errMsg(x, U.stagingImportFailed));
     } finally {
       setStagingBusy(false);
     }
@@ -1109,10 +1222,10 @@ export default function AdminConsole({ onLogout }) {
     try {
       await api("/admin/questions/staging", { method: "DELETE" });
       setStagingSelected({});
-      flash("Staging table cleared.");
+      flash(U.stagingCleared);
       await load();
     } catch (x) {
-      setError(x.message || "Could not clear staging.");
+      setError(errMsg(x, U.stagingClearFailed));
     } finally {
       setStagingBusy(false);
     }
@@ -1130,7 +1243,7 @@ export default function AdminConsole({ onLogout }) {
       });
       await load();
     } catch (x) {
-      setError(x.message || "Could not remove that staged question.");
+      setError(errMsg(x, U.stagingRemoveFailed));
     } finally {
       setStagingBusy(false);
     }
@@ -1155,7 +1268,7 @@ export default function AdminConsole({ onLogout }) {
           `<article class="question"><h3>Question ${esc(q.number)} · ${esc(q.topic)} · ${esc(q.type)}</h3><p class="prompt">${esc(q.question)}</p>${q.options?.length ? `<ol>${q.options.map((o) => `<li>${esc(o)}</li>`).join("")}</ol>` : ""}<div class="answer"><b>Candidate response</b><pre>${esc(q.selected_option ?? q.candidate_answer ?? "Not captured in this attempt")}</pre></div><div class="meta">Automated result: ${q.automated_correct === true ? "Correct" : q.automated_correct === false ? "Incorrect" : "Not available"} · Difficulty: ${esc(q.difficulty)} · Response time: ${esc(q.time_seconds)} sec</div>${q.evaluation ? `<div class="meta"><b>AI-assisted draft (${esc(q.evaluation.status)}):</b> ${esc(q.evaluation.ai_marks)}/${esc(q.evaluation.max_marks)} partial marks · ${esc(q.evaluation.rationale)}</div>` : ""}</article>`,
       )
       .join("");
-    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Assessment evaluation report</title><style>body{font:14px/1.55 Arial,sans-serif;color:#18232b;margin:34px}h1{font-size:26px;margin:0}h2{margin-top:28px} .sub{color:#61717b}.summary{display:flex;gap:16px;margin:22px 0}.metric{padding:14px;border:1px solid #dce4e8;border-radius:10px;min-width:120px}.metric b{display:block;font-size:24px}.question{border:1px solid #dce4e8;border-radius:10px;padding:16px;margin:14px 0;break-inside:avoid}.prompt{font-weight:600}.answer{background:#f4f7f8;padding:12px;border-radius:8px}.answer pre{white-space:pre-wrap;font:13px/1.5 monospace;margin:8px 0}.meta{font-size:12px;color:#61717b;margin-top:10px}.notice{background:#fff8e8;border-left:4px solid #d59a35;padding:12px;margin:18px 0} @media print{body{margin:15mm}.question{break-inside:avoid}}</style></head><body><h1>TalentForge · Assessment evaluation report</h1><p class="sub">Candidate: ${esc(report.candidate_name)} · ${esc(report.email)}<br>Attempt: ${esc(report.id)} · Type: ${esc(report.kind)} · Completed: ${esc(stamp(report.finished))}</p><div class="summary"><div class="metric"><b>${esc(report.result?.overall ?? "—")}/100</b>Overall score</div><div class="metric"><b>${esc(report.result?.level ?? "—")}</b>Estimated level</div><div class="metric"><b>${esc(report.result?.trust ?? "—")}</b>Integrity signal</div></div><div class="notice"><b>Evaluation method:</b> ${esc(report.evaluation_method || "Automated grading details unavailable.")} The score is a support signal, not a final hiring decision. Manual review is required.</div><h2>Topic breakdown</h2><ul>${Object.entries(
+    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Assessment evaluation report</title><style>body{font:14px/1.55 Arial,sans-serif;color:#18232b;margin:34px}h1{font-size:26px;margin:0}h2{margin-top:28px} .sub{color:#61717b}.summary{display:flex;gap:16px;margin:22px 0}.metric{padding:14px;border:1px solid #dce4e8;border-radius:10px;min-width:120px}.metric b{display:block;font-size:24px}.question{border:1px solid #dce4e8;border-radius:10px;padding:16px;margin:14px 0;break-inside:avoid}.prompt{font-weight:600}.answer{background:#f4f7f8;padding:12px;border-radius:8px}.answer pre{white-space:pre-wrap;font:13px/1.5 monospace;margin:8px 0}.meta{font-size:12px;color:#61717b;margin-top:10px}.notice{background:#fff8e8;border-left:4px solid #d59a35;padding:12px;margin:18px 0} @media print{body{margin:15mm}.question{break-inside:avoid}}</style></head><body><h1>${BRAND.name} · Assessment evaluation report</h1><p class="sub">Candidate: ${esc(report.candidate_name)} · ${esc(report.email)}<br>Attempt: ${esc(report.id)} · Type: ${esc(report.kind)} · Completed: ${esc(stamp(report.finished))}</p><div class="summary"><div class="metric"><b>${esc(report.result?.overall ?? "—")}/100</b>Overall score</div><div class="metric"><b>${esc(report.result?.level ?? "—")}</b>Estimated level</div><div class="metric"><b>${esc(report.result?.trust ?? "—")}</b>Integrity signal</div></div><div class="notice"><b>Evaluation method:</b> ${esc(report.evaluation_method || "Automated grading details unavailable.")} The score is a support signal, not a final hiring decision. Manual review is required.</div><h2>Topic breakdown</h2><ul>${Object.entries(
       report.result?.topics || {},
     )
       .map(
@@ -1164,7 +1277,7 @@ export default function AdminConsole({ onLogout }) {
       )
       .join(
         "",
-      )}</ul><h2>Question-by-question evidence</h2>${questions || "<p>No question-level evidence is available for this attempt.</p>"}<p class="sub">Generated by TalentForge admin review. Save or print this page as PDF using your browser's print dialog.</p><script>window.onload=()=>setTimeout(()=>window.print(),300)</script></body></html>`;
+      )}</ul><h2>Question-by-question evidence</h2>${questions || "<p>No question-level evidence is available for this attempt.</p>"}<p class="sub">Generated by ${BRAND.name} admin review. Save or print this page as PDF using your browser's print dialog.</p><script>window.onload=()=>setTimeout(()=>window.print(),300)</script></body></html>`;
     const win = window.open("", "_blank");
     if (!win) {
       setError("Allow pop-ups to generate the printable PDF report.");
@@ -1185,7 +1298,7 @@ export default function AdminConsole({ onLogout }) {
       const res = await api(`${base}?limit=${ADMIN_PAGE_SIZE}&offset=${Math.max(0, offset)}`);
       setData((current) => ({ ...current, [key]: res }));
     } catch (x) {
-      setError(x.message || "Could not load this page.");
+      setError(errMsg(x, U.pageLoadFailed));
     } finally {
       setBusy(false);
     }
@@ -1199,9 +1312,9 @@ export default function AdminConsole({ onLogout }) {
     const count = (info.items || []).length;
     return (
       <nav className="ad-pager" aria-label={`${key} pages`}>
-        <span aria-live="polite">{total && count ? `${offset + 1}–${offset + count} of ${total}` : `0 of ${total}`}</span>
-        <button type="button" disabled={busy || offset <= 0} onClick={() => loadAdminPage(key, offset - limit)}>Prev</button>
-        <button type="button" disabled={busy || offset + count >= total} onClick={() => loadAdminPage(key, offset + limit)}>Next</button>
+        <span aria-live="polite">{total && count ? `${offset + 1}–${offset + count} ${U.of} ${total}` : `0 ${U.of} ${total}`}</span>
+        <button type="button" disabled={busy || offset <= 0} onClick={() => loadAdminPage(key, offset - limit)}>{U.prev}</button>
+        <button type="button" disabled={busy || offset + count >= total} onClick={() => loadAdminPage(key, offset + limit)}>{U.next}</button>
       </nav>
     );
   };
@@ -1213,7 +1326,7 @@ export default function AdminConsole({ onLogout }) {
           .includes(search.toLowerCase()),
       ),
     );
-  const stamp = (v) => (v ? new Date(Number(v) * 1000).toLocaleString() : "—");
+  const stamp = (v) => F.dateTime(v);
   const eventLabel = (type) => ({
     tab_hidden: "Switched away from exam tab",
     tab_visible: "Returned to exam tab",
@@ -1225,6 +1338,7 @@ export default function AdminConsole({ onLogout }) {
     screen_share_started: "Screen sharing started",
     screen_share_unavailable: "Screen sharing unavailable",
     wrong_share_surface: "Wrong surface shared",
+    screen_surface_unverified: "Shared surface could not be verified (advisory)",
     camera_stopped: "Webcam disconnected",
     copy: "Copy shortcut blocked",
     cut: "Cut shortcut blocked",
@@ -1348,7 +1462,7 @@ export default function AdminConsole({ onLogout }) {
         <tbody>{body}</tbody>
       </table>
       {!body.length && (
-        <div className="ad-empty">{empty || "No records to display."}</div>
+        <div className="ad-empty">{empty || C.common.none}</div>
       )}
     </div>
   );
@@ -1417,10 +1531,10 @@ export default function AdminConsole({ onLogout }) {
     return (
       <main className="ad-app ad-no-role" id="admin-content">
         <section className="ad-modal" role="alert" style={{ margin: "10vh auto" }}>
-          <h2>No staff role assigned</h2>
-          <p>Your account has no admin role or scopes yet. Ask a super admin to assign a staff role, then sign in again.</p>
+          <h2>{U.noRoleTitle}</h2>
+          <p>{U.noRoleBody}</p>
           <div className="ad-modal-actions">
-            <button type="button" onClick={load} disabled={busy}>Check again</button>
+            <button type="button" onClick={load} disabled={busy}>{U.checkAgain}</button>
             <button type="button" className="ad-modal-confirm" onClick={onLogout}>{C.common.signOut}</button>
           </div>
         </section>
@@ -1429,12 +1543,12 @@ export default function AdminConsole({ onLogout }) {
   }
   return (
     <div className="ad-app">
-      <a className="ws-skip-link" href="#admin-content">Skip to content</a>
+      <a className="ws-skip-link" href="#admin-content">{U.skipToContent}</a>
       <aside className="ad-sidebar">
         <div className="ad-brand">
-          <span className="ad-brand-mark">TF</span>
+          <BrandMark className="ad-brand-mark" />
           <span>
-            TalentForge<small>{A.brand}</small>
+            {BRAND.name}<small>{A.brand}</small>
           </span>
         </div>
         <div className="ad-admin-label">
@@ -1512,7 +1626,7 @@ export default function AdminConsole({ onLogout }) {
             <button onClick={load} disabled={busy} title={C.common.refresh} aria-label={C.common.refresh}>
               <WorkspaceIcon name="refresh" size={18} />
             </button>
-            <select className="ws-language" aria-label="Language" value={lang} onChange={(event) => setLang(event.target.value)}><option value="en">English</option><option value="bn">বাংলা</option></select>
+            <select className="ws-language" aria-label={U.language} value={lang} onChange={(event) => setLang(event.target.value)}><option value="en">English</option><option value="bn">বাংলা</option></select>
             <span className="ad-top-avatar">SA</span>
             <button className="ad-signout" onClick={onLogout} type="button">
               <WorkspaceIcon name="logout" size={16} /> {C.common.signOut}
@@ -1520,16 +1634,18 @@ export default function AdminConsole({ onLogout }) {
           </div>
         </header>
         <div className="ad-content" id="admin-content" tabIndex={-1} aria-busy={busy}>
-          {toast && (
-            <div className="ad-toast" role="status">
-              ✓ {toast}
-              <button type="button" aria-label="Dismiss" onClick={() => setToast("")}>×</button>
-            </div>
-          )}
+          <div className="ad-toast-region" role="status" aria-live="polite" aria-atomic="true">
+            {toast && (
+              <div className="ad-toast">
+                ✓ {toast}
+                <button type="button" aria-label={U.dismiss} onClick={() => setToast("")}>×</button>
+              </div>
+            )}
+          </div>
           {error && (
             <div className="ad-error" role="alert">
               {error}
-              <button type="button" aria-label="Dismiss" onClick={() => setError("")}>×</button>
+              <button type="button" aria-label={U.dismiss} onClick={() => setError("")}>×</button>
             </div>
           )}
           <div className="ad-page-heading">
@@ -1617,7 +1733,7 @@ export default function AdminConsole({ onLogout }) {
                       "reviews",
                       "assessments",
                     ],
-                  ].map(([label, n, unit, target]) => (
+                  ].map(([label, n, _unit, target]) => (
                     <button key={target + label}
                       className="ad-queue-row"
                       onClick={() => section(target)}
@@ -1626,7 +1742,7 @@ export default function AdminConsole({ onLogout }) {
                       <span>
                         <b>{label}</b>
                         <small>
-                          {n || 0} {unit} pending review
+                          {U.pendingReview.replace("{n}", n || 0)}
                         </small>
                       </span>
                       <strong>{n || 0}</strong>
@@ -1637,8 +1753,8 @@ export default function AdminConsole({ onLogout }) {
                 <div className="ad-panel">
                   <div className="ad-panel-head">
                     <div>
-                      <h2>Platform readiness</h2>
-                      <p>Connected service status</p>
+                      <h2>{U.readinessTitle}</h2>
+                      <p>{U.readinessSub}</p>
                     </div>
                   </div>
                   <div className="ad-health-row">
@@ -1697,14 +1813,14 @@ export default function AdminConsole({ onLogout }) {
             <section className="ad-panel">
               <div className="ad-panel-head">
                 <div>
-                  <h2>Accounts directory</h2>
+                  <h2>{U.accountsTitle}</h2>
                   <p>Search users and manage account availability.</p>
                 </div>
                 <span className="ad-count">{rows("users").length} records</span>
               </div>
               <div className="ad-toolbar">
                 <input
-                  placeholder="Search name or email…"
+                  placeholder={U.searchNameEmail}
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                 />
@@ -1766,7 +1882,7 @@ export default function AdminConsole({ onLogout }) {
                     </td>
                   </tr>
                 )),
-                "No accounts match your search.",
+                U.noAccounts,
               )}
             </section>
           )}
@@ -1775,7 +1891,7 @@ export default function AdminConsole({ onLogout }) {
             <section className="ad-panel">
               <div className="ad-panel-head">
                 <div>
-                  <h2>Privileged staff access</h2>
+                  <h2>{U.staffTitle}</h2>
                   <p>
                     Admin accounts are provisioned internally. Assign each staff
                     account only the scope required for their duties.
@@ -1903,10 +2019,10 @@ export default function AdminConsole({ onLogout }) {
                               method: "PUT",
                               body: { admin_role: e.target.value },
                             });
-                            flash("Admin role updated.");
+                            flash(U.roleUpdated);
                             await load();
                           } catch (x) {
-                            setError(x.message);
+                            setError(errMsg(x, U.actionFailed));
                           }
                         }}
                       >
@@ -1952,7 +2068,7 @@ export default function AdminConsole({ onLogout }) {
                     </td>
                   </tr>
                 )),
-                "No internally provisioned admin staff accounts found.",
+                U.noStaff,
               )}
             </section>
           )}
@@ -1960,7 +2076,7 @@ export default function AdminConsole({ onLogout }) {
             <section className="ad-panel">
               <div className="ad-panel-head">
                 <div>
-                  <h2>Organisation verification queue</h2>
+                  <h2>{U.verificationTitle}</h2>
                   <p>Review legal identity details and evidence notes.</p>
                 </div>
                 <span className="ad-count">
@@ -1969,7 +2085,7 @@ export default function AdminConsole({ onLogout }) {
               </div>
               <div className="ad-toolbar">
                 <input
-                  placeholder="Search company or legal name…"
+                  placeholder={U.searchCompany}
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                 />
@@ -1984,6 +2100,7 @@ export default function AdminConsole({ onLogout }) {
                   <option value="rejected">Rejected</option>
                 </select>
               </div>
+              {adminPager("companies")}
               {table(
                 [
                   "Organisation",
@@ -2049,7 +2166,7 @@ export default function AdminConsole({ onLogout }) {
                     </td>
                   </tr>
                 )),
-                "No verification requests found.",
+                U.noVerifications,
               )}
             </section>
           )}
@@ -2057,7 +2174,7 @@ export default function AdminConsole({ onLogout }) {
             <section className="ad-panel">
               <div className="ad-panel-head">
                 <div>
-                  <h2>Job moderation</h2>
+                  <h2>{U.jobsTitle}</h2>
                   <p>
                     Approve compliant listings or return them with a clear
                     reason.
@@ -2067,11 +2184,12 @@ export default function AdminConsole({ onLogout }) {
               </div>
               <div className="ad-toolbar">
                 <input
-                  placeholder="Search job title or company…"
+                  placeholder={U.searchJob}
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                 />
               </div>
+              {adminPager("jobs")}
               {table(
                 [
                   "Job / company",
@@ -2134,7 +2252,7 @@ export default function AdminConsole({ onLogout }) {
                     </td>
                   </tr>
                 )),
-                "No jobs are awaiting moderation.",
+                U.noJobs,
               )}
             </section>
           )}
@@ -2143,7 +2261,7 @@ export default function AdminConsole({ onLogout }) {
             <section className="ad-panel">
               <div className="ad-panel-head">
                 <div>
-                  <h2>Assessment review</h2>
+                  <h2>{U.assessmentsTitle}</h2>
                   <p>
                     Review the automated score alongside every question and the
                     candidate's submitted response before recording a human
@@ -2167,7 +2285,7 @@ export default function AdminConsole({ onLogout }) {
               </div>
               <div className="ad-toolbar">
                 <input
-                  placeholder="Search candidate or email…"
+                  placeholder={U.searchCandidate}
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                 />
@@ -2241,17 +2359,18 @@ export default function AdminConsole({ onLogout }) {
                     </td>
                   </tr>
                 )),
-                "No completed assessments in the review list.",
+                U.noAssessments,
               )}
               <div className="ad-panel-head ad-subhead">
                 <div>
-                  <h2>Company assessment requests</h2>
+                  <h2>{U.companyRequestsTitle}</h2>
                   <p>
                     Company-authored phase-two requests require platform
                     approval.
                   </p>
                 </div>
               </div>
+              {adminPager("phaseTwo")}
               {table(
                 ["Request", "Company / candidate", "Status", "Review"],
                 rows("phaseTwo").map((x) => (
@@ -2298,7 +2417,7 @@ export default function AdminConsole({ onLogout }) {
                     </td>
                   </tr>
                 )),
-                "No company assessment requests.",
+                U.noCompanyRequests,
               )}
             </section>
           )}
@@ -2306,7 +2425,7 @@ export default function AdminConsole({ onLogout }) {
             <section className="ad-panel">
               <div className="ad-panel-head">
                 <div>
-                  <h2>Exam integrity monitoring</h2>
+                  <h2>{U.integrityTitle}</h2>
                   <p>
                     All recorded attempts, including active attempts. Open a row
                     to inspect event evidence and the explainable trust
@@ -2319,7 +2438,7 @@ export default function AdminConsole({ onLogout }) {
               </div>
               <div className="ad-toolbar">
                 <input
-                  placeholder="Search candidate, email or attempt ID…"
+                  placeholder={U.searchAttempt}
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                 />
@@ -2413,7 +2532,7 @@ export default function AdminConsole({ onLogout }) {
                       </td>
                     </tr>
                   )),
-                "No exam attempts match these filters.",
+                U.noAttempts,
               )}
             </section>
           )}
@@ -2421,7 +2540,7 @@ export default function AdminConsole({ onLogout }) {
             <section className="ad-panel">
               <div className="ad-panel-head">
                 <div>
-                  <h2>Candidate appeals</h2>
+                  <h2>{U.appealsTitle}</h2>
                   <p>
                     Appeals should be reviewed independently where staffing
                     permits.
@@ -2495,7 +2614,7 @@ export default function AdminConsole({ onLogout }) {
                     </td>
                   </tr>
                 )),
-                "No candidate appeals have been submitted.",
+                U.noAppeals,
               )}
             </section>
           )}
@@ -2530,7 +2649,7 @@ export default function AdminConsole({ onLogout }) {
                       <div className="ad-eyebrow">
                         ASSESSMENT CONTENT · GOVERNANCE
                       </div>
-                      <h2>Build a stronger question bank.</h2>
+                      <h2>{U.questionsHero}</h2>
                       <p>
                         Organise questions across built-in and custom skill
                         domains. New topics are created automatically when
@@ -2549,7 +2668,7 @@ export default function AdminConsole({ onLogout }) {
                   <div className="ad-category-manager">
                     <div>
                       <span className="ad-eyebrow">Dynamic topic library</span>
-                      <h3>Manage question categories</h3>
+                      <h3>{U.manageCategories}</h3>
                       <p>
                         Use existing topics or create a new one. Unknown source
                         topics are added automatically during preview and
@@ -2651,7 +2770,7 @@ export default function AdminConsole({ onLogout }) {
                           );
                           await load();
                         } catch (x) {
-                          setError(x.message || "Graph index update failed.");
+                          setError(errMsg(x, U.graphFailed));
                         }
                       }}
                     >
@@ -2704,7 +2823,7 @@ export default function AdminConsole({ onLogout }) {
                   </div>
                   <div className="ad-question-section-head">
                     <div>
-                      <h3>Explore by category</h3>
+                      <h3>{U.exploreCategory}</h3>
                       <p>Select a domain to view its question inventory.</p>
                     </div>
                     <button
@@ -2766,7 +2885,7 @@ export default function AdminConsole({ onLogout }) {
                         <input
                           value={questionQuery}
                           onChange={(e) => setQuestionQuery(e.target.value)}
-                          placeholder="Search question, subcategory or ID…"
+                          placeholder={U.searchQuestion}
                         />
                       </label>
                       <select
@@ -2854,7 +2973,7 @@ export default function AdminConsole({ onLogout }) {
                     <div>
                       <span className="ad-q-upload-icon">⇧</span>
                       <div>
-                        <h3>Import questions in bulk</h3>
+                        <h3>{U.importBulk}</h3>
                         <p>
                           Upload CSV, JSON or text-based PDF. Preview and
                           validate records before saving them to the database.
@@ -2911,7 +3030,7 @@ export default function AdminConsole({ onLogout }) {
                               <div key={item.index}>
                                 <b>Row {Number(item.index) + 1}</b>{" "}
                                 <small>{String(importResult.submitted?.[item.index]?.question_text || "").slice(0, 90)}</small>
-                                <small className="err">{(item.errors || []).map((e) => (typeof e === "string" ? e : e?.message || JSON.stringify(e))).join("; ")}</small>
+                                <small className="err">{(item.errors || []).map((e) => (typeof e === "string" || e?.message || e?.code ? errText(e) : JSON.stringify(e))).join("; ")}</small>
                               </div>
                             ))}
                           </div>
@@ -2990,7 +3109,7 @@ export default function AdminConsole({ onLogout }) {
                     <div>
                       <span className="ad-q-upload-icon">⌖</span>
                       <div>
-                        <h3>Scrape questions from a URL</h3>
+                        <h3>{U.scrapeTitle}</h3>
                         <p>
                           Paste a public page URL (JSON-LD Quiz/FAQ, or a
                           numbered MCQ list). Questions are extracted,
@@ -3270,7 +3389,7 @@ export default function AdminConsole({ onLogout }) {
               <div className="ad-panel">
                 <div className="ad-panel-head">
                   <div>
-                    <h2>AI provider</h2>
+                    <h2>{U.aiProvider}</h2>
                     <p>Current extraction provider configuration</p>
                   </div>
                   {pill(data.ai?.status || "unknown")}
@@ -3338,7 +3457,7 @@ export default function AdminConsole({ onLogout }) {
                 )}
               </div>
               <div className="ad-panel">
-                <h2>Operations notes</h2>
+                <h2>{U.opsNotes}</h2>
                 <p>
                   {data.ai?.note || "AI operations telemetry is not connected."}
                 </p>
@@ -3355,7 +3474,7 @@ export default function AdminConsole({ onLogout }) {
               <div className="ad-billing-hero">
                 <div>
                   <span className="ad-eyebrow">Finance operations</span>
-                  <h2>Billing & payments</h2>
+                  <h2>{U.billingTitle}</h2>
                   <p>
                     Manage plans, review payment records, refunds and retake
                     credits.
@@ -3401,9 +3520,7 @@ export default function AdminConsole({ onLogout }) {
                   <small>Gross confirmed payments</small>
                   <strong>
                     ৳
-                    {(
-                      (data.billing?.summary?.gross_paid_minor || 0) / 100
-                    ).toLocaleString("en-BD", {
+                    {F.number((data.billing?.summary?.gross_paid_minor || 0) / 100, {
                       minimumFractionDigits: 2,
                       maximumFractionDigits: 2,
                     })}
@@ -3427,7 +3544,7 @@ export default function AdminConsole({ onLogout }) {
               <div className="ad-panel">
                 <div className="ad-panel-head">
                   <div>
-                    <h3>Pricing plans</h3>
+                    <h3>{U.pricingPlans}</h3>
                     <p>
                       New plans are saved inactive. Configure final pricing
                       before launch.
@@ -3457,7 +3574,7 @@ export default function AdminConsole({ onLogout }) {
                           </td>
                           <td>
                             ৳
-                            {(p.amount_minor / 100).toLocaleString("en-BD", {
+                            {F.number(p.amount_minor / 100, {
                               minimumFractionDigits: 2,
                             })}
                           </td>
@@ -3480,7 +3597,7 @@ export default function AdminConsole({ onLogout }) {
                 <div className="ad-panel">
                   <div className="ad-panel-head">
                     <div>
-                      <h3>Recent invoices</h3>
+                      <h3>{U.recentInvoices}</h3>
                       <p>Only verified successful payments count as paid.</p>
                     </div>
                     <span className="ad-count">
@@ -3519,7 +3636,7 @@ export default function AdminConsole({ onLogout }) {
                 <div className="ad-panel">
                   <div className="ad-panel-head">
                     <div>
-                      <h3>Refund queue</h3>
+                      <h3>{U.refundQueue}</h3>
                       <p>Approval is not a completed refund.</p>
                     </div>
                     <span className="ad-count">
@@ -3557,7 +3674,7 @@ export default function AdminConsole({ onLogout }) {
               <div className="ad-panel">
                 <div className="ad-panel-head">
                   <div>
-                    <h3>Retake credit ledger</h3>
+                    <h3>{U.creditLedger}</h3>
                     <p>
                       Append-only entries; balance changes are traceable to an
                       actor and reason.
@@ -3590,7 +3707,7 @@ export default function AdminConsole({ onLogout }) {
                             <td>{x.entry_type}</td>
                             <td>{x.reason}</td>
                             <td>
-                              {new Date(x.created * 1000).toLocaleDateString()}
+                              {F.date(x.created)}
                             </td>
                           </tr>
                         ))}
@@ -3612,7 +3729,7 @@ export default function AdminConsole({ onLogout }) {
                   <span className="ad-eyebrow">
                     LEARNING QUALITY & RETAKE GOVERNANCE
                   </span>
-                  <h2>Build a learning system candidates can trust.</h2>
+                  <h2>{U.learningHero}</h2>
                   <p>
                     Verify every resource, understand real learning progress and
                     keep retake entitlements transparent and auditable.
@@ -3646,7 +3763,7 @@ export default function AdminConsole({ onLogout }) {
               <div className="ad-panel">
                 <div className="ad-panel-head">
                   <div>
-                    <h3>Resource governance</h3>
+                    <h3>{U.resourceGovernance}</h3>
                     <p>
                       New resources remain hidden from candidates until a human
                       verifies them.
@@ -3678,10 +3795,10 @@ export default function AdminConsole({ onLogout }) {
                           },
                         });
                         f.reset();
-                        flash("Resource added to the pending review queue.");
+                        flash(U.resourceAdded);
                         await load();
                       } catch (x) {
-                        setError(x.message || "Could not add resource.");
+                        setError(errMsg(x, U.resourceFailed));
                       }
                     }}
                   >
@@ -3842,7 +3959,7 @@ export default function AdminConsole({ onLogout }) {
               <div className="ad-panel">
                 <div className="ad-panel-head">
                   <div>
-                    <h3>Retake policy</h3>
+                    <h3>{U.retakePolicy}</h3>
                     <p>
                       Configurable limits are applied by the backend when an
                       attempt is created.
@@ -3868,10 +3985,10 @@ export default function AdminConsole({ onLogout }) {
                             ),
                           },
                         });
-                        flash("Retake policy updated.");
+                        flash(U.policyUpdated);
                         await load();
                       } catch (x) {
-                        setError(x.message || "Could not update policy.");
+                        setError(errMsg(x, U.policyFailed));
                       }
                     }}
                   >
@@ -3919,7 +4036,7 @@ export default function AdminConsole({ onLogout }) {
                 <div className="ad-panel">
                   <div className="ad-panel-head">
                     <div>
-                      <h3>Candidate learning progress</h3>
+                      <h3>{U.learningProgress}</h3>
                       <p>Progress events from the verified catalogue.</p>
                     </div>
                   </div>
@@ -3959,7 +4076,7 @@ export default function AdminConsole({ onLogout }) {
                 <div className="ad-panel">
                   <div className="ad-panel-head">
                     <div>
-                      <h3>Credit consumption & adjustments</h3>
+                      <h3>{U.creditConsumption}</h3>
                       <p>
                         Grant credits only with a clear operational reason. All
                         entries remain traceable.
@@ -3983,10 +4100,10 @@ export default function AdminConsole({ onLogout }) {
                             },
                           });
                           f.reset();
-                          flash("Retake credits granted and logged.");
+                          flash(U.creditsGranted);
                           await load();
                         } catch (x) {
-                          setError(x.message || "Could not grant credits.");
+                          setError(errMsg(x, U.creditsFailed));
                         }
                       }}
                     >
@@ -4064,7 +4181,7 @@ export default function AdminConsole({ onLogout }) {
           {page === "privacy" && (
             <section className="ad-two-col">
               <div className="ad-panel">
-                <h2>Privacy & data rights</h2>
+                <h2>{U.privacyTitle}</h2>
                 <p>
                   Available candidate rights capabilities and consent coverage.
                 </p>
@@ -4108,7 +4225,7 @@ export default function AdminConsole({ onLogout }) {
                 </div>
               </div>
               <div className="ad-panel">
-                <h2>Implementation notes</h2>
+                <h2>{U.implementationNotes}</h2>
                 <p>{data.privacy?.note || "Privacy controls not available."}</p>
                 <div className="ad-info-banner">
                   Admin access to sensitive candidate evidence must remain
@@ -4122,7 +4239,7 @@ export default function AdminConsole({ onLogout }) {
             <section className="ad-panel">
               <div className="ad-panel-head">
                 <div>
-                  <h2>Fairness & quality signals</h2>
+                  <h2>{U.qualityTitle}</h2>
                   <p>
                     Descriptive operational metrics; not candidate ranking or
                     protected-trait profiling.
@@ -4175,18 +4292,19 @@ export default function AdminConsole({ onLogout }) {
             <section className="ad-panel">
               <div className="ad-panel-head">
                 <div>
-                  <h2>Audit event history</h2>
+                  <h2>{U.auditTitle}</h2>
                   <p>Recent account, moderation and review events.</p>
                 </div>
                 <span className="ad-count">{rows("audit").length} events</span>
               </div>
               <div className="ad-toolbar">
                 <input
-                  placeholder="Filter by action…"
+                  placeholder={U.filterAction}
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                 />
               </div>
+              {adminPager("audit")}
               {table(
                 ["Time", "Actor", "Action", "Target"],
                 filtered(rows("audit"), [
@@ -4194,6 +4312,7 @@ export default function AdminConsole({ onLogout }) {
                   "target",
                   "actor_name",
                   "actor_email",
+                  "request_id",
                 ]).map((x) => (
                   <tr key={x.id || `${x.ts}-${x.action}-${x.target}`}>
                     <td>{stamp(x.ts)}</td>
@@ -4204,25 +4323,30 @@ export default function AdminConsole({ onLogout }) {
                     <td>
                       <code>{x.action}</code>
                     </td>
-                    <td className="ad-audit-target">{x.target}</td>
+                    <td className="ad-audit-target">
+                      {x.target}
+                      {(x.ip || x.request_id) && (
+                        <small>
+                          {[x.ip && `IP ${x.ip}`, x.request_id && `Request ${x.request_id}`].filter(Boolean).join(" · ")}
+                        </small>
+                      )}
+                    </td>
                   </tr>
                 )),
-                "No audit events found.",
+                U.noAudit,
               )}
             </section>
           )}
           {page === "identity" && (
-            <IdentityReviewQueue A={{ ...A, loading: C.common.loading }} onFlash={flash} onError={setError} />
+            <IdentityReviewQueue A={{ ...A, loading: C.common.loading, yes: C.common.yes, no: C.common.no }} onFlash={flash} onError={setError} />
           )}
           {page === "security" && (
             <SecurityPanel S={A.security} email={adminEmail} />
           )}
-          {busy && <div className="ad-loading">Syncing platform data…</div>}
+          {busy && <div className="ad-loading">{U.syncing}</div>}
           <footer className="ad-footer">
-            <span>TalentForge Global · Admin Console</span>
-            <span>
-              Least privilege · Human review · Evidence-led operations
-            </span>
+            <span>{BRAND.name} Global · {A.label}</span>
+            <span>{U.footerPrinciples}</span>
           </footer>
         </div>
       </main>
@@ -4233,32 +4357,34 @@ export default function AdminConsole({ onLogout }) {
         />
       )}
       {questionModal && (
-        <div
-          className="ad-modal-backdrop"
-          onClick={() => !questionSaving && setQuestionModal(false)}
+        <AdminDialog
+          labelledBy="ad-question-dialog-title"
+          focusFirstField
+          snapshot={JSON.stringify(questionDraft)}
+          resetKey={questionEditing}
+          busy={questionSaving}
+          onClose={() => setQuestionModal(false)}
         >
+          {(requestClose) => (
           <form
             className="ad-question-modal"
             onSubmit={saveQuestion}
-            onClick={(e) => e.stopPropagation()}
           >
             <header>
               <div>
-                <div className="ad-eyebrow">Question authoring</div>
-                <h2>
-                  {questionEditing ? "Edit question" : "Create a question"}
+                <div className="ad-eyebrow">{U.questionEyebrow}</div>
+                <h2 id="ad-question-dialog-title">
+                  {questionEditing ? U.editQuestion : U.createQuestion}
                 </h2>
-                <p>
-                  Define the question, answer key and fair assessment timing.
-                </p>
+                <p>{U.questionIntro}</p>
               </div>
-              <button type="button" aria-label="Close" onClick={() => setQuestionModal(false)}>
+              <button type="button" aria-label={C.common.close} onClick={requestClose} disabled={questionSaving}>
                 ×
               </button>
             </header>
             <div className="ad-q-form-grid">
               <label>
-                Category
+                {U.category}
                 <select
                   required
                   value={questionDraft.category_id}
@@ -4275,7 +4401,7 @@ export default function AdminConsole({ onLogout }) {
                 </select>
               </label>
               <label>
-                Subcategory
+                {U.subcategory}
                 <input
                   required
                   value={questionDraft.subcategory}
@@ -4285,11 +4411,11 @@ export default function AdminConsole({ onLogout }) {
                       subcategory: e.target.value,
                     }))
                   }
-                  placeholder="e.g. Joins"
+                  placeholder={U.subcategoryPh}
                 />
               </label>
               <label>
-                Question type
+                {U.questionType}
                 <select
                   value={questionDraft.question_type}
                   onChange={(e) =>
@@ -4314,7 +4440,7 @@ export default function AdminConsole({ onLogout }) {
                 </select>
               </label>
               <label>
-                Difficulty
+                {U.difficulty}
                 <select
                   value={questionDraft.difficulty_level}
                   onChange={(e) =>
@@ -4330,7 +4456,7 @@ export default function AdminConsole({ onLogout }) {
                 </select>
               </label>
               <label className="ad-q-full">
-                Question text
+                {U.questionText}
                 <textarea
                   required
                   rows="4"
@@ -4341,12 +4467,12 @@ export default function AdminConsole({ onLogout }) {
                       question_text: e.target.value,
                     }))
                   }
-                  placeholder="Write a clear, unambiguous question…"
+                  placeholder={U.questionTextPh}
                 />
               </label>
               {questionDraft.question_type === "MCQ" && (
                 <label className="ad-q-full">
-                  Options <small>One option per line</small>
+                  {U.options} <small>{U.optionsHint}</small>
                   <textarea
                     rows="4"
                     value={questionDraft.options}
@@ -4361,7 +4487,7 @@ export default function AdminConsole({ onLogout }) {
                 </label>
               )}
               <label>
-                Correct answer
+                {U.correctAnswer}
                 <input
                   value={questionDraft.correct_answer}
                   onChange={(e) =>
@@ -4370,11 +4496,11 @@ export default function AdminConsole({ onLogout }) {
                       correct_answer: e.target.value,
                     }))
                   }
-                  placeholder="Exact answer or option"
+                  placeholder={U.correctAnswerPh}
                 />
               </label>
               <label>
-                Marks
+                {U.marks}
                 <input
                   type="number"
                   min="1"
@@ -4386,7 +4512,7 @@ export default function AdminConsole({ onLogout }) {
                 />
               </label>
               <label>
-                Time allocation (minutes)
+                {U.timeAllocation}
                 <input
                   type="number"
                   min="0.25"
@@ -4402,21 +4528,21 @@ export default function AdminConsole({ onLogout }) {
                 />
               </label>
               <label>
-                Status
+                {C.common.status}
                 <select
                   value={questionDraft.status}
                   onChange={(e) =>
                     setQuestionDraft((v) => ({ ...v, status: e.target.value }))
                   }
                 >
-                  <option value="draft">Draft</option>
-                  <option value="active">Active</option>
-                  <option value="practice">Practice (learning only)</option>
-                  <option value="archived">Archived</option>
+                  <option value="draft">{U.statusDraft}</option>
+                  <option value="active">{U.statusActive}</option>
+                  <option value="practice">{U.statusPractice}</option>
+                  <option value="archived">{U.statusArchived}</option>
                 </select>
               </label>
               <label className="ad-q-full">
-                Explanation
+                {U.explanation}
                 <textarea
                   rows="2"
                   value={questionDraft.explanation}
@@ -4429,7 +4555,7 @@ export default function AdminConsole({ onLogout }) {
                 />
               </label>
               <label className="ad-q-full">
-                Reference answer
+                {U.referenceAnswer}
                 <textarea
                   rows="2"
                   value={questionDraft.reference_answer}
@@ -4441,13 +4567,13 @@ export default function AdminConsole({ onLogout }) {
                   }
                   placeholder={
                     questionDraft.question_type === "SQL"
-                      ? "Canonical SQL query used for automatic grading against hidden datasets."
-                      : "Expected answer, reference implementation or guidance for human review."
+                      ? U.referenceSqlPh
+                      : U.referencePh
                   }
                 />
               </label>
               <label className="ad-q-full">
-                Grading rubric
+                {U.gradingRubric}
                 <textarea
                   rows="2"
                   value={questionDraft.grading_rubric}
@@ -4462,64 +4588,68 @@ export default function AdminConsole({ onLogout }) {
             </div>
             <div className="ad-q-system-meta">
               <span>
-                Created by: {questionEditing?.created_by || "Current admin"}
+                {U.createdBy}: {questionEditing?.created_by || U.currentAdmin}
               </span>
               <span>
-                Version:{" "}
+                {U.version}:{" "}
                 {questionEditing
                   ? "v" +
                     questionEditing.version +
                     " → v" +
                     (Number(questionEditing.version) + 1)
-                  : "v1 on save"}
+                  : U.v1OnSave}
               </span>
               <span>
-                Created date:{" "}
+                {U.createdDate}:{" "}
                 {questionEditing
                   ? stamp(questionEditing.created_date)
-                  : "Generated on save"}
+                  : U.generatedOnSave}
               </span>
             </div>
             <footer>
               <button
                 type="button"
-                onClick={() => setQuestionModal(false)}
+                onClick={requestClose}
                 disabled={questionSaving}
               >
-                Cancel
+                {C.common.cancel}
               </button>
-              <button className="ad-q-add-btn" disabled={questionSaving}>
+              <button className="ad-q-add-btn" disabled={questionSaving} aria-busy={questionSaving}>
                 {questionSaving
-                  ? "Saving…"
+                  ? U.saving
                   : questionEditing
-                    ? "Save new version"
-                    : "Create question"}
+                    ? U.saveNewVersion
+                    : U.createQuestionBtn}
               </button>
             </footer>
           </form>
-        </div>
+          )}
+        </AdminDialog>
       )}
       {selectedReport && (
-        <div
-          className="ad-modal-backdrop"
-          onClick={() => setSelectedReport(null)}
+        <AdminDialog
+          labelledBy="ad-report-dialog-title"
+          snapshot={JSON.stringify(reportEvaluations)}
+          resetKey={selectedReport}
+          busy={evaluationBusy}
+          onClose={() => setSelectedReport(null)}
         >
+          {(requestClose) => (
           <section
             className="ad-report-modal"
-            onClick={(e) => e.stopPropagation()}
           >
             <header>
               <div>
                 <div className="ad-eyebrow">
-                  CANDIDATE EVIDENCE · MANUAL REVIEW
+                  {U.reportEyebrow}
                 </div>
-                <h2>Assessment evaluation report</h2>
+                <h2 id="ad-report-dialog-title">{U.reportTitle}</h2>
                 <p>
                   {selectedReport.candidate_name} · {selectedReport.email} ·{" "}
-                  {selectedReport.kind} assessment
+                  {U.kindAssessment.replace("{kind}", selectedReport.kind)}
                 </p>
               </div>
-              <button type="button" aria-label="Close report" onClick={() => setSelectedReport(null)}>
+              <button type="button" aria-label={U.closeReport} onClick={requestClose}>
                 ×
               </button>
             </header>
@@ -4809,16 +4939,21 @@ export default function AdminConsole({ onLogout }) {
               >
                 Print / Save PDF
               </button>
-              <button onClick={() => setSelectedReport(null)}>Close</button>
+              <button type="button" onClick={requestClose}>{C.common.close}</button>
             </footer>
           </section>
-        </div>
+          )}
+        </AdminDialog>
       )}
       {(integrityDetail || integrityLoading) && (
-        <div
-          className="ad-modal-backdrop"
-          onClick={() => setIntegrityDetail(null)}
+        <AdminDialog
+          labelledBy="ad-integrity-dialog-title"
+          snapshot={integrityDetail ? JSON.stringify(honestyDraft) : undefined}
+          resetKey={`${integrityDetail?.id || ""}|${JSON.stringify(integrityDetail?.honesty ?? null)}`}
+          busy={honestyBusy}
+          onClose={() => { setIntegrityDetail(null); setIntegrityLoading(false); }}
         >
+          {(requestClose) => (
           <section
             className="ad-modal"
             style={{
@@ -4826,22 +4961,21 @@ export default function AdminConsole({ onLogout }) {
               maxHeight: "88vh",
               overflowY: "auto",
             }}
-            onClick={(e) => e.stopPropagation()}
           >
             <button
               type="button"
               className="ad-modal-close"
-              aria-label="Close"
-              onClick={() => setIntegrityDetail(null)}
+              aria-label={C.common.close}
+              onClick={requestClose}
             >
               ×
             </button>
             {integrityLoading ? (
-              <p>Loading attempt evidence…</p>
+              <p id="ad-integrity-dialog-title" role="status">{U.loadingEvidence}</p>
             ) : (
               <>
-                <div className="ad-eyebrow">Exam integrity report</div>
-                <h2>{integrityDetail.candidate_name}</h2>
+                <div className="ad-eyebrow">{U.integrityEyebrow}</div>
+                <h2 id="ad-integrity-dialog-title">{integrityDetail.candidate_name}</h2>
                 <p>
                   {integrityDetail.email} · {integrityDetail.kind} ·{" "}
                   {integrityDetail.id}
@@ -5049,7 +5183,7 @@ export default function AdminConsole({ onLogout }) {
                     <b>
                       {integrityDetail.events?.filter((e) =>
                         e.type !== "heartbeat" &&
-                        ["heartbeat_gap", "camera_stopped", "microphone_stopped", "ai_model_unavailable", "network_ip_changed"].includes(e.type),
+                        ["heartbeat_gap", "camera_stopped", "microphone_stopped", "ai_model_unavailable", "screen_surface_unverified", "network_ip_changed"].includes(e.type),
                       ).length || 0}
                     </b>
                   </div>
@@ -5083,7 +5217,7 @@ export default function AdminConsole({ onLogout }) {
                   (integrityDetail.events || []).filter(
                     (e) =>
                       e.type !== "heartbeat" &&
-                      (["heartbeat_gap", "camera_stopped", "microphone_stopped", "ai_model_unavailable", "network_ip_changed"].includes(e.type) ||
+                      (["heartbeat_gap", "camera_stopped", "microphone_stopped", "ai_model_unavailable", "screen_surface_unverified", "network_ip_changed"].includes(e.type) ||
                       ![
                         "tab_hidden",
                         "tab_visible",
@@ -5210,56 +5344,58 @@ export default function AdminConsole({ onLogout }) {
                   </div>
                 </div>
                 <p className="ad-footnote">
-                  Answer records and technical score remain unchanged by
-                  integrity review.
+                  {U.integrityFootnote}
                 </p>
               </>
             )}
           </section>
-        </div>
+          )}
+        </AdminDialog>
       )}
       {action && (
-        <div
-          className="ad-modal-backdrop"
-          onClick={() => !saving && setAction(null)}
+        <AdminDialog
+          labelledBy="ad-action-dialog-title"
+          focusFirstField
+          snapshot={reason.trim()}
+          resetKey={action}
+          busy={saving}
+          onClose={() => setAction(null)}
         >
+          {(requestClose) => (
           <form
             className="ad-modal"
             onSubmit={submitAction}
-            onClick={(e) => e.stopPropagation()}
           >
             <button
               type="button"
               className="ad-modal-close"
-              aria-label="Close"
-              onClick={() => setAction(null)}
+              aria-label={C.common.close}
+              onClick={requestClose}
+              disabled={saving}
             >
               ×
             </button>
-            <div className="ad-eyebrow">Reason-coded admin action</div>
-            <h2>Confirm {action.decision.replaceAll("_", " ")}</h2>
-            <p>
-              This decision will be recorded with your administrator identity
-              and timestamp. Add a clear reason for the audit trail.
-            </p>
+            <div className="ad-eyebrow">{U.actionEyebrow}</div>
+            <h2 id="ad-action-dialog-title">{U.confirmDecision.replace("{decision}", U.decisions[action.decision] || action.decision.replaceAll("_", " "))}</h2>
+            <p>{U.actionIntro}</p>
             <label>
-              Decision reason
+              {U.decisionReason}
               <textarea
                 required
                 minLength={action.kind === "learning-resource" ? 8 : 3}
                 rows="4"
                 value={reason}
                 onChange={(e) => setReason(e.target.value)}
-                placeholder="Explain the evidence reviewed and why this action is appropriate…"
+                placeholder={U.decisionReasonPh}
               />
             </label>
             <div className="ad-modal-actions">
               <button
                 type="button"
-                onClick={() => setAction(null)}
+                onClick={requestClose}
                 disabled={saving}
               >
-                Cancel
+                {C.common.cancel}
               </button>
               <button
                 className="ad-modal-confirm"
@@ -5269,11 +5405,12 @@ export default function AdminConsole({ onLogout }) {
                     (action.kind === "learning-resource" ? 8 : 3)
                 }
               >
-                {saving ? "Saving…" : "Confirm decision"}
+                {saving ? U.saving : U.confirmDecisionBtn}
               </button>
             </div>
           </form>
-        </div>
+          )}
+        </AdminDialog>
       )}
     </div>
   );

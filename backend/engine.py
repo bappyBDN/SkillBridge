@@ -142,6 +142,58 @@ def public_question(q, state):
     else: d["schema"] = SQL_SCHEMA
     return d
 
+# Fields of a question-bank (GraphRAG blueprint) item a candidate may see during
+# an exam. Allowlist: answer keys, reference answers, explanations and rubrics
+# can never leak through a new field added to the bank (AGENTS.md).
+_PUBLIC_BANK_FIELDS = ("id", "assessment_section", "assessment_topic", "skill_id",
+                       "question_type", "difficulty_level", "marks", "time_allocation")
+
+
+def public_bank_question(item, index, total):
+    """Serializer for a question-bank item shown in an exam (SEC-21).
+
+    The single source for the GraphRAG exam view, next to ``public_question``
+    for the legacy adaptive bank. Never returns ``answer``/``ref``/keys."""
+    data = {k: item.get(k) for k in _PUBLIC_BANK_FIELDS}
+    data["prompt"] = item.get("question_text", "")
+    data["options"] = list(item.get("options") or [])
+    if "sql" in str(item.get("question_type", "")).lower():
+        data["schema"] = SQL_SCHEMA
+    data["index"] = index
+    data["total"] = total
+    return data
+
+
+def mcq_is_correct(answer, correct_answer) -> bool:
+    """Deterministic MCQ check against the stored key (SEC-21: scoring lives here).
+
+    Case- and surrounding-whitespace-insensitive comparison of the chosen
+    option text with the stored correct option. A blank answer is never correct."""
+    if answer is None or str(answer).strip() == "":
+        return False
+    return str(answer).strip().casefold() == str(correct_answer if correct_answer is not None else "").strip().casefold()
+
+
+def honesty_trust_label(score, hard_flags=None) -> str:
+    """Map an advisory honesty score (0-100) to the AGENTS.md trust label.
+
+    Reuses ``trust_label``'s thresholds through the inverse of
+    ``honesty_score`` (score = 100 - 10 * points): points >= 7 or any hard
+    flag -> "Needs review", points >= 3 -> "Medium", otherwise "High".
+    Advisory only; it never changes a technical score or decides an outcome."""
+    if hard_flags:
+        return "Needs review"
+    try:
+        points = max(0.0, (100.0 - float(score)) / 10.0)
+    except (TypeError, ValueError):
+        return "Needs review"
+    if points >= 7:
+        return "Needs review"
+    if points >= 3:
+        return "Medium"
+    return "High"
+
+
 def record_answer(state, q, answer, seconds, answer_text=None, started_at=None, submitted_at=None):
     if q["type"] == "mcq":
         try: correct = int(answer) == q["answer"]
@@ -199,7 +251,7 @@ def _event_value(event, key, default=None):
 def _group_integrity_incidents(events, window_seconds=3):
     """Collapse related visibility/blur/fullscreen reports into one leave-window incident."""
     ordered = sorted(
-        [e for e in events if _event_value(e, "type") not in {"heartbeat", "screen_share_started"}],
+        [e for e in events if _event_value(e, "type") not in {"heartbeat", "screen_share_started", "screen_surface_unverified"}],
         key=lambda e: float(_event_value(e, "server_ts", _event_value(e, "ts", 0)) or 0),
     )
     incidents, current = [], None

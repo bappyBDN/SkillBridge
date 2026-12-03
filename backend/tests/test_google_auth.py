@@ -88,31 +88,38 @@ def test_invalid_role_rejected_for_new_account(monkeypatch):
     assert sign_in("admin").status_code == 422
 
 
-def test_links_existing_verified_account_and_keeps_password(monkeypatch):
+def test_google_link_to_password_account_clears_password_and_revokes_sessions(monkeypatch):
+    # SEC-04 (account pre-hijack): password sign-ups never prove the mailbox, so
+    # the first Google sign-in for that address wins: the old password is
+    # cleared, every existing session is revoked and the link is audited.
     email = uuid.uuid4().hex + "@example.com"
     client.post("/api/auth/register", json={"email": email, "name": "Existing", "password": PASSWORD})
-    main.run("UPDATE users SET email_verified=1 WHERE email=?", (email,))
+    existing = client.post("/api/auth/login", json={"email": email, "password": PASSWORD}).json()["token"]
+    assert me(existing).status_code == 200
     google(monkeypatch, claims_for(email))
     r = sign_in()
     assert r.status_code == 200 and r.json()["created"] is False
+    assert me(existing).status_code == 401
     assert me(r.json()["token"]).status_code == 200
-    assert client.post("/api/auth/login", json={"email": email, "password": PASSWORD}).status_code == 200
+    assert client.post("/api/auth/login", json={"email": email, "password": PASSWORD}).status_code == 401
+    row = main.one("SELECT * FROM users WHERE email=?", (email,))
+    assert row["google_sub"] and row["email_verified"] and not (row["pw_hash"] or "").strip()
+    actions = {a["action"] for a in main.allr("SELECT action FROM audit WHERE actor=?", (row["id"],))}
+    assert {"google_linked_password_cleared", "google_linked"} <= actions
+    main.run("DELETE FROM auth_throttle")
 
 
-def test_linking_unverified_account_keeps_password_and_verifies_email(monkeypatch):
-    # Admins created by create_admin.py have no email_verified timestamp; a
-    # Google sign-in must never lock them out of password sign-in.
-    email = uuid.uuid4().hex + "@example.com"
-    client.post("/api/auth/register", json={"email": email, "name": "Provisioned Admin", "password": PASSWORD})
-    main.run("UPDATE users SET email_verified=NULL WHERE email=?", (email,))
-    existing = client.post("/api/auth/login", json={"email": email, "password": PASSWORD}).json()["token"]
-    google(monkeypatch, claims_for(email))
-    r = sign_in()
-    assert r.status_code == 200
-    assert me(existing).status_code == 200
-    assert me(r.json()["token"]).status_code == 200
+def test_already_linked_google_account_keeps_its_password(monkeypatch):
+    # Only the first link (an account never proven by Google) clears a password.
+    email = uuid.uuid4().hex + "@gmail.com"
+    google(monkeypatch, claims_for(email, sub="sub-" + email))
+    token = sign_in().json()["token"]
+    headers = {"Authorization": "Bearer " + token}
+    assert client.post("/api/auth/change-password", headers=headers,
+                       json={"current_password": "", "new_password": PASSWORD}).status_code == 200
+    again = sign_in()
+    assert again.status_code == 200
     assert client.post("/api/auth/login", json={"email": email, "password": PASSWORD}).status_code == 200
-    assert main.one("SELECT email_verified FROM users WHERE email=?", (email,))["email_verified"]
 
 
 def test_mfa_off_by_default_google_and_password_sign_in_skip_codes(monkeypatch):
@@ -123,16 +130,6 @@ def test_mfa_off_by_default_google_and_password_sign_in_skip_codes(monkeypatch):
     body = sign_in().json()
     assert body.get("token") and "mfa_required" not in body
     assert client.post("/api/auth/mfa/enroll", json={"email": email, "password": "x"}).status_code == 404
-
-
-def test_mfa_still_required_for_google_sign_in(monkeypatch):
-    monkeypatch.setattr(main, "MFA_ENABLED", True)
-    email = uuid.uuid4().hex + "@gmail.com"
-    google(monkeypatch, claims_for(email))
-    sign_in()
-    main.run("UPDATE users SET mfa_enabled=1, mfa_secret='JBSWY3DPEHPK3PXP' WHERE email=?", (email,))
-    body = sign_in().json()
-    assert body["mfa_required"] is True and "token" not in body
 
 
 def test_google_only_account_sets_first_password_then_signs_in_manually(monkeypatch):
@@ -155,17 +152,12 @@ def test_google_only_account_sets_first_password_then_signs_in_manually(monkeypa
     main.run("DELETE FROM auth_throttle")
 
 
-def test_admin_and_company_owner_endpoints_skip_mfa_gate_when_mfa_is_off(monkeypatch):
+def test_admin_and_company_owner_endpoints_never_require_mfa(monkeypatch):
     import enterprise
     monkeypatch.setattr(enterprise, "IS_PRODUCTION", True)
+    monkeypatch.setattr(main, "IS_PRODUCTION", True)
     for role in ("admin", "company_owner"):
         user = {"id": -1, "_mfa_verified": False}
         monkeypatch.setattr(enterprise, "role_of", lambda u, r=role: r)
-        monkeypatch.setattr(enterprise, "MFA_ENABLED", False)
-        enterprise.require_role(user, role)  # no mfa_enrollment_required
-        monkeypatch.setattr(enterprise, "MFA_ENABLED", True)
-        try:
-            enterprise.require_role(user, role)
-            raise AssertionError("expected mfa_enrollment_required")
-        except main.HTTPException as exc:
-            assert exc.detail == "mfa_enrollment_required"
+        enterprise.require_role(user, role)  # never mfa_enrollment_required
+        assert main.mfa_required_for(user) is False

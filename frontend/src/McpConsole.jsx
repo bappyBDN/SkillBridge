@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api.js";
+import { useErrorText } from "./i18n.js";
+import { BRAND } from "./brand.jsx";
 import "./mcp-console.css";
 
 /**
@@ -9,6 +11,10 @@ import "./mcp-console.css";
  * over stdio and Streamable HTTP (/mcp). Nothing here changes a score.
  */
 export default function McpConsole() {
+  const errText = useErrorText();
+  const errTextRef = useRef(errText);
+  useEffect(() => { errTextRef.current = errText; });
+  const errMsg = (e, fallback) => (e?.message || e?.code ? errTextRef.current(e) : fallback);
   const [status, setStatus] = useState(null);
   const [statusErr, setStatusErr] = useState("");
 
@@ -30,7 +36,7 @@ export default function McpConsole() {
     let alive = true;
     api("/mcp/status")
       .then((data) => alive && setStatus(data))
-      .catch((e) => alive && setStatusErr(e.message || "Could not load MCP status"));
+      .catch((e) => alive && setStatusErr(e?.message || e?.code ? errTextRef.current(e) : "Could not load MCP status"));
     return () => {
       alive = false;
     };
@@ -69,7 +75,7 @@ export default function McpConsole() {
     try {
       setVerifyResult(await api("/mcp/verify", { method: "POST", body: { passport_id: passport } }));
     } catch (err) {
-      setVerifyErr(err.message || "Verification failed");
+      setVerifyErr(errMsg(err, "Verification failed"));
     } finally {
       setVerifyBusy(false);
     }
@@ -81,7 +87,7 @@ export default function McpConsole() {
     try {
       setLearning(await api("/mcp/learning"));
     } catch (err) {
-      setLearningErr(err.message || "Could not load learning data");
+      setLearningErr(errMsg(err, "Could not load learning data"));
     } finally {
       setLearningBusy(false);
     }
@@ -94,7 +100,7 @@ export default function McpConsole() {
     try {
       setPractice(await api("/mcp/practice", { method: "POST", body: { topic, count: 5 } }));
     } catch (err) {
-      setPracticeErr(err.message || "Could not load practice questions");
+      setPracticeErr(errMsg(err, "Could not load practice questions"));
     } finally {
       setPracticeBusy(false);
     }
@@ -108,7 +114,7 @@ export default function McpConsole() {
       <section className={`mcp-hero ${enabled ? "is-on" : "is-off"}`}>
         <div className="mcp-hero-main">
           <span className="mcp-kicker">Model Context Protocol · Read-only</span>
-          <h2>SkillBridge MCP</h2>
+          <h2>{BRAND.mcp}</h2>
           <p>
             Any MCP-compatible AI host (Claude Desktop, Cursor, an HR agent) can discover these
             tools and read verified skills and learning data. No tool writes to scores, marks or

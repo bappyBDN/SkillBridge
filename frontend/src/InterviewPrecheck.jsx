@@ -1,17 +1,32 @@
-import { useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { api } from "./api.js";
 import { captureFrame } from "./useCameraAnalysis.js";
+import { friendlyError, localDigits, makeInterviewT } from "./interviewI18n.js";
+import { isMobileBrowser } from "./interviewMedia.js";
 
+const CALIBRATION_SECONDS = 5;
 
-function desktopBrowser() {
+function mobileBrowser() {
   if (typeof navigator === "undefined") return false;
-  return !/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || "");
+  return isMobileBrowser(navigator.userAgent, navigator.platform, navigator.maxTouchPoints);
+}
+
+function canRecordAudio() {
+  return typeof navigator !== "undefined"
+    && Boolean(navigator.mediaDevices?.getUserMedia)
+    && typeof window !== "undefined"
+    && typeof window.MediaRecorder !== "undefined";
+}
+
+function canFullscreen() {
+  return typeof document !== "undefined" && typeof document.documentElement?.requestFullscreen === "function";
 }
 
 /**
- * Pre-check before the first question (and again on resume):
- * browser support, camera/mic, live face feedback, 5 s calibration, baseline
- * photo, fullscreen test and the interview-proctoring consent.
+ * Pre-check before the first question (and again on resume): browser support,
+ * camera/mic, live face feedback, 5 s calibration, baseline photo, full screen
+ * (only when the proctoring level needs it), entire-screen share (strict) and
+ * the proctoring consent. Every reason Start is disabled is listed next to it.
  */
 export default function InterviewPrecheck({
   invite,
@@ -22,14 +37,18 @@ export default function InterviewPrecheck({
   analysis,
   onComplete,
   onCancel,
+  onUserGesture,
+  t: tProp,
   busy = false,
 }) {
+  const t = useMemo(() => tProp || makeInterviewT(invite?.language), [tProp, invite?.language]);
   const level = config?.proctoring_level || "standard";
   const needsCamera = level === "standard" || level === "strict";
   const needsFullscreen = needsCamera;
   const needsShare = level === "strict";
   const retentionDays = Number(invite?.retention_days || 90);
   const shotRetention = Number(config?.shot_retention_days || 30);
+  const reasonsId = useId();
 
   const [consent, setConsent] = useState(false);
   const [calibrating, setCalibrating] = useState(false);
@@ -45,53 +64,65 @@ export default function InterviewPrecheck({
   const [accommodationNote, setAccommodationNote] = useState("");
   const [accommodationNotice, setAccommodationNotice] = useState("");
   const [accommodationBusy, setAccommodationBusy] = useState(false);
+  const countdownTimer = useRef(0);
+
+  useEffect(() => () => clearInterval(countdownTimer.current), []);
 
   const metrics = analysis?.metrics;
   const faceDetected = (metrics?.face_count || 0) >= 1;
   const lighting = metrics?.lighting || "unknown";
-  const supported = Boolean(
-    typeof navigator !== "undefined" &&
-    navigator.mediaDevices?.getUserMedia &&
-    (typeof document === "undefined" || document.documentElement.requestFullscreen),
-  );
+  const recordingSupported = canRecordAudio();
+  const fullscreenSupported = canFullscreen();
 
-  const startDisabled = useMemo(() => {
-    if (!consent || busy) return true;
-    if (!supported) return true;
-    if (needsCamera && !cameraUnavailable && !baseline) return true;
-    if (needsShare && !proctor?.shareActive) return true;
-    return false;
-  }, [consent, busy, supported, needsCamera, cameraUnavailable, baseline, needsShare, proctor?.shareActive]);
+  // Every reason the Start button is disabled, in the order to fix them.
+  const reasons = useMemo(() => {
+    const list = [];
+    if (!recordingSupported) list.push(t("pcReasonBrowser"));
+    if (needsFullscreen && !fullscreenSupported) list.push(t("pcReasonFullscreen"));
+    if (needsCamera && !cameraUnavailable && !baseline) list.push(t("pcReasonCalibrate"));
+    if (needsShare && !proctor?.shareActive) list.push(t("pcReasonShare"));
+    if (!consent) list.push(t("pcReasonConsent"));
+    return list;
+  }, [t, recordingSupported, needsFullscreen, fullscreenSupported, needsCamera, cameraUnavailable,
+    baseline, needsShare, proctor?.shareActive, consent]);
+  const startDisabled = busy || reasons.length > 0;
 
   const testMic = async () => {
     setMicStatus("");
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
       stream.getTracks().forEach((track) => track.stop());
-      setMicStatus("Microphone works.");
+      setMicStatus(t("pcMicOk"));
     } catch {
-      setMicStatus("Microphone access was denied. You can still read the privacy notice and ask for help.");
+      setMicStatus(t("pcMicDenied"));
     }
   };
 
   const calibrate = async () => {
     setError("");
     if (!faceDetected) {
-      setError("Keep your face in the preview and look at the middle of the screen.");
+      setError(t("pcCalibrateFace"));
       return;
     }
     setCalibrating(true);
-    setCountdown(5);
-    const baselineResult = await analysis.sampleBaseline(5000);
+    setCountdown(CALIBRATION_SECONDS);
+    clearInterval(countdownTimer.current);
+    const startedAt = Date.now();
+    countdownTimer.current = setInterval(() => {
+      const left = CALIBRATION_SECONDS - Math.floor((Date.now() - startedAt) / 1000);
+      setCountdown(Math.max(1, left));
+    }, 250);
+    const baselineResult = await analysis.sampleBaseline(CALIBRATION_SECONDS * 1000);
+    clearInterval(countdownTimer.current);
     setCalibrating(false);
     setCountdown(0);
     if (!baselineResult) {
-      setError("No face was detected during calibration. Check lighting and try again.");
+      setError(t("pcCalibrateNoFace"));
       return;
     }
     const shot = await captureFrame(videoRef.current);
     if (!shot) {
-      setError("The baseline photo could not be captured. Try again or continue without a camera.");
+      setError(t("pcCalibrateShot"));
       return;
     }
     setBaseline(baselineResult);
@@ -105,7 +136,7 @@ export default function InterviewPrecheck({
 
   const requestAccommodation = async () => {
     if (accommodationNote.trim().length < 3) {
-      setError("Describe the accommodation you need in a short sentence.");
+      setError(t("pcAccommodationShort"));
       return;
     }
     setAccommodationBusy(true);
@@ -119,10 +150,10 @@ export default function InterviewPrecheck({
           prefer_manual: true,
         },
       });
-      setAccommodationNotice("Request sent to a platform reviewer. You can close this and wait.");
+      setAccommodationNotice(t("pcAccommodationSent"));
       setAccommodationNote("");
     } catch (e) {
-      setError(e?.message || "The accommodation request could not be sent.");
+      setError(friendlyError(e, t, "pcAccommodationFailed"));
     } finally {
       setAccommodationBusy(false);
     }
@@ -130,6 +161,8 @@ export default function InterviewPrecheck({
 
   const start = async () => {
     if (startDisabled) return;
+    // Unlock audio, speech and the AudioContext inside this click (iOS).
+    onUserGesture?.();
     // Fullscreen must be requested inside this user gesture.
     if (needsFullscreen && !document.fullscreenElement) {
       await proctor?.enterFullscreen?.();
@@ -141,21 +174,20 @@ export default function InterviewPrecheck({
     });
   };
 
+  const shareMessage = proctor?.shareError && t.has(proctor.shareError) ? t(proctor.shareError) : "";
+
   return (
     <div className="vi-precheck">
       <header className="vi-precheck-head">
         <div>
-          <span className="eyebrow">Before the first question</span>
-          <h2>Check your setup</h2>
-          <p>{String(level).replaceAll("_", " ")} proctoring · about 2 minutes</p>
+          <span className="eyebrow">{t("pcEyebrow")}</span>
+          <h2>{t("pcTitle")}</h2>
+          <p>{t("pcLevel", { level: t(`level_${level}`) })}</p>
         </div>
       </header>
 
-      {!desktopBrowser() && level !== "light" && level !== "off" && (
-        <p className="vi-note" role="status">
-          Phones and tablets are not supported for standard or strict proctoring. Use a desktop
-          Chrome, Edge or Firefox, or ask the company for a manual/Zoom interview.
-        </p>
+      {mobileBrowser() && needsFullscreen && (
+        <p className="vi-note" role="status">{t("pcMobile")}</p>
       )}
 
       <section className="vi-precheck-grid">
@@ -163,14 +195,10 @@ export default function InterviewPrecheck({
           <video ref={videoRef} autoPlay muted playsInline className="vi-preview" />
           {!camera.live && (
             <div className="vi-preview-empty">
-              <p>
-                {needsCamera
-                  ? "Camera is off. Enable it for face detection during the interview."
-                  : "Camera is not required at this proctoring level."}
-              </p>
+              <p>{needsCamera ? t("pcCamOffNeeded") : t("pcCamNotNeeded")}</p>
               {needsCamera && (
                 <button type="button" className="btn sm" onClick={() => camera.start()} disabled={camera.busy}>
-                  {camera.busy ? "Starting…" : "Enable camera"}
+                  {camera.busy ? t("pcStarting") : t("pcEnableCamera")}
                 </button>
               )}
             </div>
@@ -178,10 +206,10 @@ export default function InterviewPrecheck({
           {camera.live && (
             <div className="vi-preview-status">
               <span className={faceDetected ? "ok" : "warn"}>
-                {faceDetected ? "Face detected" : "No face detected"}
+                {faceDetected ? t("pcFaceDetected") : t("pcNoFace")}
               </span>
               <span className={lighting === "good" ? "ok" : "warn"}>
-                {lighting === "good" ? "Lighting looks good" : lighting === "low" ? "Too dark" : lighting === "bright" ? "Too bright" : "Checking light"}
+                {lighting === "good" ? t("pcLightGood") : lighting === "low" ? t("tooDark") : lighting === "bright" ? t("tooBright") : t("pcLightChecking")}
               </span>
             </div>
           )}
@@ -196,60 +224,59 @@ export default function InterviewPrecheck({
                 setBaseline(null);
               }}
             >
-              Continue without camera (browser-event proctoring only)
+              {t("pcContinueNoCam")}
             </button>
           )}
           {cameraUnavailable && (
-            <p className="vi-note" role="status">
-              Camera analysis is off. The interview continues with browser-event proctoring only.
-            </p>
+            <p className="vi-note" role="status">{t("pcNoCamNote")}</p>
           )}
           {analysis?.unavailable && !cameraUnavailable && (
-            <p className="vi-note" role="status">
-              Face analysis could not start on this device. Use “Continue without camera” to finish
-              with browser-event proctoring; the interview is never blocked because the model failed.
-            </p>
+            <p className="vi-note" role="status">{t("pcModelFailed")}</p>
           )}
         </div>
 
         <div className="vi-precheck-steps">
           <div className="vi-check-step">
-            <h3>1 · Camera and microphone</h3>
-            <p>Audio is recorded for review and transcribed. The camera is analysed on this device; no video is recorded.</p>
+            <h3>{t("pcStep1")}</h3>
+            <p>{t("pcStep1Body")}</p>
             <div className="vi-actions">
               {needsCamera && (
                 <button type="button" className="btn ghost sm" onClick={() => camera.start()} disabled={camera.live}>
-                  {camera.live ? "Camera ready" : "Enable camera"}
+                  {camera.live ? t("pcCameraReady") : t("pcEnableCamera")}
                 </button>
               )}
-              <button type="button" className="btn ghost sm" onClick={testMic}>Test microphone</button>
+              <button type="button" className="btn ghost sm" onClick={testMic}>{t("pcTestMic")}</button>
             </div>
-            {micStatus && <p className="vi-note">{micStatus}</p>}
+            {micStatus && <p className="vi-note" role="status">{micStatus}</p>}
           </div>
 
-          <div className="vi-check-step">
-            <h3>2 · Five-second calibration</h3>
-            <p>Look at the middle of your screen and stay still. We store your neutral head pose and gaze for this session.</p>
-            <div className="vi-actions">
-              <button
-                type="button"
-                className="btn ghost sm"
-                onClick={calibrate}
-                disabled={!camera.live || calibrating || !faceDetected || analysis?.loading || !analysis}
-              >
-                {calibrating ? `Calibrating… ${countdown}s` : baseline ? "Recalibrate" : "Start calibration"}
-              </button>
-              {baseline && <span className="vi-done-chip">Neutral pose saved</span>}
-            </div>
-          </div>
-
-          {needsFullscreen && (
+          {needsCamera && (
             <div className="vi-check-step">
-              <h3>3 · Full screen</h3>
-              <p>Leaving full screen pauses the interview view. The AI stays silent and your answer keeps recording.</p>
+              <h3>{t("pcStep2")}</h3>
+              <p>{t("pcStep2Body")}</p>
+              <div className="vi-actions">
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  onClick={calibrate}
+                  disabled={!camera.live || calibrating || !faceDetected || analysis?.loading || !analysis}
+                >
+                  {calibrating
+                    ? t("pcCalibrating", { n: localDigits(countdown, t) })
+                    : baseline ? t("pcRecalibrate") : t("pcStartCalibration")}
+                </button>
+                {baseline && <span className="vi-done-chip">{t("pcPoseSaved")}</span>}
+              </div>
+            </div>
+          )}
+
+          {needsFullscreen && fullscreenSupported && (
+            <div className="vi-check-step">
+              <h3>{t("pcStep3")}</h3>
+              <p>{t("pcStep3Body")}</p>
               <div className="vi-actions">
                 <button type="button" className="btn ghost sm" onClick={enterFullscreen}>
-                  {fullscreenTested || proctor?.fullscreenActive ? "Full screen ready" : "Test full screen"}
+                  {fullscreenTested || proctor?.fullscreenActive ? t("pcFullscreenReady") : t("pcTestFullscreen")}
                 </button>
               </div>
             </div>
@@ -257,67 +284,73 @@ export default function InterviewPrecheck({
 
           {needsShare && (
             <div className="vi-check-step">
-              <h3>4 · Share your entire screen</h3>
-              <p>Choose “Entire screen” in the browser picker. This is required at the strict level.</p>
+              <h3>{t("pcStep4")}</h3>
+              <p>{t("pcStep4Body")}</p>
               <div className="vi-actions">
                 <button type="button" className="btn ghost sm" onClick={() => proctor?.startScreenShare?.()}>
-                  {proctor?.shareActive ? "Screen shared" : "Share screen"}
+                  {proctor?.shareActive ? t("pcScreenShared") : t("pcShareScreen")}
                 </button>
               </div>
-              {proctor?.shareError && <p className="vi-error">{proctor.shareError}</p>}
+              {proctor?.shareActive && proctor?.shareSurface === "unverified" && (
+                <p className="vi-note">{t("pcShareUnverified")}</p>
+              )}
+              {shareMessage && <p className="vi-error" role="alert">{shareMessage}</p>}
             </div>
           )}
         </div>
       </section>
 
       <section className="vi-consent-compact">
-        <h3>Consent</h3>
+        <h3>{t("pcConsentTitle")}</h3>
         <ul>
-          <li>Audio is recorded and transcribed for human review.</li>
-          <li>The camera is analysed on this device only. No continuous video is recorded or uploaded.</li>
-          <li>One baseline photo is saved for the platform reviewer. Snapshots are saved only when a flag fires; the company never sees images.</li>
-          <li>Flags are advisory. They never change your answers, fail you or stop the interview permanently. A person reviews every flag, and you can appeal after submission.</li>
-          <li>Interview audio/transcripts are kept for {retentionDays} days; snapshots for {shotRetention} days, unless held for an active review or appeal.</li>
-          <li>You may ask for deletion or for a manual/Zoom alternative instead of AI proctoring.</li>
+          <li>{t("pcConsent1")}</li>
+          {needsCamera && <li>{t("pcConsent2")}</li>}
+          {needsCamera && <li>{t("pcConsent3")}</li>}
+          <li>{t("pcConsent4")}</li>
+          <li>{t("pcConsent5", { days: localDigits(retentionDays, t), shots: localDigits(shotRetention, t) })}</li>
+          <li>{t("pcConsent6")}</li>
         </ul>
         <label className="vi-check">
           <input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} />
-          <span>
-            I understand and consent to camera analysis on this device, audio recording, and human
-            review of advisory flags.
-          </span>
+          <span>{t("pcConsentCheck")}</span>
         </label>
         <div className="vi-accommodation">
-          <strong>Need an accommodation?</strong>
-          <p className="cr-footnote">
-            Ask a platform reviewer to disable gaze analysis or offer a manual/Zoom interview.
-            The company is told only that a request was made.
-          </p>
+          <strong>{t("pcAccommodationTitle")}</strong>
+          <p className="cr-footnote">{t("pcAccommodationBody")}</p>
           <textarea
             rows="2"
             maxLength={1000}
             value={accommodationNote}
-            placeholder="For example: please disable gaze analysis or use a manual interview."
+            placeholder={t("pcAccommodationPlaceholder")}
+            aria-label={t("pcAccommodationTitle")}
             onChange={(event) => setAccommodationNote(event.target.value)}
           />
           <button type="button" className="btn ghost sm" disabled={accommodationBusy}
                   onClick={requestAccommodation}>
-            {accommodationBusy ? "Sending…" : "Send accommodation request"}
+            {accommodationBusy ? t("pcSending") : t("pcSendRequest")}
           </button>
           {accommodationNotice && <p className="success-note" role="status">{accommodationNotice}</p>}
         </div>
         {error && <p className="vi-error" role="alert">{error}</p>}
-        <div className="vi-actions">
-          <button type="button" className="btn" onClick={start} disabled={startDisabled}>
-            {busy ? "Preparing…" : "Start interview"}
+        <div className="vi-actions vi-start-row">
+          <button
+            type="button"
+            className="btn"
+            onClick={start}
+            disabled={startDisabled}
+            aria-describedby={reasons.length ? reasonsId : undefined}
+          >
+            {busy ? t("pcPreparing") : t("pcStart")}
           </button>
-          <button type="button" className="btn ghost" onClick={onCancel}>Not now</button>
+          <button type="button" className="btn ghost" onClick={onCancel}>{t("notNow")}</button>
         </div>
-        {needsCamera && !cameraUnavailable && !baseline && (
-          <p className="cr-footnote">Calibration is required unless you continue without a camera.</p>
-        )}
-        {needsShare && !proctor?.shareActive && (
-          <p className="cr-footnote">Share your entire screen before starting at the strict level.</p>
+        {reasons.length > 0 && !busy && (
+          <div className="vi-start-reasons" id={reasonsId}>
+            <strong>{t("pcWhyDisabled")}</strong>
+            <ul>
+              {reasons.map((reason) => <li key={reason}>{reason}</li>)}
+            </ul>
+          </div>
         )}
       </section>
     </div>

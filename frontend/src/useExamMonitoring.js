@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
+import { useT } from "./i18n.js";
 
 const EVIDENCE_TYPES = new Set(["ai_no_face", "ai_multiple_faces", "ai_phone_detected", "ai_audio_level", "tab_hidden", "blur", "fullscreen_exit", "copy", "cut", "paste", "camera_stopped", "microphone_stopped", "screen_share_stopped", "screen_share_unavailable"]);
 
 export default function useExamMonitoring({ enabled, initial, integrity, screenStream, cameraStream, micStream, audioContext }) {
-  const [evidenceStatus, setEvidenceStatus] = useState("Event-triggered screenshots: ready");
+  // Status is kept as a key (+ count) and translated at render time (UI-05).
+  const [evidence, setEvidenceStatus] = useState({ key: "evidenceReady" });
+  const t = useT();
   const cameraVideo = useRef(null), screenVideo = useRef(null);
   const queue = useRef(Promise.resolve());
   const last = useRef({});
@@ -18,7 +21,7 @@ export default function useExamMonitoring({ enabled, initial, integrity, screenS
       video.muted = true;
       video.playsInline = true;
       video.srcObject = stream;
-      video.play().catch(() => { if (!cancelled) setEvidenceStatus("Snapshot preview unavailable; event flags still save. Restore permissions or quit."); });
+      video.play().catch(() => { if (!cancelled) setEvidenceStatus({ key: "evidencePreviewUnavailable" }); });
       return video;
     };
     cameraVideo.current = makeVideo(cameraStream);
@@ -49,7 +52,7 @@ export default function useExamMonitoring({ enabled, initial, integrity, screenS
         for (const [source, blob] of frames) {
           if (cancelled) return;
           if (!blob || blob.size > 180 * 1024) {
-            setEvidenceStatus("A snapshot could not be captured; the event flag remains in the review timeline.");
+            setEvidenceStatus({ key: "evidenceCaptureMissed" });
             continue;
           }
           if (count.current >= initial.proctoring.max_snapshots) break;
@@ -64,16 +67,16 @@ export default function useExamMonitoring({ enabled, initial, integrity, screenS
             await api(`/attempts/${initial.attempt_id}/evidence`, { method: "POST", form });
             count.current++;
             setEvidenceStatus(count.current >= initial.proctoring.max_snapshots
-              ? "Screenshot limit reached; event flags continue to save for human review."
-              : `${count.current} evidence snapshots saved · human review only`);
+              ? { key: "evidenceLimitReached" }
+              : { key: "evidenceSaved", count: count.current });
           } catch (e) {
             if (e.status === 429) count.current = initial.proctoring.max_snapshots;
-            setEvidenceStatus("Snapshot upload unavailable or retention limit reached; event flags remain separate. Restore your connection or quit.");
+            setEvidenceStatus({ key: "evidenceUploadUnavailable" });
           }
         }
       });
     };
-    evidenceHandler.current = (event) => { receive(event).catch(() => { if (!cancelled) setEvidenceStatus("Snapshot capture failed; event flags still save separately."); }); };
+    evidenceHandler.current = (event) => { receive(event).catch(() => { if (!cancelled) setEvidenceStatus({ key: "evidenceCaptureFailed" }); }); };
     return () => {
       cancelled = true;
       evidenceHandler.current = null;
@@ -130,5 +133,6 @@ export default function useExamMonitoring({ enabled, initial, integrity, screenS
       audioContext.removeEventListener("statechange", contextChanged);
     };
   }, [enabled, micStream, audioContext, report]);
+  const evidenceStatus = t(evidence.key).replace("{n}", String(evidence.count ?? ""));
   return { evidenceStatus };
 }

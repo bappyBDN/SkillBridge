@@ -3,21 +3,31 @@ import { expect, test } from "@playwright/test";
 // Browser permission APIs are mocked here: production still requires the
 // candidate's own clicks and explicit approval in the browser pickers.
 // Every exam is proctored, so every test uses camera + microphone fixtures.
-async function examWorkspace(page, { attempts = [], denied = false, shortage = false, mobile = false, cameraDenied = false, micDenied = false, slowModels = false, remaining = 2400 } = {}) {
+async function examWorkspace(page, { attempts = [], denied = false, shortage = false, mobile = false, cameraDenied = false, micDenied = false, slowModels = false, remaining = 2400, noMediaDevices = false, surface = "monitor", surfaceReportable = true, failModels = false } = {}) {
   const calls = [];
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  await page.addInitScript(({ denied, mobile, cameraDenied, micDenied }) => {
+  await page.addInitScript(({ denied, mobile, cameraDenied, micDenied, noMediaDevices, surface, surfaceReportable }) => {
     localStorage.setItem("sb_token", "exam-setup-test");
     localStorage.setItem("sb_lang", "en");
     if (mobile) Object.defineProperty(navigator, "userAgent", { value: "Android Mobile" });
+    else {
+      // These flows model a desktop computer. The "mobile" Playwright project
+      // emulates a touch-only device, which the app (correctly) treats as a
+      // phone/tablet, so present a desktop pointer here.
+      Object.defineProperty(navigator, "maxTouchPoints", { configurable: true, get: () => 0 });
+      Object.defineProperty(navigator, "userAgentData", { configurable: true, get: () => undefined });
+    }
+    // WebKit has no navigator.userActivation in some builds; treat the mocked
+    // permission calls as user-activated there.
+    const activated = () => (navigator.userActivation ? navigator.userActivation.isActive : true);
     let fullscreen = null;
     window.examPermissionCalls = { share: 0, camera: 0, microphone: 0, fullscreen: 0, shareActivation: false, fullscreenActivation: false };
     Object.defineProperty(document, "fullscreenElement", { configurable: true, get: () => fullscreen });
     // Init scripts run before <html> exists, so install on the prototype.
     Element.prototype.requestFullscreen = async () => {
       window.examPermissionCalls.fullscreen++;
-      window.examPermissionCalls.fullscreenActivation = navigator.userActivation.isActive;
+      window.examPermissionCalls.fullscreenActivation = activated();
       fullscreen = document.documentElement;
       document.dispatchEvent(new Event("fullscreenchange"));
     };
@@ -52,25 +62,36 @@ async function examWorkspace(page, { attempts = [], denied = false, shortage = f
       createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
       createAnalyser() { return { fftSize: 2048, getFloatTimeDomainData(data) { data.fill(window.mockSoundLevel || 0); } }; }
     };
+    // Headless WebKit (and insecure origins) expose no navigator.mediaDevices.
+    // Define it so the same fixtures run in every engine (TEST-02), unless a
+    // test checks the missing-API path itself (BRW-07).
+    if (noMediaDevices) {
+      Object.defineProperty(Navigator.prototype, "mediaDevices", { configurable: true, get: () => undefined });
+      Object.defineProperty(navigator, "mediaDevices", { configurable: true, get: () => undefined });
+      return;
+    }
+    if (!navigator.mediaDevices) Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: new EventTarget() });
+    navigator.mediaDevices.getSupportedConstraints = () => ({ displaySurface: surfaceReportable, width: true, height: true });
     navigator.mediaDevices.getUserMedia = async (constraints) => {
       if (constraints.video) window.examPermissionCalls.camera++;
       else window.examPermissionCalls.microphone++;
       if ((constraints.video && cameraDenied) || (constraints.audio && micDenied)) throw new DOMException("MOCK permission denied", "NotAllowedError");
       return streamOf(constraints.video ? "video" : "audio");
     };
-    navigator.mediaDevices.getDisplayMedia = async () => {
+    navigator.mediaDevices.getDisplayMedia = async (options) => {
       window.examPermissionCalls.share++;
-      window.examPermissionCalls.shareActivation = navigator.userActivation.isActive;
+      window.examPermissionCalls.shareActivation = activated();
+      window.examPermissionCalls.shareOptions = options;
       if (denied) throw new DOMException("Permission denied", "NotAllowedError");
       const track = new EventTarget();
       track.readyState = "live";
-      track.getSettings = () => ({ displaySurface: "monitor" });
+      track.getSettings = () => (surfaceReportable ? { displaySurface: surface } : {});
       track.stop = () => { track.readyState = "ended"; };
       const stream = { getVideoTracks: () => [track], getAudioTracks: () => [], getTracks: () => [track] };
       window.stopExamShare = () => { track.stop(); track.dispatchEvent(new Event("ended")); };
       return stream;
     };
-  }, { denied, mobile, cameraDenied, micDenied });
+  }, { denied, mobile, cameraDenied, micDenied, noMediaDevices, surface, surfaceReportable });
   const proctoring = { mode: "proctored", consent_version: "proctoring-v1", required: ["screen", "fullscreen", "camera", "microphone"], retention_days: 30, max_snapshots: 40 };
   let releaseModels = () => {};
   const modelsGate = slowModels ? new Promise((resolve) => { releaseModels = resolve; }) : Promise.resolve();
@@ -78,7 +99,7 @@ async function examWorkspace(page, { attempts = [], denied = false, shortage = f
     await modelsGate;
     return route.fulfill({ contentType: "application/javascript", body: `
     export class FilesetResolver { static async forVisionTasks() { return {}; } }
-    export class FaceLandmarker { static async createFromOptions() { return { detectForVideo() { return { faceLandmarks: Array.from({length: window.mockFaces ?? 1}, () => []) }; }, close() {} }; } }
+    export class FaceLandmarker { static async createFromOptions() { if (${failModels}) throw new Error("MOCK model blocked"); return { detectForVideo() { return { faceLandmarks: Array.from({length: window.mockFaces ?? 1}, () => []) }; }, close() {} }; } }
     export class ObjectDetector { static async createFromOptions() { return { detectForVideo() { return { detections: window.mockPhone ? [{ categories: [{ categoryName: "cell phone", score: 0.88 }] }] : [] }; }, close() {} }; } }
   ` });
   });
@@ -332,4 +353,90 @@ test("when the timer reaches zero the last answer is saved and the attempt is su
   await expect(page.getByText(/still being reviewed by a person/).first()).toBeVisible();
   await expect(page.getByText("result_awaiting_review", { exact: true })).toHaveCount(0);
   expect(errors).toEqual([]);
+});
+
+test("a browser without camera/microphone APIs gets a friendly message, never an engine error (BRW-07)", async ({ page }) => {
+  const { calls, errors } = await examWorkspace(page, { noMediaDevices: true });
+  await expect(page.getByTestId("media-unavailable")).toContainText("secure (https) connection");
+  await page.getByLabel(/I consent to this exam monitoring/).check();
+  await page.getByRole("button", { name: "Enable camera", exact: true }).click();
+  await expect(page.locator(".err").filter({ hasText: /secure \(https\) connection/ })).toBeVisible();
+  await expect(page.getByText(/undefined is not an object|Cannot read properties of undefined/)).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Start Initial exam · 40 minutes" })).toBeDisabled();
+  expect(calls.some((call) => call.path === "/attempts")).toBe(false);
+  expect(errors).toEqual([]);
+});
+
+test("an entire-screen share that the browser cannot verify is accepted as an advisory flag (BRW-02)", async ({ page }) => {
+  const { calls, errors } = await examWorkspace(page, { surfaceReportable: false });
+  await permissions(page);
+  await expect(page.getByText(/could not confirm that the entire screen is shared/)).toBeVisible();
+  await page.getByRole("button", { name: "Start Initial exam · 40 minutes" }).click();
+  await expect(page.getByRole("heading", { name: "MOCK Fundamental test question 0" })).toBeVisible();
+  const share = calls.find((call) => call.path.endsWith("/event") && call.body?.type === "screen_share_started");
+  expect(share.body.metadata.surface).toBe("unverified");
+  expect(typeof share.body.metadata.browser_family).toBe("string");
+  expect(typeof share.body.metadata.keyboard_lock).toBe("boolean");
+  expect(errors).toEqual([]);
+});
+
+test("sharing a single window is refused with an actionable message (BRW-02)", async ({ page }) => {
+  await examWorkspace(page, { surface: "window" });
+  await page.getByLabel(/I consent to this exam monitoring/).check();
+  await page.getByRole("button", { name: "Enable screen sharing", exact: true }).click();
+  await expect(page.getByText(/Share your entire screen/).first()).toBeVisible();
+  await expect(page.getByRole("button", { name: "Enable screen sharing", exact: true })).toBeVisible();
+  const options = await page.evaluate(() => window.examPermissionCalls.shareOptions);
+  expect(options.video.displaySurface).toBe("monitor");
+  expect(options.selfBrowserSurface).toBe("exclude");
+});
+
+test("if the on-device vision models cannot load, the exam can still start and a person reviews (BRW-05)", async ({ page }) => {
+  const { calls, errors } = await examWorkspace(page, { failModels: true });
+  await expect(page.getByText(/Face & phone detection unavailable/)).toBeVisible();
+  await permissions(page);
+  const start = page.getByRole("button", { name: "Start Initial exam · 40 minutes" });
+  await expect(start).toBeEnabled();
+  await start.click();
+  await expect(page.getByRole("heading", { name: "MOCK Fundamental test question 0" })).toBeVisible();
+  await expect.poll(() => calls.some((call) => call.path.endsWith("/event") && call.body?.type === "ai_model_unavailable" && call.body?.metadata?.reason === "vision_unavailable")).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+test("the exam-lock overlay takes focus and makes the exam behind it inert (A11Y-03)", async ({ page }) => {
+  await examWorkspace(page);
+  await permissions(page);
+  await page.getByRole("button", { name: "Start Initial exam · 40 minutes" }).click();
+  await expect(page.getByRole("heading", { name: "MOCK Fundamental test question 0" })).toBeVisible();
+  await page.evaluate(() => document.exitFullscreen());
+  const overlay = page.getByRole("alertdialog");
+  await expect(overlay).toBeVisible();
+  await expect.poll(() => page.evaluate(() => Boolean(document.activeElement?.closest(".exam-lock-overlay")))).toBe(true);
+  expect(await page.evaluate(() => Boolean(document.querySelector(".exam3-main")?.closest("[inert]")))).toBe(true);
+  for (let i = 0; i < 4; i++) {
+    await page.keyboard.press("Tab");
+    expect(await page.evaluate(() => Boolean(document.activeElement?.closest(".exam-lock-overlay")))).toBe(true);
+  }
+  await page.getByRole("button", { name: "Return to full-screen exam" }).click();
+  await expect(overlay).toHaveCount(0);
+  expect(await page.evaluate(() => document.querySelectorAll("[inert]").length)).toBe(0);
+});
+
+test("phones and tablets see the desktop requirement on the dashboard before any exam (BRW-12)", async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem("sb_token", "exam-setup-test");
+    localStorage.setItem("sb_lang", "en");
+    // iPadOS reports a Mac user agent; touch points reveal the tablet.
+    Object.defineProperty(navigator, "userAgent", { value: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15" });
+    Object.defineProperty(navigator, "maxTouchPoints", { configurable: true, get: () => 5 });
+  });
+  await page.route("**/api/**", (route) => {
+    const path = new URL(route.request().url()).pathname.replace(/^\/api/, "");
+    if (path === "/enterprise/me") return route.fulfill({ json: { role: "candidate" } });
+    if (path === "/state") return route.fulfill({ json: { user: { name: "Tablet Candidate", email: "t@example.test" }, consented: true, has_cv: true, confirmed: ["python"], passports: [], attempts: [] } });
+    if (path === "/candidate/profile/status") return route.fulfill({ json: { status: "confirmed" } });
+    return route.fulfill({ json: { items: [] } });
+  });
+  await page.goto("/");
+  await expect(page.getByTestId("desktop-requirement")).toContainText("desktop or laptop");
 });

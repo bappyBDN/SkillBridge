@@ -3,11 +3,16 @@
 	request_body {
 		max_size 6MB
 	}
+	# Same values as frontend/nginx.conf and frontend/vercel.json (HSTS: 1 year +
+	# includeSubDomains). The SPA's CSP comes from the frontend nginx; API and MCP
+	# responses are JSON and get these headers from here.
 	header {
-		Strict-Transport-Security "max-age=31536000"
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options nosniff
 		Referrer-Policy strict-origin-when-cross-origin
 		X-Frame-Options DENY
+		Permissions-Policy "camera=(self), microphone=(self), display-capture=(self), fullscreen=(self), geolocation=(), payment=(), usb=(), serial=(), hid=(), bluetooth=()"
+		-Server
 	}
 	# Send API traffic directly to FastAPI, preserving one trusted proxy hop.
 	# Routing it through frontend nginx would hide the real client IP.

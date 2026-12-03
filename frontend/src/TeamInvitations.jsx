@@ -1,8 +1,12 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
+import { useErrorText } from "./i18n.js";
 import { WorkspaceIcon, WorkspaceLoading } from "./WorkspaceUI.jsx";
 
 export default function TeamInvitations({ onJoined }) {
+  const errText = useErrorText();
+  const errTextRef = useRef(errText);
+  useEffect(() => { errTextRef.current = errText; });
   const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState("");
@@ -13,7 +17,7 @@ export default function TeamInvitations({ onJoined }) {
     setLoading(true);
     setError("");
     api("/company/invitations", { signal: controller.signal }).then((data) => setItems(data.items || []))
-      .catch((e) => { if (!controller.signal.aborted) setError(e.message); })
+      .catch((e) => { if (!controller.signal.aborted) setError(errTextRef.current(e) || "Could not load your invitations."); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [revision]);
@@ -23,7 +27,7 @@ export default function TeamInvitations({ onJoined }) {
     try {
       await api("/company/team/accept/" + encodeURIComponent(invitation.invite_token), { method: "POST" });
       await onJoined();
-    } catch (e) { setError(e.message || "Could not accept the invitation."); }
+    } catch (e) { setError(e?.message || e?.code ? errText(e) : "Could not accept the invitation."); }
     finally { setBusy(""); }
   };
   return <section className="ws-invitation-inbox" aria-label="Your team invitations">

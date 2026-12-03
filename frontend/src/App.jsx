@@ -1,16 +1,20 @@
 import { lazy, Suspense, useEffect, useId, useState, useCallback, useRef, Component } from "react";
 import { api, getToken, sendExitBeacon, setToken } from "./api.js";
 import GoogleSignIn from "./GoogleSignIn.jsx";
-import { LangCtx, LangSetCtx, useT, useSetLang, useLangValue } from "./i18n.js";
+import { currentErrorText, LangCtx, LangSetCtx, useErrorText, useFormat, useT, useSetLang, useLangValue } from "./i18n.js";
 import CandidateProfileWorkspace from "./CandidateProfileWorkspace.jsx";
 import Avatar, { useAvatar } from "./Avatar.jsx";
 import { WorkspaceIcon, WorkspaceLoading, WorkspaceSearch } from "./WorkspaceUI.jsx";
 import AssessmentStatus from "./AssessmentStatus.jsx";
-import SkillCredential from "./SkillCredential.jsx";
+import SkillCredential, { trustLabelText } from "./SkillCredential.jsx";
 import CandidateAccountSettings from "./CandidateAccountSettings.jsx";
 import PasswordReset from "./PasswordReset.jsx";
 import { describeError, errorCode } from "./errors.js";
-import { fmt } from "./format.js";
+import { fmt, formatDate, formatDateTime } from "./format.js";
+import { BRAND, BrandMark } from "./brand.jsx";
+import { useModalIsolation } from "./modalA11y.js";
+import { browserContext, displayMediaOptions, exitFullscreen, fullscreenElement, fullscreenSupported, isMobileOrTablet, mediaDevicesAvailable, missingBrowserFeatures, onFullscreenChange, requestFullscreen, screenCaptureAvailable, sharedDisplaySurface } from "./browserSupport.js";
+import { confirmDiscardUnsaved } from "./unsavedChanges.js";
 import { statusTone } from "./status.js";
 import ConfirmDialog from "./ConfirmDialog.jsx";
 import { canRespondToInvite, canWithdrawApplication, humanizeStatus, inviteAwaitingResponse, inviteDeadlinePassed, normalizeInvites } from "./applications.js";
@@ -31,7 +35,6 @@ import {
 import { ServerNotificationItem, useServerNotifications } from "./NotificationCenter.jsx";
 import useExamDevices, { trackLive } from "./useExamDevices.js";
 import useExamMonitoring from "./useExamMonitoring.js";
-import AIInterviewCards from "./AIInterviewCards.jsx";
 
 // Every exam is proctored (camera, microphone, screen share, full-screen).
 // Only attempts saved before proctoring existed are marked otherwise.
@@ -46,6 +49,8 @@ const HiringWorkspace = lazy(() => import("./HiringWorkspace.jsx"));
 const McpConsole = lazy(() => import("./McpConsole.jsx"));
 const AgentConsole = lazy(() => import("./AgentConsole.jsx"));
 const VoiceInterview = lazy(() => import("./VoiceInterview.jsx"));
+// Interview cards pull in the bilingual interview strings; keep them out of the main chunk.
+const AIInterviewCards = lazy(() => import("./AIInterviewCards.jsx"));
 
 const SAMPLE_CV = `Sadia Rahman
 House 14, Road 3, Mirpur, Dhaka
@@ -57,6 +62,18 @@ Skills: SQL, Python, Excel, Git. Presentation and report writing for class proje
 (Synthetic sample CV for demo purposes.)`;
 
 /* ---------- small helpers ---------- */
+// Screen-share request with Chromium "entire screen" hints (BRW-02).
+const screenShareOptions = () => {
+  const options = displayMediaOptions();
+  return { ...options, video: options.video === true ? { frameRate: 5 } : { ...options.video, frameRate: 5 } };
+};
+const companyInitials = (name) =>
+  String(name || "")
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((word) => word[0].toUpperCase())
+    .join("") || "•";
 const STEPS = ["profile", "assess", "gap", "learn", "retest", "passport"];
 
 function Err({ e }) {
@@ -243,8 +260,7 @@ function Landing({ onAuthed }) {
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
-  const [mfaChallenge, setMfaChallenge] = useState("");
-  const [mfaCode, setMfaCode] = useState("");
+  const authShell = useRef(null);
   const isRegister = mode === "register";
   const score = passwordScore(f.password);
   const confirmMismatch = isRegister && f.confirm && f.confirm !== f.password;
@@ -263,6 +279,7 @@ function Landing({ onAuthed }) {
     window.addEventListener("hashchange", syncMode);
     return () => window.removeEventListener("hashchange", syncMode);
   }, []);
+  useModalIsolation(authShell, authOpen);
   useEffect(() => {
     if (!authOpen) return undefined;
     const onKey = (e) => {
@@ -279,7 +296,6 @@ function Landing({ onAuthed }) {
   const changeMode = (next) => {
     setErr(null);
     setNotice("");
-    setMfaChallenge("");
     setMode(next);
   };
   const openAuth = (next, role) => {
@@ -311,32 +327,21 @@ function Landing({ onAuthed }) {
     }
     setBusy(true);
     try {
-      if (mfaChallenge) {
-        const r = await api("/auth/mfa/verify", {
-          method: "POST",
-          body: { challenge: mfaChallenge, code: mfaCode },
-        });
-        setToken(r.token);
-        onAuthed();
-        return;
-      }
+      // Two-step sign-in and email verification are not part of this product
+      // (user decision): a correct email and password always returns a session.
       const r = await api(isRegister ? "/auth/register" : "/auth/login", {
         method: "POST",
         body: isRegister
           ? { name: f.name, email: f.email, password: f.password, role: f.role }
           : { email: f.email, password: f.password },
       });
-      if (r.mfa_required) {
-        setMfaChallenge(r.challenge);
-        return;
-      }
       if (r.token) {
         setToken(r.token);
         onAuthed();
         return;
       }
-      // Registration was accepted without an immediate session (email verification).
-      setNotice(r.message || L.verifySent);
+      // Registration accepted without an immediate session: ask to sign in.
+      setNotice(L.verifySent);
       changeMode("login");
     } catch (x) {
       setErr(x);
@@ -918,8 +923,8 @@ function Landing({ onAuthed }) {
       <footer className="lp-footer" id="legal">
         <div className="lp-footer-top">
           <div className="lp-footer-brand">
-            <span className="lp-footer-mark">S</span>
-            <strong>TalentForge</strong>
+            <BrandMark className="lp-footer-mark" />
+            <strong>{BRAND.name}</strong>
             <p>{H.footTag}</p>
           </div>
           <div className="lp-footer-cols">
@@ -959,7 +964,14 @@ function Landing({ onAuthed }) {
             if (e.target === e.currentTarget) closeAuth();
           }}
         >
-          <div className="lp-auth-shell">
+          <div
+            className="lp-auth-shell"
+            ref={authShell}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="lp-auth-title"
+            aria-describedby="lp-auth-sub"
+          >
             <button
               type="button"
               className="lp-auth-close"
@@ -968,14 +980,9 @@ function Landing({ onAuthed }) {
             >
               ×
             </button>
-            <div
-              className="sb-auth-card"
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="lp-auth-title"
-            >
+            <div className="sb-auth-card">
               <div className="sb-auth-card-top">
-                <span className="sb-auth-mark">S</span>
+                <BrandMark className="sb-auth-mark" />
                 <span className="sb-auth-secure">
                   <span /> {L.authSecure}
                 </span>
@@ -987,7 +994,7 @@ function Landing({ onAuthed }) {
                 <h2 id="lp-auth-title">
                   {isRegister ? L.authTitleRegister : L.authTitleLogin}
                 </h2>
-                <p>{isRegister ? L.authSubRegister : L.authSubLogin}</p>
+                <p id="lp-auth-sub">{isRegister ? L.authSubRegister : L.authSubLogin}</p>
               </div>
               <div className="sb-auth-tabs" role="tablist" aria-label="Account access">
                 <button
@@ -1063,47 +1070,47 @@ function Landing({ onAuthed }) {
                     placeholder="you@example.com"
                   />
                 </label>
-                {!mfaChallenge && (
-                  <label>
-                    {L.labelPassword}
-                    <div className="sb-password-field">
-                      <input
-                        type={showPassword ? "text" : "password"}
-                        value={f.password}
-                        onChange={set("password")}
-                        required
-                        minLength={isRegister ? 8 : 1}
-                        maxLength={128}
-                        autoComplete={isRegister ? "new-password" : "current-password"}
-                        placeholder={isRegister ? "At least 8 characters" : ""}
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowPassword((v) => !v)}
-                        aria-label={showPassword ? L.hide : L.show}
-                      >
-                        {showPassword ? L.hide : L.show}
-                      </button>
-                    </div>
-                    {isRegister && (
-                      <>
-                        <div className={"sb-strength s" + score} aria-hidden="true">
-                          <span />
-                          <span />
-                          <span />
-                          <span />
-                        </div>
-                        <small className="sb-hint">{L.passwordHint}</small>
-                      </>
-                    )}
-                  </label>
-                )}
-                {!isRegister && !mfaChallenge && (
+                <label>
+                  {L.labelPassword}
+                  <div className="sb-password-field">
+                    <input
+                      type={showPassword ? "text" : "password"}
+                      value={f.password}
+                      onChange={set("password")}
+                      required
+                      minLength={isRegister ? 8 : 1}
+                      maxLength={128}
+                      autoComplete={isRegister ? "new-password" : "current-password"}
+                      aria-describedby={isRegister ? "lp-password-hint" : undefined}
+                      placeholder={isRegister ? L.passwordHint : ""}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      aria-label={showPassword ? L.hide : L.show}
+                      aria-pressed={showPassword}
+                    >
+                      {showPassword ? L.hide : L.show}
+                    </button>
+                  </div>
+                  {isRegister && (
+                    <>
+                      <div className={"sb-strength s" + score} aria-hidden="true">
+                        <span />
+                        <span />
+                        <span />
+                        <span />
+                      </div>
+                      <small className="sb-hint" id="lp-password-hint">{L.passwordHint}</small>
+                    </>
+                  )}
+                </label>
+                {!isRegister && (
                   <a className="sb-forgot-link" href="#/reset-password">
                     {t("settingsForgotPassword")}
                   </a>
                 )}
-                {isRegister && !mfaChallenge && (
+                {isRegister && (
                   <label>
                     {L.confirmPassword}
                     <input
@@ -1112,21 +1119,10 @@ function Landing({ onAuthed }) {
                       onChange={set("confirm")}
                       required
                       autoComplete="new-password"
+                      aria-invalid={confirmMismatch ? "true" : undefined}
+                      aria-describedby={confirmMismatch ? "lp-confirm-error" : undefined}
                     />
-                    {confirmMismatch && <small className="err">{L.passwordMismatch}</small>}
-                  </label>
-                )}
-                {mfaChallenge && (
-                  <label>
-                    Authenticator code
-                    <input
-                      value={mfaCode}
-                      onChange={(e) => setMfaCode(e.target.value)}
-                      required
-                      inputMode="numeric"
-                      autoComplete="one-time-code"
-                      placeholder="123456"
-                    />
+                    {confirmMismatch && <small className="err" id="lp-confirm-error" role="alert">{L.passwordMismatch}</small>}
                   </label>
                 )}
                 {notice && (
@@ -1141,31 +1137,24 @@ function Landing({ onAuthed }) {
                 >
                   {busy
                     ? L.submitting
-                    : mfaChallenge
-                      ? "Verify code"
-                      : isRegister
-                        ? L.submitRegister
-                        : L.submitLogin}
-                  <span>→</span>
+                    : isRegister
+                      ? L.submitRegister
+                      : L.submitLogin}
+                  <span aria-hidden="true">→</span>
                 </button>
               </form>
-              {!mfaChallenge && (
-                <GoogleSignIn
-                  role={f.role}
-                  mode={mode}
-                  disabled={busy}
-                  onError={setErr}
-                  onResult={(r) => {
-                    setErr(null);
-                    if (r.mfa_required) {
-                      setMfaChallenge(r.challenge);
-                      return;
-                    }
-                    setToken(r.token);
-                    onAuthed();
-                  }}
-                />
-              )}
+              <GoogleSignIn
+                role={f.role}
+                mode={mode}
+                disabled={busy}
+                onError={setErr}
+                onResult={(r) => {
+                  setErr(null);
+                  if (!r?.token) return;
+                  setToken(r.token);
+                  onAuthed();
+                }}
+              />
               <div className="sb-auth-switch">
                 {isRegister ? L.switchHave : L.switchNew}{" "}
                 <button
@@ -1187,6 +1176,22 @@ function Landing({ onAuthed }) {
   );
 }
 
+/**
+ * Exams need a desktop browser. Phones and tablets (including iPadOS, which
+ * reports a Mac user agent) see this before consent and on the dashboard,
+ * not only after they reach the exam setup (BRW-12).
+ */
+function DesktopRequirementNotice() {
+  const t = useT();
+  if (!isMobileOrTablet()) return null;
+  return (
+    <div className="sb-device-notice" role="note" data-testid="desktop-requirement">
+      <strong>{t("desktopRequiredTitle")}</strong>
+      <p>{t("desktopRequiredBody")}</p>
+    </div>
+  );
+}
+
 /* ---------- consent ---------- */
 function Consent({ lang, onDone }) {
   const t = useT();
@@ -1203,6 +1208,7 @@ function Consent({ lang, onDone }) {
   return (
     <section className="card narrow">
       <h2>{t("consentTitle")}</h2>
+      <DesktopRequirementNotice />
       <ul className="consent">
         {t("consentItems").map((x, i) => (
           <li key={i}>{x}</li>
@@ -1639,6 +1645,22 @@ function flushExamEventsOnExit(aid, events) {
   }
 }
 
+/**
+ * POST one exam event. The server answers 409 attempt_state_conflict when the
+ * attempt changed underneath a write (another request won a race); that is
+ * retried silently a couple of times before the caller sees the 409.
+ */
+async function postExamEvent(attemptId, body) {
+  for (let tryNo = 0; ; tryNo++) {
+    try {
+      return await api(`/attempts/${attemptId}/event`, { method: "POST", body });
+    } catch (error) {
+      if (error?.status !== 409 || errorCode(error) !== "attempt_state_conflict" || tryNo >= 2) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 300 * (tryNo + 1)));
+    }
+  }
+}
+
 function useExamIntegrity(initial, screenStream) {
   const t = useT();
   const aid = initial.attempt_id;
@@ -1652,7 +1674,7 @@ function useExamIntegrity(initial, screenStream) {
     ),
   );
   const [fullscreenActive, setFullscreenActive] = useState(
-    Boolean(document.fullscreenElement),
+    Boolean(fullscreenElement()),
   );
   const [notice, setNotice] = useState("");
   const [shareError, setShareError] = useState("");
@@ -1671,7 +1693,7 @@ function useExamIntegrity(initial, screenStream) {
       while (pendingEvents.current.length) {
         const item = pendingEvents.current[0];
         try {
-          await api(`/attempts/${aid}/event`, { method: "POST", body: item });
+          await postExamEvent(aid, item);
           pendingEvents.current.shift();
         } catch (error) {
           // A 409 means this event is stale (replayed sequence or a session that
@@ -1700,7 +1722,10 @@ function useExamIntegrity(initial, screenStream) {
         session_id: sessionId.current,
         seq: ++sequence.current,
         client_ts: Date.now(),
-        metadata,
+        // Browser family and Keyboard Lock availability go last so they never
+        // displace the event's own keys; reviewers use them to calibrate
+        // full-screen/blur counts across browsers (BRW-13). Advisory only.
+        metadata: { ...metadata, ...browserContext() },
       };
       pendingEvents.current.push(event);
       flushEvents();
@@ -1802,7 +1827,7 @@ function useExamIntegrity(initial, screenStream) {
         e.preventDefault();
         e.stopPropagation();
         report("blur", { reason: "browser_navigation_shortcut_blocked" });
-        setNotice("Switching tabs or windows is not allowed during the exam.");
+        setNotice(t("examSwitchBlocked"));
       }
     };
     const context = (e) => {
@@ -1835,7 +1860,7 @@ function useExamIntegrity(initial, screenStream) {
       report(visible ? "tab_visible" : "tab_hidden");
     };
     const fullscreen = () => {
-      const active = Boolean(document.fullscreenElement);
+      const active = Boolean(fullscreenElement());
       setFullscreenActive(active);
       if (active) {
         report("fullscreen_enter");
@@ -1852,7 +1877,8 @@ function useExamIntegrity(initial, screenStream) {
       e.returnValue = "";
       return "";
     };
-    if (document.fullscreenElement) lockExamKeyboard();
+    if (fullscreenElement()) lockExamKeyboard();
+    const offFullscreen = onFullscreenChange(fullscreen);
     document.addEventListener("copy", clipboard, true);
     document.addEventListener("cut", clipboard, true);
     document.addEventListener("paste", clipboard, true);
@@ -1864,10 +1890,10 @@ function useExamIntegrity(initial, screenStream) {
     document.addEventListener("selectstart", selection, true);
     document.addEventListener("auxclick", auxclick, true);
     document.addEventListener("visibilitychange", visibility);
-    document.addEventListener("fullscreenchange", fullscreen);
     window.addEventListener("blur", blur);
     window.addEventListener("beforeunload", unload);
     return () => {
+      offFullscreen();
       document.removeEventListener("copy", clipboard, true);
       document.removeEventListener("cut", clipboard, true);
       document.removeEventListener("paste", clipboard, true);
@@ -1879,7 +1905,6 @@ function useExamIntegrity(initial, screenStream) {
       document.removeEventListener("selectstart", selection, true);
       document.removeEventListener("auxclick", auxclick, true);
       document.removeEventListener("visibilitychange", visibility);
-      document.removeEventListener("fullscreenchange", fullscreen);
       window.removeEventListener("blur", blur);
       window.removeEventListener("beforeunload", unload);
       try { navigator.keyboard?.unlock?.(); } catch { /* unsupported */ }
@@ -1908,7 +1933,7 @@ function useExamIntegrity(initial, screenStream) {
     if (reportedStream.current !== screenStream) {
       reportedStream.current = screenStream;
       report("screen_share_started", {
-        surface: track.getSettings?.().displaySurface || "unknown",
+        surface: sharedDisplaySurface(screenStream),
       });
     }
     // Some browsers report the track state a tick after the picker closes, and an
@@ -1917,7 +1942,7 @@ function useExamIntegrity(initial, screenStream) {
     const timer = setInterval(sync, 1000);
     track.addEventListener("ended", ended);
     const mute = () => { sync(); if (isProctored(initial.proctoring)) report("screen_share_unavailable", { reason: "screen_track_muted" }); };
-    const unmute = () => { sync(); if (isProctored(initial.proctoring)) report("screen_share_started", { surface: track.getSettings?.().displaySurface || "unknown" }); };
+    const unmute = () => { sync(); if (isProctored(initial.proctoring)) report("screen_share_started", { surface: sharedDisplaySurface(screenStream) }); };
     track.addEventListener("mute", mute);
     track.addEventListener("unmute", unmute);
     return () => {
@@ -1929,12 +1954,10 @@ function useExamIntegrity(initial, screenStream) {
   }, [screenStream, report, t, initial.proctoring]);
   const restartFullscreen = async () => {
     try {
-      if (!document.documentElement.requestFullscreen)
-        throw new Error(t("fullscreenUnsupported"));
-      await document.documentElement.requestFullscreen();
-      setFullscreenActive(Boolean(document.fullscreenElement));
+      await requestFullscreen();
+      setFullscreenActive(Boolean(fullscreenElement()));
     } catch (e) {
-      setShareError(e.message || t("fullscreenRequired"));
+      setShareError(e?.message === "fullscreen_unsupported" ? t("fullscreenUnsupported") : t("fullscreenRequired"));
     }
   };
   return {
@@ -2038,7 +2061,7 @@ function LocalProctor({ cameraStream, report, inline = false, onDetections }) {
         await video.play();
         if (!cancelled) setCameraStatus("Camera preview live");
       } catch (previewError) {
-        if (!cancelled) setCameraStatus("Preview blocked: " + (previewError?.message || "click to allow playback"));
+        if (!cancelled) setCameraStatus(previewError?.name === "NotAllowedError" ? "Preview blocked · click the page to allow playback" : "Preview could not start · check the camera");
       }
     };
     const onVideoReady = () => { if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) playPreview(); };
@@ -2111,8 +2134,9 @@ function LocalProctor({ cameraStream, report, inline = false, onDetections }) {
           timer = requestAnimationFrame(loop);
         };
         loop();
-      } catch (e) {
-        if (!cancelled) setStatus("Local AI unavailable: " + (e?.message || "model load failed"));
+      } catch {
+        // Engine errors are not shown; the advisory event lets a person review.
+        if (!cancelled) setStatus("Local AI unavailable · a person reviews the exam events instead");
         report("ai_model_unavailable", { reason: "model_load_failed", local_only: true });
       }
     };
@@ -2188,6 +2212,7 @@ function LocalProctor({ cameraStream, report, inline = false, onDetections }) {
 const EXAM_GRACE_SECONDS = 30;
 function AdaptiveExamRun({ initial, onFinished, screenStream, cameraStream, micStream }) {
   const t = useT();
+  const errorText = useErrorText();
   // Long-lived listeners read the current language through a ref so they
   // are not re-registered on every render.
   const tRef = useRef(t);
@@ -2203,7 +2228,7 @@ function AdaptiveExamRun({ initial, onFinished, screenStream, cameraStream, micS
   const [unlimitedTime, setUnlimitedTime] = useState(Boolean(initial.unlimited_time));
   const [stream, setStream] = useState(screenStream || null);
   const [shareActive, setShareActive] = useState(Boolean(screenStream?.getVideoTracks().some((track) => track.readyState === "live")));
-  const [fullscreenActive, setFullscreenActive] = useState(Boolean(document.fullscreenElement));
+  const [fullscreenActive, setFullscreenActive] = useState(Boolean(fullscreenElement()));
   const [shareNotice, setShareNotice] = useState("");
   const [integrityNotice, setIntegrityNotice] = useState("");
   const aid = v.attempt_id;
@@ -2217,7 +2242,7 @@ function AdaptiveExamRun({ initial, onFinished, screenStream, cameraStream, micS
       while (pendingEvents.current.length) {
         const item = pendingEvents.current[0];
         try {
-          await api(`/attempts/${aid}/event`, { method: "POST", body: item });
+          await postExamEvent(aid, item);
           pendingEvents.current.shift();
         } catch (error) {
           // A 409 means this event is stale (replayed sequence or a session that
@@ -2237,7 +2262,7 @@ function AdaptiveExamRun({ initial, onFinished, screenStream, cameraStream, micS
   const report = useCallback((type, metadata = {}) => {
     const item = {
       type, session_id: sessionId.current, seq: ++sequence.current,
-      client_ts: Date.now(), metadata
+      client_ts: Date.now(), metadata: { ...metadata, ...browserContext() },
     };
     pendingEvents.current.push(item);
     flushEvents();
@@ -2350,7 +2375,7 @@ function AdaptiveExamRun({ initial, onFinished, screenStream, cameraStream, micS
     };
     const keyboard = (event) => {
       const key = String(event.key || "").toLowerCase();
-      if (key === "f11" || (key === "escape" && document.fullscreenElement)) {
+      if (key === "f11" || (key === "escape" && fullscreenElement())) {
         event.preventDefault();
         event.stopPropagation();
       }
@@ -2376,7 +2401,7 @@ function AdaptiveExamRun({ initial, onFinished, screenStream, cameraStream, micS
     const blur = () => report("blur");
     const visibility = () => { report(document.visibilityState === "hidden" ? "tab_hidden" : "tab_visible"); };
     const fullscreen = () => {
-      const active = Boolean(document.fullscreenElement);
+      const active = Boolean(fullscreenElement());
       setFullscreenActive(active);
       if (!active) {
         report("fullscreen_exit");
@@ -2400,10 +2425,11 @@ function AdaptiveExamRun({ initial, onFinished, screenStream, cameraStream, micS
     document.addEventListener("click", blockOutsideExam, true);
     document.addEventListener("contextmenu", contextMenu, true);
     document.addEventListener("visibilitychange", visibility);
-    document.addEventListener("fullscreenchange", fullscreen);
+    const offFullscreen = onFullscreenChange(fullscreen);
     window.addEventListener("blur", blur);
     window.addEventListener("focus", focus);
     return () => {
+      offFullscreen();
       document.removeEventListener("copy", clipboard, true);
       document.removeEventListener("cut", clipboard, true);
       document.removeEventListener("paste", clipboard, true);
@@ -2411,7 +2437,6 @@ function AdaptiveExamRun({ initial, onFinished, screenStream, cameraStream, micS
       document.removeEventListener("click", blockOutsideExam, true);
       document.removeEventListener("contextmenu", contextMenu, true);
       document.removeEventListener("visibilitychange", visibility);
-      document.removeEventListener("fullscreenchange", fullscreen);
       window.removeEventListener("blur", blur);
       window.removeEventListener("focus", focus);
     };
@@ -2448,7 +2473,7 @@ function AdaptiveExamRun({ initial, onFinished, screenStream, cameraStream, micS
     if (!track) return;
     const ended = () => {
       report("camera_stopped", { reason: "video_track_ended" });
-      setIntegrityNotice("Webcam disconnected. This interruption has been recorded.");
+      setIntegrityNotice(tRef.current("examWebcamDisconnected"));
     };
     track.addEventListener("ended", ended);
     return () => track.removeEventListener("ended", ended);
@@ -2458,30 +2483,27 @@ function AdaptiveExamRun({ initial, onFinished, screenStream, cameraStream, micS
   useEffect(() => () => {
     stream?.getTracks().forEach((track) => track.stop());
   }, [stream]);
-  useEffect(() => () => {
-    if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
-  }, []);
+  useEffect(() => () => { exitFullscreen(); }, []);
 
   const q = v.question;
   const restartFullscreen = async () => {
     try {
-      if (!document.documentElement.requestFullscreen) throw new Error(t("fullscreenUnsupported"));
-      await document.documentElement.requestFullscreen();
-      setFullscreenActive(Boolean(document.fullscreenElement));
+      await requestFullscreen();
+      setFullscreenActive(Boolean(fullscreenElement()));
       setIntegrityNotice("");
-    } catch (e) {
-      setShareNotice(e.message || t("fullscreenUnsupported"));
+    } catch {
+      setShareNotice(t("fullscreenUnsupported"));
     }
   };
   const restartShare = async () => {
     try {
-      if (!navigator.mediaDevices?.getDisplayMedia) throw new Error(t("shareUnsupported"));
-      const nextStream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 5 }, audio: false });
-      const surface = nextStream.getVideoTracks()[0]?.getSettings?.().displaySurface || "unknown";
-      if (surface !== "monitor") {
+      if (!screenCaptureAvailable()) throw new Error(t("shareUnsupported"));
+      const nextStream = await navigator.mediaDevices.getDisplayMedia(screenShareOptions());
+      const surface = sharedDisplaySurface(nextStream);
+      if (surface !== "monitor" && surface !== "unverified") {
         nextStream.getTracks().forEach((track) => track.stop());
         report("wrong_share_surface", { surface });
-        throw new Error("Please share your entire screen (not a tab or window).");
+        throw new Error(t("entire_screen_required"));
       }
       report("screen_share_started", { surface });
       setStream(nextStream);
@@ -2489,7 +2511,7 @@ function AdaptiveExamRun({ initial, onFinished, screenStream, cameraStream, micS
       setShareNotice("");
       setIntegrityNotice("");
     } catch (e) {
-      setShareNotice(e.message || t("shareRequired"));
+      setShareNotice(e?.name === "NotAllowedError" ? t("sharePermissionDenied") : errorText(e) || t("shareRequired"));
       report("screen_share_unavailable");
     }
   };
@@ -2528,11 +2550,11 @@ function AdaptiveExamRun({ initial, onFinished, screenStream, cameraStream, micS
   return (
     <section className="card exam">
       {timeUp && (
-        <div className="exam-lock-overlay exam-timeup-overlay" role="alertdialog" aria-modal="true" aria-labelledby="legacy-timeup-title">
+        <ExamLockOverlay className="exam-timeup-overlay" titleId="legacy-timeup-title" describedBy="legacy-timeup-body">
           <div className="exam-lock-card">
             <span className="exam-lock-icon" aria-hidden="true">◷</span>
             <h3 id="legacy-timeup-title">{t("timeUpTitle")}</h3>
-            <p aria-live="assertive">{timeUp === "failed" ? t("timeUpFailed") : t("timeUpSubmitting")}</p>
+            <p id="legacy-timeup-body" aria-live="assertive">{timeUp === "failed" ? t("timeUpFailed") : t("timeUpSubmitting")}</p>
             {timeUp === "failed" && (
               <>
                 <Err e={err} />
@@ -2542,7 +2564,7 @@ function AdaptiveExamRun({ initial, onFinished, screenStream, cameraStream, micS
               </>
             )}
           </div>
-        </div>
+        </ExamLockOverlay>
       )}
       <IntegrityAlerts alerts={alerts} />
       <MicMonitor stream={micStream} onVoice={onVoice} />
@@ -2551,7 +2573,11 @@ function AdaptiveExamRun({ initial, onFinished, screenStream, cameraStream, micS
           {t("q")} {q.index + 1} {t("of")} {q.total}
         </span>
         <progress value={q.index} max={q.total} />
-        <span className={"timer" + (!unlimitedTime && left < 120 ? " low" : "")}>{t("timeLeft")}: {unlimitedTime ? "Unlimited" : fmt(left)}</span>
+        <span className={"timer" + (!unlimitedTime && left < 120 ? " low" : "")}>
+          {t("timeLeft")}: {unlimitedTime ? t("timeUnlimited") : fmt(left)}
+          <LowTimeCue show={!unlimitedTime && left < 120} />
+          <TimeLeftAnnouncer left={left} unlimited={unlimitedTime} />
+        </span>
       </div>
       <div className={"exam-integrity-banner" + (shareActive ? " active" : " warning")} role="status">
         <strong>{shareActive ? t("shareActive") : t("shareStopped")}</strong>
@@ -2601,6 +2627,58 @@ function AdaptiveExamRun({ initial, onFinished, screenStream, cameraStream, micS
  * left). When it reaches zero `onExpire` runs once so the exam can save the
  * last answer and submit. Unlimited-time attempts never expire.
  */
+/**
+ * Blocking exam overlay (A11Y-03): the exam behind it is made inert, focus
+ * moves into the overlay and stays there until it closes.
+ */
+function ExamLockOverlay({ titleId, describedBy, className = "", children }) {
+  const ref = useRef(null);
+  useModalIsolation(ref, true);
+  return (
+    <div
+      ref={ref}
+      className={("exam-lock-overlay " + className).trim()}
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
+      aria-describedby={describedBy}
+    >
+      {children}
+    </div>
+  );
+}
+
+/**
+ * Screen-reader announcements for the exam timer (A11Y-05): "5 minutes left"
+ * and "1 minute left" are each announced once, instead of every tick. The
+ * visible timer adds a text cue so low time is not shown by colour alone.
+ */
+function TimeLeftAnnouncer({ left, unlimited }) {
+  const t = useT();
+  const [message, setMessage] = useState("");
+  const announced = useRef(new Set());
+  const previous = useRef(left);
+  useEffect(() => {
+    if (unlimited) return;
+    const before = previous.current;
+    previous.current = left;
+    for (const [mark, key] of [[300, "timeLeft5"], [60, "timeLeft1"]]) {
+      // Fire when the timer crosses the mark, not when an attempt resumes below it.
+      if (left <= mark && left > 0 && before > mark && !announced.current.has(mark)) {
+        announced.current.add(mark);
+        setMessage(t(key));
+      }
+    }
+  }, [left, unlimited, t]);
+  return <span className="sr-only" role="status" aria-live="assertive" aria-atomic="true">{message}</span>;
+}
+
+function LowTimeCue({ show }) {
+  const t = useT();
+  if (!show) return null;
+  return <span className="timer-low-cue"><span aria-hidden="true">⚠</span> {t("timeLow")}</span>;
+}
+
 function ExamCountdown({ initial, warnAt = 120, onExpire, unlimited = false, unlimitedLabel = "Unlimited" }) {
   const seconds = Math.max(0, Math.floor(Number(initial) || 0));
   const [left, setLeft] = useState(seconds);
@@ -2624,11 +2702,24 @@ function ExamCountdown({ initial, warnAt = 120, onExpire, unlimited = false, unl
     return () => clearInterval(timer);
   }, [seconds, unlimited]);
   if (unlimited) return <b>{unlimitedLabel}</b>;
-  return <b className={left < warnAt ? "low" : ""} role="timer">{fmt(left)}</b>;
+  const low = left < warnAt;
+  return (
+    <>
+      <b className={low ? "low" : ""} role="timer" aria-live="off">{fmt(left)}</b>
+      <LowTimeCue show={low} />
+      <TimeLeftAnnouncer left={left} unlimited={unlimited} />
+    </>
+  );
 }
 
 function GraphRAGExamRun({ initial, onFinished, integrity, cameraStream, micStream, onRestartShare, screenStream, audioContext, devicesReady = true, onRestartCamera, onRestartMic }) {
   const t = useT();
+  // Body class instead of `body:has(.exam3)` so narrow-screen scrolling also
+  // works in browsers without :has() (BRW-10).
+  useEffect(() => {
+    document.body.classList.add("exam3-live");
+    return () => document.body.classList.remove("exam3-live");
+  }, []);
   const proctored = isProctored(initial.proctoring);
   const monitoring = useExamMonitoring({ enabled: proctored, initial, integrity, screenStream, cameraStream, micStream, audioContext });
   const [v, setV] = useState(initial);
@@ -2992,38 +3083,38 @@ function GraphRAGExamRun({ initial, onFinished, integrity, cameraStream, micStre
   return (
     <section className="tech-exam exam3">
       {!timeUp && (integrity.away || !integrity.fullscreenActive) && (
-        <div className="exam-lock-overlay" role="alertdialog" aria-modal="true" aria-labelledby="exam-lock-title">
+        <ExamLockOverlay titleId="exam-lock-title" describedBy="exam-lock-body">
           <div className="exam-lock-card">
             <span className="exam-lock-icon" aria-hidden="true">!</span>
-            <h3 id="exam-lock-title">{!integrity.fullscreenActive ? "You left full-screen" : "You left the exam tab"}</h3>
-            <p>
-              Switching tabs, windows or leaving full-screen is not allowed. This has been recorded for human review
-              {integrity.signals.focus + integrity.signals.fullscreen > 0 ? ` (${integrity.signals.focus + integrity.signals.fullscreen} time${integrity.signals.focus + integrity.signals.fullscreen === 1 ? "" : "s"} so far)` : ""}.
-              It never fails you automatically. Your timer keeps running.
+            <h3 id="exam-lock-title">{!integrity.fullscreenActive ? t("examLockFullscreenTitle") : t("examLockTabTitle")}</h3>
+            <p id="exam-lock-body">
+              {t("examLockBody")}
+              {awayCount > 0 ? " " + t(awayCount === 1 ? "examLockCountOne" : "examLockCountMany").replace("{n}", String(awayCount)) : ""}
+              {" "}{t("examLockAdvisory")}
             </p>
             <div className="exam-lock-actions">
               {!integrity.shareActive && (
-                <button type="button" className="btn ghost" onClick={() => onRestartShare?.()}>Restore screen share</button>
+                <button type="button" className="btn ghost" onClick={() => onRestartShare?.()}>{t("examRestoreShare")}</button>
               )}
               <button
                 type="button"
                 className="btn"
                 onClick={async () => {
-                  if (!document.fullscreenElement) await integrity.restartFullscreen();
-                  if (document.fullscreenElement) integrity.dismissAway();
+                  if (!fullscreenElement()) await integrity.restartFullscreen();
+                  if (fullscreenElement()) integrity.dismissAway();
                 }}
               >
-                {!integrity.fullscreenActive ? "Return to full-screen exam" : "Return to exam"}
+                {!integrity.fullscreenActive ? t("examReturnFullscreen") : t("examReturn")}
               </button>
               <button type="button" className="btn ghost exam-quit" onClick={quit} disabled={busy || quitting}>
-                {quitting ? "Quitting…" : "Quit assessment"}
+                {quitting ? t("quitBusy") : t("examQuitAssessment")}
               </button>
             </div>
           </div>
-        </div>
+        </ExamLockOverlay>
       )}
       {timeUp && (
-        <div className="exam-lock-overlay exam-timeup-overlay" role="alertdialog" aria-modal="true" aria-labelledby="exam-timeup-title" aria-describedby="exam-timeup-body">
+        <ExamLockOverlay className="exam-timeup-overlay" titleId="exam-timeup-title" describedBy="exam-timeup-body">
           <div className="exam-lock-card">
             <span className="exam-lock-icon" aria-hidden="true">◷</span>
             <h3 id="exam-timeup-title">{t("timeUpTitle")}</h3>
@@ -3037,7 +3128,7 @@ function GraphRAGExamRun({ initial, onFinished, integrity, cameraStream, micStre
               </>
             )}
           </div>
-        </div>
+        </ExamLockOverlay>
       )}
       {!proctored && <MicMonitor stream={micStream} onVoice={onVoice} />}
       <header className="exam3-top">
@@ -3268,21 +3359,37 @@ function Result({ aid, next, nextLabel }) {
   const [r, setR] = useState(null);
   const [reviewPage, setReviewPage] = useState(0);
   const [err, setErr] = useState(null);
-  useEffect(() => {
-    api(`/attempts/${aid}/result`).then(setR).catch(setErr);
+  const [retrying, setRetrying] = useState(false);
+  // A successful load always clears an earlier error; a failed poll never
+  // replaces a result that is already on screen (FUNC-03).
+  const load = useCallback(() => {
+    setRetrying(true);
+    return api(`/attempts/${aid}/result`)
+      .then((result) => { setR(result); setErr(null); })
+      .catch(setErr)
+      .finally(() => setRetrying(false));
   }, [aid]);
+  useEffect(() => { load(); }, [load]);
   const waitingForResultReview = Boolean(r && !r.publication?.ready && r.publication?.stage !== "invalidated");
   useEffect(() => {
     if (!waitingForResultReview) return;
-    const timer = setInterval(() => api(`/attempts/${aid}/result`).then(setR).catch(setErr), 15000);
+    const timer = setInterval(load, 15000);
     return () => clearInterval(timer);
-  }, [aid, waitingForResultReview]);
-  if (err) return <Err e={err} />;
-  if (!r) return <p>{t("loading")}</p>;
+  }, [load, waitingForResultReview]);
+  const retryBanner = err ? (
+    <div className="sb-retry-banner" role="alert">
+      <Err e={err} />
+      <button type="button" className="btn sm ghost" onClick={load} disabled={retrying} aria-busy={retrying}>
+        {retrying ? t("loading") : t("retry")}
+      </button>
+    </div>
+  ) : null;
+  if (!r) return err ? retryBanner : <p>{t("loading")}</p>;
   return (
     <section>
       <h2>{t("resultTitle")}</h2>
-      <AssessmentStatus publication={r.publication} objective={r.objective_summary} onRefresh={() => api(`/attempts/${aid}/result`).then(setR).catch(setErr)} />
+      {retryBanner}
+      <AssessmentStatus publication={r.publication} objective={r.objective_summary} onRefresh={load} />
       <div className="card result">
         <div className="bignum">
           <span>{r.overall == null ? "Pending" : r.overall}</span>
@@ -3388,8 +3495,9 @@ function Result({ aid, next, nextLabel }) {
         <div className="card gr-review">
           <h3>Question and answer review</h3>
           <p className="muted">
-            Correct answers are revealed only after submission. Five questions
-            are shown per page.
+            Your answers and the marks awarded after review. Answer keys stay
+            private to protect the question bank. Five questions are shown per
+            page.
           </p>
           <div className="gr-question-table">
             <table>
@@ -3398,7 +3506,6 @@ function Result({ aid, next, nextLabel }) {
                   <th>#</th>
                   <th>Question</th>
                   <th>Your answer</th>
-                  <th>Expected answer / review</th>
                   <th>Marks</th>
                   <th>Status</th>
                 </tr>
@@ -3411,7 +3518,6 @@ function Result({ aid, next, nextLabel }) {
                       <td>{reviewPage * 5 + index + 1}</td>
                       <td>{item.question}</td>
                       <td>{item.answer || "No answer"}</td>
-                      <td>{item.correct_answer || "Pending human review"}</td>
                       <td>
                         {item.awarded_marks == null
                           ? "Pending"
@@ -3573,6 +3679,7 @@ function HonestyOutcome({ attempt }) {
  */
 function ReviewResponseForm({ attempt, onSubmitted }) {
   const t = useT();
+  const format = useFormat();
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState(null);
@@ -3587,7 +3694,7 @@ function ReviewResponseForm({ attempt, onSubmitted }) {
       <div className="attempt-appeal-status review-response-sent" role="status" aria-live="polite">
         <strong>{t("reviewResponseSent")}</strong>
         {response.note && <p>{response.note}</p>}
-        {response.created ? <small>{new Date(Number(response.created) * 1000).toLocaleString()}</small> : null}
+        {response.created ? <small>{format.dateTime(response.created)}</small> : null}
       </div>
     );
   }
@@ -3622,6 +3729,7 @@ function ReviewResponseForm({ attempt, onSubmitted }) {
 
 function AssessmentNotifications({ attempts, onRefresh, unreadKeys, server, serverHighlight, onOpenServer }) {
   const t = useT();
+  const lang = useLangValue();
   const notifications = assessmentNotificationItems(attempts);
   const serverItems = server?.items || [];
   const feed = mergeNotificationFeed(notifications, serverItems);
@@ -3645,9 +3753,7 @@ function AssessmentNotifications({ attempts, onRefresh, unreadKeys, server, serv
       </>
     );
   }
-  const date = (timestamp) => timestamp
-    ? new Date(Number(timestamp) * 1000).toLocaleString()
-    : "";
+  const date = (timestamp) => formatDateTime(timestamp, lang, undefined, "");
   const statusKey = (decision) => `assessmentReview_${decision}`;
   const statusDecision = latest ? attemptOutcome(latest) : "pending";
   const reviewedAt = latest ? Math.max(Number(latest.reviewed_at) || 0, Number(latest.appeal_decided_at) || 0, Number(latest.honesty?.reviewed_at) || 0) : 0;
@@ -3693,6 +3799,7 @@ function AssessmentNotifications({ attempts, onRefresh, unreadKeys, server, serv
 
 function AssessmentRecords({ attempts, onRefresh }) {
   const t = useT();
+  const lang = useLangValue();
   const [filter, setFilter] = useState("all");
   const records = [...attempts].filter((attempt) => attempt.status === "done")
     .sort((a, b) => (b.finished || 0) - (a.finished || 0));
@@ -3711,9 +3818,7 @@ function AssessmentRecords({ attempts, onRefresh }) {
     invalidated: records.filter((attempt) => bucket(attempt) === "invalidated").length,
   };
   const visibleRecords = filter === "all" ? records : records.filter((attempt) => bucket(attempt) === filter);
-  const date = (timestamp) => timestamp
-    ? new Date(Number(timestamp) * 1000).toLocaleString()
-    : "";
+  const date = (timestamp) => formatDateTime(timestamp, lang, undefined, "");
   const filters = [
     ["all", t("allRecords")],
     ["approved", t("assessmentReview_approved")],
@@ -3839,6 +3944,7 @@ const ALERT_MAP = {
   screen_share_stopped: { title: "Screen sharing stopped", detail: "Restore screen sharing to continue.", level: "danger", icon: "▣" },
   screen_share_unavailable: { title: "Screen sharing unavailable", detail: "Restore screen sharing to continue.", level: "danger", icon: "▣" },
   wrong_share_surface: { title: "Wrong surface shared", detail: "Share your entire screen, not a tab or window.", level: "warn", icon: "▣" },
+  screen_surface_unverified: { title: "Shared screen not verifiable", detail: "This browser cannot confirm the entire screen is shared. A person reviews; this is not a finding.", level: "info", icon: "▣" },
   camera_stopped: { title: "Webcam disconnected", detail: "Reconnect the webcam to restore the preview.", level: "danger", icon: "◉" },
   ai_gaze_away: { title: "Eyes away from screen", detail: "On-device gaze estimate flagged a look-away.", level: "info", icon: "◉" },
   ai_no_face: { title: "Face not detected", detail: "Stay centred in the camera frame.", level: "warn", icon: "◉" },
@@ -3850,19 +3956,27 @@ const ALERT_MAP = {
 };
 
 function IntegrityAlerts({ alerts, inline = false }) {
+  const t = useT();
   if (!alerts?.length) return null;
+  // ALERT_MAP keeps level/icon; visible text is translated (UI-05), with the
+  // English map as a fallback for any type without a dictionary entry.
+  const text = (alert, part) => {
+    const key = `alert_${alert.type}_${part}`;
+    const value = t(key);
+    return value === key ? alert[part] : value;
+  };
   return (
     <div className={"integrity-alerts" + (inline ? " inline" : "")} role="status" aria-live="polite">
       {alerts.map((alert) => (
-        <div key={alert.id} className={"integrity-alert " + alert.level} title={alert.detail}>
+        <div key={alert.id} className={"integrity-alert " + alert.level} title={text(alert, "detail")}>
           <span className="integrity-alert-icon" aria-hidden="true">{alert.icon}</span>
           <div>
-            <strong>{alert.title}</strong>
-            {alert.detail && <small>{alert.detail}</small>}
+            <strong>{text(alert, "title")}</strong>
+            {alert.detail && <small>{text(alert, "detail")}</small>}
           </div>
         </div>
       ))}
-      <span className="integrity-alerts-note">Review signals only · never an automatic fail</span>
+      <span className="integrity-alerts-note">{t("alertsNote")}</span>
     </div>
   );
 }
@@ -4199,15 +4313,28 @@ function Exam({ kind, st, refresh, afterResult, afterLabel }) {
   const [screenStream, setScreenStream] = useState(null);
   const [finishedId, setFinishedId] = useState(null);
   const [shareReady, setShareReady] = useState(false);
-  const [fullscreenReady, setFullscreenReady] = useState(Boolean(document.fullscreenElement));
+  const [fullscreenReady, setFullscreenReady] = useState(Boolean(fullscreenElement()));
+  const [shareSurface, setShareSurface] = useState(null);
+  const iesRef = useRef(null);
   const [setupBusy, setSetupBusy] = useState(false);
   const [online, setOnline] = useState(navigator.onLine);
   const initialMode = kind === "pre";
   const [jobDept, setJobDept] = useState("CS/IT");
   const [jobSkills, setJobSkills] = useState([]);
   const [showAllSkills, setShowAllSkills] = useState(false);
-  const mobileDevice = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
-  const browserSupported = Boolean(navigator.mediaDevices?.getDisplayMedia && document.documentElement.requestFullscreen);
+  // iPadOS reports a Mac user agent: touch points catch it too (BRW-12).
+  const mobileDevice = isMobileOrTablet();
+  const browserSupported = screenCaptureAvailable() && fullscreenSupported();
+  // No camera/microphone API at all (insecure origin, in-app browser): explain
+  // instead of surfacing an engine error (BRW-07).
+  const mediaMissing = !mediaDevicesAvailable();
+  // Class on the journey panel instead of `.journey-content:has(> .ies)` (BRW-10).
+  useEffect(() => {
+    const host = iesRef.current?.closest?.(".journey-content");
+    if (!host) return undefined;
+    host.classList.add("journey-has-ies");
+    return () => host.classList.remove("journey-has-ies");
+  });
   const done = st.attempts
     .filter((a) => a.status === "done")
     .sort((a, b) => (a.finished || 0) - (b.finished || 0));
@@ -4230,6 +4357,7 @@ function Exam({ kind, st, refresh, afterResult, afterLabel }) {
   // page opens, in parallel with the candidate reading the consent and granting
   // permissions. Only model files load here; no media is captured.
   const modelStatus = useProctorModelStatus();
+  const visionSettled = modelStatus.vision === "ready" || modelStatus.vision === "error";
   // Every model (face/phone detection and the face-identity model) is always
   // loaded, because the candidate may add a profile photo on this page.
   useEffect(() => {
@@ -4247,11 +4375,7 @@ function Exam({ kind, st, refresh, afterResult, afterLabel }) {
   }, []);
 
   // Keep the setup status in sync if the candidate exits full-screen.
-  useEffect(() => {
-    const syncFullscreen = () => setFullscreenReady(Boolean(document.fullscreenElement));
-    document.addEventListener("fullscreenchange", syncFullscreen);
-    return () => document.removeEventListener("fullscreenchange", syncFullscreen);
-  }, []);
+  useEffect(() => onFullscreenChange(() => setFullscreenReady(Boolean(fullscreenElement()))), []);
 
   // Reflect when the candidate stops screen sharing from the browser toolbar.
   useEffect(() => {
@@ -4279,7 +4403,7 @@ function Exam({ kind, st, refresh, afterResult, afterLabel }) {
   // or exits/enters full-screen. This prevents a stale "not active" step.
   const resyncPermissions = useCallback(() => {
     setShareReady(Boolean(screenStream?.getVideoTracks().some((track) => track.readyState === "live")));
-    setFullscreenReady(Boolean(document.fullscreenElement));
+    setFullscreenReady(Boolean(fullscreenElement()));
   }, [screenStream]);
   useEffect(() => {
     const sync = () => resyncPermissions();
@@ -4301,20 +4425,22 @@ function Exam({ kind, st, refresh, afterResult, afterLabel }) {
     if (proctored && !proctoringConsent) return;
     setErr(null);
     try {
-      if (!navigator.mediaDevices?.getDisplayMedia) throw new Error(t("shareUnsupported"));
-      const requestedStream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: 5 },
-        audio: false,
-      });
+      if (!screenCaptureAvailable()) throw new Error(t("shareUnsupported"));
+      const requestedStream = await navigator.mediaDevices.getDisplayMedia(screenShareOptions());
       const videoTrack = requestedStream.getVideoTracks()[0];
-      if (proctored && videoTrack?.getSettings?.().displaySurface !== "monitor") {
-        requestedStream.getTracks().forEach((track) => track.stop());
-        throw new Error("Share your entire screen. Choose Entire screen in the browser picker, not a tab or window.");
-      }
       if (!videoTrack) {
         requestedStream.getTracks().forEach((track) => track.stop());
-        throw new Error("The browser did not return a screen video track. Choose a screen or window and try again.");
+        throw new Error(t("shareNoTrack"));
       }
+      // "unverified" = this browser cannot report the shared surface (e.g.
+      // Firefox). Accepted as an advisory flag for human review, never a
+      // failure; a reported tab or window is still refused (BRW-02).
+      const surface = sharedDisplaySurface(requestedStream);
+      if (proctored && surface !== "monitor" && surface !== "unverified") {
+        requestedStream.getTracks().forEach((track) => track.stop());
+        throw new Error(t("shareEntireScreen"));
+      }
+      setShareSurface(surface);
       setScreenStream(requestedStream);
       setShareReady(videoTrack.readyState === "live");
     } catch (e) {
@@ -4327,30 +4453,31 @@ function Exam({ kind, st, refresh, afterResult, afterLabel }) {
   const enableFullscreen = async () => {
     setErr(null);
     try {
-      if (!document.documentElement.requestFullscreen) throw new Error(t("fullscreenUnsupported"));
-      await document.documentElement.requestFullscreen();
-      setFullscreenReady(Boolean(document.fullscreenElement));
-      if (!document.fullscreenElement) throw new Error(t("fullscreenRequired"));
+      if (!fullscreenSupported()) throw new Error(t("fullscreenUnsupported"));
+      await requestFullscreen();
+      // Older WebKit resolves before the change event; give it a frame.
+      if (!fullscreenElement()) await new Promise((resolve) => setTimeout(resolve, 150));
+      setFullscreenReady(Boolean(fullscreenElement()));
+      if (!fullscreenElement()) throw new Error(t("fullscreenRequired"));
       lockExamKeyboard();
     } catch (e) {
-      setFullscreenReady(Boolean(document.fullscreenElement));
+      setFullscreenReady(Boolean(fullscreenElement()));
       setErr(e?.name === "NotAllowedError"
         ? new Error(t("fullscreenClickAgain"))
-        : new Error(e.message || t("fullscreenUnsupported")));
+        : e?.message === "fullscreen_unsupported" ? new Error(t("fullscreenUnsupported")) : e);
     }
   };
   const restartShare = async () => {
     try {
-      if (!navigator.mediaDevices?.getDisplayMedia)
+      if (!screenCaptureAvailable())
         throw new Error(t("shareUnsupported"));
-      const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: 5 },
-        audio: false,
-      });
-      if (proctored && stream.getVideoTracks()[0]?.getSettings?.().displaySurface !== "monitor") {
+      const stream = await navigator.mediaDevices.getDisplayMedia(screenShareOptions());
+      const surface = sharedDisplaySurface(stream);
+      if (proctored && surface !== "monitor" && surface !== "unverified") {
         stream.getTracks().forEach((track) => track.stop());
-        throw new Error("Select Entire screen to restore exam monitoring.");
+        throw new Error(t("shareEntireScreen"));
       }
+      setShareSurface(surface);
       // The exam integrity monitor detects the fresh stream and re-asserts the
       // `screen_share_started` event with its own sequence, so the server guard
       // and the on-screen status stay in sync without a sequence conflict.
@@ -4359,24 +4486,27 @@ function Exam({ kind, st, refresh, afterResult, afterLabel }) {
       setErr(null);
       return stream;
     } catch (e) {
-      setErr(new Error(e.message || t("shareRequired")));
+      setErr(e?.name === "NotAllowedError" ? new Error(t("sharePermissionDenied")) : e || new Error(t("shareRequired")));
       return null;
     }
   };
   const start = useCallback(async () => {
     setErr(null);
     const sharing = screenStream?.getVideoTracks().some((track) => track.readyState === "live");
-    const fullscreen = Boolean(document.fullscreenElement);
+    const fullscreen = Boolean(fullscreenElement());
     setShareReady(Boolean(sharing));
     setFullscreenReady(fullscreen);
     const missing = [];
     if (mobileDevice) missing.push("a supported desktop browser");
     if (!browserSupported) missing.push("browser support for screen sharing and full-screen");
+    if (proctored && mediaMissing) missing.push("camera and microphone access (secure, supported browser)");
     if (!navigator.onLine) missing.push("a network connection");
     if (!sharing) missing.push("screen sharing");
     if (!fullscreen) missing.push("full-screen mode");
     if (proctored) {
-      if (modelStatus.vision !== "ready") missing.push("AI models loaded");
+      // A failed model load does not block the exam: it is recorded as an
+      // advisory event for human review (BRW-05). Only "still loading" waits.
+      if (!visionSettled) missing.push("AI models loaded");
       if (!proctoringConsent) missing.push("monitoring consent");
       if (!devices.cameraReady || !trackLive(devices.camera)) missing.push("camera with live frames");
       if (!devices.microphoneReady || !trackLive(devices.microphone, "audio")) missing.push("microphone and sound-level monitoring");
@@ -4425,10 +4555,11 @@ function Exam({ kind, st, refresh, afterResult, afterLabel }) {
         blueprintId = await makeBlueprint();
         if (!blueprintId) return;
       }
-      if (!document.fullscreenElement || !screenStream?.getVideoTracks().some((track) => track.readyState === "live")) {
+      if (!fullscreenElement() || !screenStream?.getVideoTracks().some((track) => track.readyState === "live")) {
         resyncPermissions();
-        throw new Error("Screen sharing or full-screen stopped during setup. Restore both steps, then start again.");
+        throw new Error(t("setupStoppedDuringStart"));
       }
+      const surface = sharedDisplaySurface(screenStream);
       const startAttempt = (id) => api("/attempts", {
         method: "POST",
         body: {
@@ -4451,18 +4582,39 @@ function Exam({ kind, st, refresh, afterResult, afterLabel }) {
       }
       if (v.status === "active") {
         let seq = v.last_event_seq || 0;
-        const bootstrap = [{ type: trackLive(screenStream) ? "screen_share_started" : "screen_share_stopped", metadata: { surface: screenStream.getVideoTracks()[0]?.getSettings?.().displaySurface || "unknown" } }];
-        if (proctored) bootstrap.push({ type: document.fullscreenElement ? "fullscreen_enter" : "fullscreen_exit" },
-          { type: trackLive(devices.camera) ? "camera_started" : "camera_stopped" },
-          { type: trackLive(devices.microphone, "audio") && devices.audioContext?.state === "running" ? "microphone_started" : "microphone_stopped" },
-          { type: identityResult.status === "verified" ? "identity_verified" : identityResult.status === "flagged" ? "identity_mismatch" : "identity_skipped", metadata: { local_only: true, model: "face-api", reason: "advisory_identity_check" } });
-        for (const event of bootstrap) await api(`/attempts/${v.attempt_id}/event`, { method: "POST", body: { ...event, session_id: v.session_id, seq: ++seq, client_ts: Date.now() } });
+        const context = browserContext();
+        const bootstrap = [{ type: trackLive(screenStream) ? "screen_share_started" : "screen_share_stopped", metadata: { surface, ...context } }];
+        if (proctored) bootstrap.push({ type: fullscreenElement() ? "fullscreen_enter" : "fullscreen_exit", metadata: context },
+          { type: trackLive(devices.camera) ? "camera_started" : "camera_stopped", metadata: context },
+          { type: trackLive(devices.microphone, "audio") && devices.audioContext?.state === "running" ? "microphone_started" : "microphone_stopped", metadata: context },
+          { type: identityResult.status === "verified" ? "identity_verified" : identityResult.status === "flagged" ? "identity_mismatch" : "identity_skipped", metadata: { local_only: true, model: "face-api", reason: "advisory_identity_check", ...context } });
+        for (const event of bootstrap) {
+          try {
+            await postExamEvent(v.attempt_id, { ...event, session_id: v.session_id, seq: ++seq, client_ts: Date.now() });
+          } catch (error) {
+            // A stale or conflicting event must not stop the exam from opening.
+            if (error?.status !== 409) throw error;
+          }
+        }
+        // surface "unverified" (BRW-02): the server records the advisory
+        // screen_surface_unverified event itself for human review.
+        // Advisory only: the on-device vision models could not load, so face
+        // and phone flags are unavailable. A person reviews; nothing is
+        // decided automatically (BRW-05). Never blocks the exam.
+        if (proctored && modelStatus.vision === "error") {
+          try {
+            await postExamEvent(v.attempt_id, {
+              type: "ai_model_unavailable", session_id: v.session_id, seq: ++seq, client_ts: Date.now(),
+              metadata: { reason: "vision_unavailable", model: "mediapipe", local_only: true, ...context },
+            });
+          } catch { /* advisory; the exam continues */ }
+        }
         setActive({ ...v, last_event_seq: seq });
       } else {
         screenStream?.getTracks().forEach((track) => track.stop());
         setScreenStream(null);
         if (v.status === "done") setFinishedId(v.attempt_id);
-        if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
+        await exitFullscreen();
         await refresh();
       }
     } catch (e) {
@@ -4470,15 +4622,14 @@ function Exam({ kind, st, refresh, afterResult, afterLabel }) {
     } finally {
       setSetupBusy(false);
     }
-  }, [refresh, screenStream, mobileDevice, browserSupported, act, initialMode, jobDept, jobSkills, resyncPermissions, proctored, proctoringConsent, devices, identityReady, identityResult.status, proctoringPolicy.consent_version, modelStatus.vision]);
+  }, [refresh, screenStream, mobileDevice, browserSupported, mediaMissing, visionSettled, t, act, initialMode, jobDept, jobSkills, resyncPermissions, proctored, proctoringConsent, devices, identityReady, identityResult.status, proctoringPolicy.consent_version, modelStatus.vision]);
   const finished = async (aid, status = "done") => {
     if (status === "done") setFinishedId(aid || active?.attempt_id);
     screenStream?.getTracks().forEach((track) => track.stop());
     devices.stop();
     setScreenStream(null);
     setActive(null);
-    if (document.fullscreenElement && document.exitFullscreen)
-      document.exitFullscreen().catch(() => {});
+    exitFullscreen();
     await refresh();
   };
 
@@ -4495,7 +4646,8 @@ function Exam({ kind, st, refresh, afterResult, afterLabel }) {
     ...(proctored ? [
       // The live face/phone monitor must be loaded before the exam can start,
       // so the exam page itself never waits on a model download.
-      { id: "models", label: "AI models loaded", ok: modelStatus.vision === "ready" },
+      { id: "models", label: "AI models loaded", ok: visionSettled },
+      { id: "media", label: "Camera and microphone access", ok: !mediaMissing },
       { id: "consent", label: "Monitoring consent", ok: proctoringConsent },
       { id: "camera", label: "Camera", ok: devices.cameraReady },
       { id: "microphone", label: "Microphone", ok: devices.microphoneReady },
@@ -4506,15 +4658,15 @@ function Exam({ kind, st, refresh, afterResult, afterLabel }) {
   ];
   const setupMissing = setupRequirements.filter((item) => !item.ok).map((item) => item.label);
   const nextStep = setupRequirements.find((item) => !item.ok)?.id || null;
-  const checklist = setupRequirements.filter((item) => !["desktop", "browser", "network", "models"].includes(item.id));
+  const checklist = setupRequirements.filter((item) => !["desktop", "browser", "network", "models", "media"].includes(item.id));
   const modelChip = (state, label) => state === "ready" ? { cls: "ok", text: `${label} ready` }
-    : state === "error" ? { cls: "bad", text: `${label} failed to load` }
+    : state === "error" ? { cls: "warn", text: `${label} unavailable · ${t("modelsUnavailableAdvisory")}` }
       : { cls: "", text: `Loading ${label.toLowerCase()}…` };
   const aiModels = !proctored ? [] : [
     { id: "vision", ...modelChip(modelStatus.vision, "Face & phone detection") },
     { id: "identity", ...modelChip(modelStatus.identity, "Face verification model") },
   ];
-  const modelsFailed = aiModels.some((item) => item.cls === "bad");
+  const modelsFailed = aiModels.some((item) => item.cls === "warn");
   const skillOptions = (() => {
     const options = new Map();
     (st.profile_skill_items || []).forEach((skill) => {
@@ -4558,7 +4710,7 @@ function Exam({ kind, st, refresh, afterResult, afterLabel }) {
       ? { cls: "warn", mark: "!", title: "Manual review acknowledged", body: "A human reviewer will check your identity. This is not an automatic rejection." }
       : { cls: "", mark: "◉", title: "Identity check pending", body: devices.cameraReady ? "The face check runs automatically. You can also acknowledge manual review." : "Enable the camera to start the face comparison." };
   const renderSetup = ({ resume, title, intro, primaryLabel }) => (
-    <section className="ies">
+    <section className="ies" ref={iesRef}>
       <div className="ies-main">
         <article className="ies-card">
           <div className="ies-card-head">
@@ -4584,6 +4736,10 @@ function Exam({ kind, st, refresh, afterResult, afterLabel }) {
               </button>
             )}
           </div>
+          {mobileDevice && <p className="ies-ready warn sb-browser-reason" role="note"><span aria-hidden="true">!</span>{t("desktopRequiredBody")}</p>}
+          {!mobileDevice && proctored && mediaMissing && <p className="ies-ready warn sb-browser-reason" role="alert" data-testid="media-unavailable"><span aria-hidden="true">!</span>{t("media_devices_unavailable")}</p>}
+          {!mobileDevice && !browserSupported && <p className="ies-ready warn sb-browser-reason" role="note"><span aria-hidden="true">!</span>{t("browserUnsupportedExam")}</p>}
+          {shareReady && shareSurface === "unverified" && <p className="ies-ready warn sb-browser-reason" role="status"><span aria-hidden="true">i</span>{t("shareSurfaceUnverified")}</p>}
           <div className="ies-alert">
             <span aria-hidden="true">i</span>
             <div>
@@ -4645,7 +4801,7 @@ function Exam({ kind, st, refresh, afterResult, afterLabel }) {
                 <LocalProctor cameraStream={devices.camera} report={noopReport} inline />
               </div>
             )}
-            {devices.error && <p className="err" role="alert" style={{ marginTop: 10 }}>{devices.error}</p>}
+            {devices.error && <div style={{ marginTop: 10 }}><Err e={devices.error} /></div>}
           </article>
         )}
 
@@ -4788,7 +4944,7 @@ function Exam({ kind, st, refresh, afterResult, afterLabel }) {
         <article className="ies-card">
           <div className="ies-tips-head"><span aria-hidden="true"><WorkspaceIcon name="info" size={18} /></span><b>Quick tips</b></div>
           <ul className="ies-tips">
-            <li><i aria-hidden="true">✓</i>Use a modern desktop browser (Chrome, Edge, or Firefox).</li>
+            <li><i aria-hidden="true">✓</i>{t("examBrowserTip")}</li>
             {proctored && <li><i aria-hidden="true">✓</i>Allow camera, microphone, entire-screen sharing and full-screen.</li>}
             {!proctored && <li><i aria-hidden="true">✓</i>Allow screen sharing and stay in full-screen.</li>}
             {proctored && <li><i aria-hidden="true">✓</i>Keep your face visible at all times.</li>}
@@ -4852,6 +5008,8 @@ function Exam({ kind, st, refresh, afterResult, afterLabel }) {
 }
 /* ---------- learning path ---------- */
 function Learn({ onNext }) {
+  const t = useT();
+  const format = useFormat();
   const [data, setData] = useState(null),
     [error, setError] = useState(""),
     [busy, setBusy] = useState("");
@@ -4861,7 +5019,7 @@ function Learn({ onNext }) {
       setData(await api("/learning/dashboard"));
       setError("");
     } catch (e) {
-      setError(e.message || "Learning data could not be loaded.");
+      setError(currentErrorText(e) || "Learning data could not be loaded.");
     }
   };
   useEffect(() => {
@@ -4879,7 +5037,7 @@ function Learn({ onNext }) {
       const response = await api("/learning/plan/explain", { method: "POST" });
       setAdviceStatus(response.message || "AI study guidance saved. Course sources and approved scores have not changed.");
       if (response.status === "available") await load();
-    } catch (e) { setAdviceStatus(e.message || "Could not prepare study guidance."); }
+    } catch (e) { setAdviceStatus(currentErrorText(e) || "Could not prepare study guidance."); }
     finally { setBusy(""); }
   };
   const update = async (resource, status) => {
@@ -4891,7 +5049,7 @@ function Learn({ onNext }) {
       });
       await load();
     } catch (e) {
-      setError(e.message || "Progress could not be saved.");
+      setError(currentErrorText(e) || "Progress could not be saved.");
     } finally {
       setBusy("");
     }
@@ -4904,7 +5062,7 @@ function Learn({ onNext }) {
       });
       setError("");
     } catch (e) {
-      setError(e.message || "Feedback could not be saved.");
+      setError(currentErrorText(e) || "Feedback could not be saved.");
     }
   };
   if (!data)
@@ -4918,7 +5076,7 @@ function Learn({ onNext }) {
   const gapsWithoutResources = (data.gap_details || []).filter(
     (gap) => !data.resources.some((resource) => resource.topic === gap.skill),
   );
-  const fmt = (v) => (v ? new Date(v * 1000).toLocaleDateString() : "—");
+  const fmt = (v) => format.date(v);
   return (
     <section className="learn-workspace">
       <div className="learn-hero">
@@ -5040,7 +5198,7 @@ function Learn({ onNext }) {
             for a gap, the catalogue says so instead of inventing one.
           </p>
         </div>
-        <span className="learn-verified">✓ Verified catalogue</span>
+        <span className="learn-verified learn-mock" title={t("learnCuratedHelp")}>{t("learnCuratedBadge")}</span>
         <button className="btn ghost sm" onClick={load}>
           Refresh path
         </button>
@@ -5073,7 +5231,7 @@ function Learn({ onNext }) {
               </div>
               <small>
                 {data.resources.filter((r) => r.topic === topic).length}{" "}
-                verified resources
+                {t("learnCuratedResources")}
               </small>
             </header>
             <div className="learn-resource-grid">
@@ -5094,7 +5252,7 @@ function Learn({ onNext }) {
                     {r.reason && <p className="learn-note">{r.reason}</p>}
                     <div className="learn-resource-meta">
                       <span>{r.estimated_minutes} min</span>
-                      <span>✓ Verified</span>
+                      <span className="chip-mock-inline">{t("learnCuratedChip")}</span>
                     </div>
                     <div className="learn-resource-actions">
                       <button
@@ -5289,7 +5447,7 @@ function Learn({ onNext }) {
           </p>
         )}
       </section>
-      {data.release_history?.length > 0 && <section className="learning-release-history"><h3>Published result revisions</h3><p className="muted">Previous approved scores remain in the record when an administrator publishes a revised result.</p><ul>{data.release_history.map((release) => <li key={release.id}><span>{fmt(release.created)} · revision {release.id.slice(0, 8)}</span><strong>Technical {release.overall ?? "—"}% · honesty {release.honesty_score ?? "—"}/100</strong></li>)}</ul></section>}
+      {data.release_history?.length > 0 && <section className="learning-release-history"><h3>Published result revisions</h3><p className="muted">Previous approved scores remain in the record when an administrator publishes a revised result.</p><ul>{data.release_history.map((release) => <li key={release.id}><span>{fmt(release.created)} · revision {release.id.slice(0, 8)}</span><strong>Technical {release.overall ?? "—"}% · {t("integrityReviewLabel")}: {trustLabelText(t, release.honesty_trust_label || release.trust_label)}</strong></li>)}</ul></section>}
     </section>
   );
 }
@@ -5307,13 +5465,56 @@ function Passport({ st, refresh }) {
   const latest = eligible[0];
   const topics = latest?.topics || {};
   const passports = st.passports || [];
-  const revoke = async (id) => { await api(`/passport/${id}`, { method: "DELETE" }); refresh(); };
+  const format = useFormat();
+  // Revoking is irreversible: confirm first, block double clicks, report
+  // failures instead of leaving an unhandled rejection (FUNC-04).
+  const [revokeTarget, setRevokeTarget] = useState(null);
+  const [revoking, setRevoking] = useState(false);
+  const [actionError, setActionError] = useState(null);
+  const [copyFailed, setCopyFailed] = useState(null);
+  const revoke = async () => {
+    if (!revokeTarget || revoking) return;
+    setRevoking(true);
+    setActionError(null);
+    try {
+      await api(`/passport/${revokeTarget}`, { method: "DELETE" });
+      setRevokeTarget(null);
+      await refresh();
+    } catch (e) {
+      setActionError(e);
+      setRevokeTarget(null);
+    } finally {
+      setRevoking(false);
+    }
+  };
   const link = (id) => `${location.origin}/#/p/${id}`;
-  const copy = async (id) => { try { await navigator.clipboard.writeText(link(id)); setCopied(id); } catch { /* ignore */ } };
+  const copy = async (id) => {
+    setCopyFailed(null);
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("clipboard_unavailable");
+      await navigator.clipboard.writeText(link(id));
+      setCopied(id);
+    } catch {
+      setCopied(null);
+      setCopyFailed(id);
+    }
+  };
   const autoPassports = passports.filter((p) => p.auto && !p.revoked);
   return (
     <section>
       <h2>{t("passportTitle")}</h2>
+      <ConfirmDialog
+        open={Boolean(revokeTarget)}
+        title={t("revokeConfirmTitle")}
+        body={t("revokeConfirmBody")}
+        confirmLabel={revoking ? t("revokeBusy") : t("revoke")}
+        cancelLabel={t("cancel")}
+        busy={revoking}
+        danger
+        onConfirm={revoke}
+        onCancel={() => setRevokeTarget(null)}
+      />
+      <Err e={actionError} />
       <AssessmentStatus publication={journey?.latest_result?.publication} objective={journey?.latest_result?.objective_summary} onRefresh={refresh} />
       {autoPassports.length > 0 && (
         <p className="success-note">{t("passportAutoCreated")}</p>
@@ -5326,9 +5527,9 @@ function Passport({ st, refresh }) {
         {!latest ? <p className="assessment-pending-banner">{t("passportRequiresReviewed")}</p> : <>
           <div className="passport-reviewed-result">
             <div className="passport-reviewed-summary"><span>{t("reviewedResult")}</span><strong>{latest.overall ?? "—"}<small> / 100</small></strong></div>
-            <p>{t("assessmentReview_approved")}{latest.reviewed_at ? ` · ${new Date(Number(latest.reviewed_at) * 1000).toLocaleDateString()}` : ""}</p>
+            <p>{t("assessmentReview_approved")}{latest.reviewed_at ? ` · ${format.date(latest.reviewed_at)}` : ""}</p>
           </div>
-          {latest?.honesty && <p className="note">Approved honesty score: <strong>{latest.honesty.score}/100</strong> · advisory and separate from technical marks.</p>}
+          {latest?.honesty && <p className="note">{t("integrityReviewLabel")}: <strong>{trustLabelText(t, latest.honesty.trust_label)}</strong> · {t("integrityAdvisoryNote")}</p>}
           <p className="passport-skill-note">{t("allReviewedSkillsIncluded")}</p>
           <ul className="gaps passport-skills">{Object.entries(topics).map(([key, topic]) => (
             <li key={key}>
@@ -5350,7 +5551,7 @@ function Passport({ st, refresh }) {
               <li key={p.id}>
                 <code>{link(p.id)}</code>
                 {p.auto && !p.revoked && (
-                  <span className="chip chip-ok">Auto-verified</span>
+                  <span className="chip chip-ok">{t("passportAutoChip")}</span>
                 )}
                 {p.revoked ? (
                   <span className="chip chip-rev">{t("revoked")}</span>
@@ -5361,9 +5562,10 @@ function Passport({ st, refresh }) {
                       <button className="btn ghost sm" onClick={() => copy(p.id)}>{copied === p.id ? t("copied") : t("copy")}</button>
                     </>}
                     {!p.reviewed && <span className="chip chip-rev">{t("passportReviewRequired")}</span>}
-                    <button className="btn ghost sm" onClick={() => revoke(p.id)}>{t("revoke")}</button>
+                    <button className="btn ghost sm" onClick={() => setRevokeTarget(p.id)} disabled={revoking} aria-label={`${t("revoke")}: ${link(p.id)}`}>{revoking && revokeTarget === p.id ? t("revokeBusy") : t("revoke")}</button>
                   </span>
                 )}
+                {copyFailed === p.id && <small className="err" role="alert">{t("copyFailed")}</small>}
               </li>
             ))}
           </ul>
@@ -5466,14 +5668,8 @@ function CandidateAssessmentResults({ attempts }) {
   const other = done
     .filter((a) => !latest || a.id !== latest.id)
     .sort((a, b) => (b.finished || 0) - (a.finished || 0));
-  const date = (v) =>
-    v
-      ? new Date(Number(v) * 1000).toLocaleDateString(undefined, {
-          year: "numeric",
-          month: "short",
-          day: "numeric",
-        })
-      : "Date unavailable";
+  const format = useFormat();
+  const date = (v) => format.date(v, undefined, "Date unavailable");
   const label = (a) =>
     a.kind === "pre" ? "Initial assessment" : a.kind === "post" ? "Reassessment" : "Assessment";
   const status = (a) =>
@@ -5560,7 +5756,7 @@ function CandidateProfileOnboarding({ onSaved, ownerKey }) {
       const result = await api("/candidate/profile/status");
       setStatus(result.status || "not_created");
     } catch (e) {
-      setError(e.message || "Could not check profile status");
+      setError(currentErrorText(e) || "Could not check profile status");
       setStatus("error");
     }
   };
@@ -5597,7 +5793,7 @@ function CandidateProfileOnboarding({ onSaved, ownerKey }) {
 
       setStatus("draft");
     } catch (e) {
-      setError(e.message || "Could not start manual profile");
+      setError(currentErrorText(e) || "Could not start manual profile");
     } finally {
       setBusy(false);
     }
@@ -5623,7 +5819,7 @@ function CandidateProfileOnboarding({ onSaved, ownerKey }) {
 
       setStatus("draft");
     } catch (e) {
-      setError(e.message || "Could not extract your CV");
+      setError(currentErrorText(e) || "Could not extract your CV");
     } finally {
       setBusy(false);
     }
@@ -5860,7 +6056,7 @@ function CandidateJobs() {
       setJobs(j.items || []);
       setApps(a.items || []);
     } catch (e) {
-      setError(e.message || "Could not load jobs");
+      setError(currentErrorText(e) || "Could not load jobs");
     } finally {
       setLoading(false);
     }
@@ -5878,7 +6074,7 @@ function CandidateJobs() {
       );
       await load();
     } catch (e) {
-      setError(e.message || "Could not apply");
+      setError(currentErrorText(e) || "Could not apply");
     }
   };
   const applied = new Set(apps.map((a) => a.job_id));
@@ -6149,7 +6345,7 @@ function CandidateApplications({ onOpenAssessments }) {
       )}
       {items.map((a) => (
         <article className="application-row" key={a.application_id} data-application-id={a.application_id}>
-          <div className="application-logo">SB</div>
+          <div className="application-logo" aria-hidden="true">{companyInitials(a.company_name)}</div>
           <div className="application-main">
             <h3>{a.title}</h3>
             <p>
@@ -6364,6 +6560,8 @@ function CandidatePortal({ st, refresh, tick, setTick, onLogout }) {
     ACCOUNT: W.groupAccount,
   };
   const go = (id) => {
+    // Unsaved profile edits ask before they are discarded (FUNC-12).
+    if (id !== section && !confirmDiscardUnsaved(t("unsavedChangesConfirm"))) return;
     setSection(id);
     closeNotifications();
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -6373,9 +6571,9 @@ function CandidatePortal({ st, refresh, tick, setTick, onLogout }) {
       <a className="ws-skip-link" href="#candidate-content">Skip to content</a>
       <aside className="candidate-sidebar">
         <div className="sidebar-brand">
-          <span className="brand-mark tf-logo-mark">TF</span>
+          <BrandMark className="brand-mark tf-logo-mark" />
           <span className="tf-brand-text">
-            TalentForge<small>{W.tagline || "Bridge Your Skills"}</small>
+            {BRAND.name}<small>{W.tagline || "Bridge Your Skills"}</small>
           </span>
         </div>
         <div className="sidebar-profile">
@@ -6416,12 +6614,12 @@ function CandidatePortal({ st, refresh, tick, setTick, onLogout }) {
             <p>{W.keepGrowingBody}</p>
             <button onClick={() => go("journey")}>{W.continueLearning}</button>
           </div>
-          <p className="sidebar-version">TalentForge · {W.candidateAccount}</p>
+          <p className="sidebar-version">{BRAND.name} · {W.candidateAccount}</p>
         </div>
       </aside>
       <main className="candidate-main">
         <header className="candidate-topbar tf-topbar">
-          <button type="button" className="ws-mobile-brand" aria-label="TalentForge dashboard" onClick={() => go("overview")}>TF</button>
+          <button type="button" className="ws-mobile-brand" aria-label={`${BRAND.name} ${W.overview || "dashboard"}`} onClick={() => go("overview")}>{BRAND.mark}</button>
           <div className="ws-location"><small>{W.groupWorkspace}</small><strong>{nav.find((item) => item.id === section)?.label}</strong></div>
           <WorkspaceSearch items={nav} onNavigate={go} lang={lang} />
           <div className="topbar-actions">
@@ -6480,7 +6678,8 @@ function CandidatePortal({ st, refresh, tick, setTick, onLogout }) {
           {notificationsOpen && <section className="portal-panel ws-notifications" id="candidate-notifications" aria-label="Assessment notifications"><div className="panel-heading"><h2>{t("assessmentUpdates")}</h2><button type="button" className="cr-outline-btn" onClick={closeNotifications}>{t("close")}</button></div><AssessmentNotifications attempts={st.attempts || []} onRefresh={refresh} unreadKeys={highlightKeys} server={serverNotifications} serverHighlight={serverHighlight} onOpenServer={(item) => { const target = sectionForNotificationLink(item.link, "candidate", nav.map((entry) => entry.id)); if (target) go(target); }} /></section>}
           {section === "overview" && (
             <>
-              <div className="ws-overview-heading"><div><span className="eyebrow">Your personal workspace</span><h1>Career overview</h1></div><span className="ws-date">{new Intl.DateTimeFormat(lang === "bn" ? "bn-BD" : "en-GB", { weekday: "short", day: "numeric", month: "long" }).format(new Date())}</span></div>
+              <div className="ws-overview-heading"><div><span className="eyebrow">Your personal workspace</span><h1>Career overview</h1></div><span className="ws-date">{formatDate(new Date(), lang, { weekday: "short", day: "numeric", month: "long", year: undefined })}</span></div>
+              <DesktopRequirementNotice />
               <section className="welcome-banner">
                 <div>
                   <span className="eyebrow light">
@@ -6642,7 +6841,7 @@ function CandidatePortal({ st, refresh, tick, setTick, onLogout }) {
                       {activeAttempt.kind === "post" ? "Re-test" : "Initial assessment"} ·
                       started{" "}
                       {activeAttempt.started
-                        ? new Date(activeAttempt.started * 1000).toLocaleString()
+                        ? formatDateTime(activeAttempt.started, lang)
                         : "earlier"}
                     </span>
                   </div>
@@ -6651,10 +6850,12 @@ function CandidatePortal({ st, refresh, tick, setTick, onLogout }) {
                   </button>
                 </div>
               )}
-              <AIInterviewCards
-                onOpen={(invite) => setInterviewInvite(invite)}
-                refreshKey={tick || 0}
-              />
+              <Suspense fallback={null}>
+                <AIInterviewCards
+                  onOpen={(invite) => setInterviewInvite(invite)}
+                  refreshKey={tick || 0}
+                />
+              </Suspense>
               <AssessmentRecords attempts={st.attempts} onRefresh={refresh} />
             </>
           )}
@@ -6809,7 +7010,7 @@ function CandidatePortal({ st, refresh, tick, setTick, onLogout }) {
           </Suspense>
         )}
         <footer className="candidate-footer">
-          <span>TalentForge Candidate Workspace</span>
+          <span>{BRAND.name} · {W.candidateWorkspace}</span>
           <span>Build skills. Show evidence. Keep growing.</span>
         </footer>
       </main>
@@ -6861,6 +7062,30 @@ function ProfileJourneyRouter({ st, refresh, onEditProfile, tick, v, setV }) {
   );
 }
 
+/**
+ * One-time notice for browsers below the supported floor (BRW-11): Chrome/Edge
+ * 111, Firefox 121, Safari 16.4. Feature detection, never user-agent checks.
+ */
+const BROWSER_NOTICE_KEY = "sb_browser_notice_dismissed";
+function UnsupportedBrowserNotice() {
+  const t = useT();
+  const [missing] = useState(() => missingBrowserFeatures());
+  const [dismissed, setDismissed] = useState(() => {
+    try { return localStorage.getItem(BROWSER_NOTICE_KEY) === "1"; } catch { return false; }
+  });
+  if (!missing.length || dismissed) return null;
+  const dismiss = () => {
+    try { localStorage.setItem(BROWSER_NOTICE_KEY, "1"); } catch { /* private mode */ }
+    setDismissed(true);
+  };
+  return (
+    <div className="sb-browser-notice" role="note" data-testid="unsupported-browser">
+      <p><strong>{t("browserOutdatedTitle")}</strong> {t("browserOutdatedBody")}</p>
+      <button type="button" className="btn sm ghost" onClick={dismiss}>{t("dismiss")}</button>
+    </div>
+  );
+}
+
 /* ---------- shell ---------- */
 function Shell({ lang, setLang }) {
   const t = useT();
@@ -6885,7 +7110,7 @@ function Shell({ lang, setLang }) {
         setToken(null);
         setAuthed(false);
         setRole(null);
-      } else setLoadError(e.message || "Could not load your workspace. Check your connection and try again.");
+      } else setLoadError(currentErrorText(e) || "Could not load your workspace. Check your connection and try again.");
     }
   }, []);
   useEffect(() => {
@@ -6923,9 +7148,9 @@ function Shell({ lang, setLang }) {
   const Head = (
     <header className={"top" + (authed ? "" : " sb-top-landing")}>
       <a className="brand sb-top-brand" href="#top">
-        <span className="sb-brand-mark">S</span>
+        <BrandMark className="sb-brand-mark" />
         <span>
-          TalentForge<small>Skills · Evidence · Opportunity</small>
+          {BRAND.name}<small>{BRAND.tagline}</small>
         </span>
       </a>
       {!authed && (
@@ -7024,6 +7249,7 @@ export default function App() {
     <ErrorBoundary>
       <LangCtx.Provider value={lang}>
         <LangSetCtx.Provider value={setLang}>
+          <UnsupportedBrowserNotice />
           {resetRoute ? (
             <PasswordReset key={hash} hash={hash} />
           ) : m ? (

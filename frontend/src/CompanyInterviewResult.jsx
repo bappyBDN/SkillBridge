@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "./api.js";
+import { staffError } from "./interviewErrors.js";
+import { formatMeetingTime } from "./interviewMedia.js";
 
 const STATUS_LABEL = {
   invited: "Invitation sent",
@@ -14,6 +16,44 @@ const STATUS_LABEL = {
 
 function stamp(value) {
   return value ? new Date(Number(value) * 1000).toLocaleString() : "—";
+}
+
+/** Where a released mark came from: the reviewer, or an AI draft they accepted. */
+export function MarkSourceBadge({ source }) {
+  if (source === "ai_accepted") {
+    return (
+      <span className="ci-mark-source ai" title="The reviewer accepted the AI draft mark for this answer">
+        AI draft accepted
+      </span>
+    );
+  }
+  if (source === "human") {
+    return <span className="ci-mark-source human" title="Marked by a human reviewer">Human</span>;
+  }
+  return null;
+}
+
+/** Honest count of human marks vs accepted AI drafts (absent on older servers). */
+function MarksSummary({ summary, turns }) {
+  let human = Number(summary?.human);
+  let aiAccepted = Number(summary?.ai_accepted);
+  if (!summary) {
+    const sources = (turns || []).map((turn) => turn.mark_source).filter(Boolean);
+    if (!sources.length) return null;
+    human = sources.filter((source) => source === "human").length;
+    aiAccepted = sources.filter((source) => source === "ai_accepted").length;
+  }
+  if (!Number.isFinite(human)) human = 0;
+  if (!Number.isFinite(aiAccepted)) aiAccepted = 0;
+  if (!human && !aiAccepted) return null;
+  return (
+    <p className="ci-marks-summary">
+      {human} {human === 1 ? "mark" : "marks"} set by the human reviewer
+      {aiAccepted > 0
+        ? ` · ${aiAccepted} AI draft ${aiAccepted === 1 ? "mark" : "marks"} accepted by the reviewer without changes`
+        : " · no AI draft marks were used"}
+    </p>
+  );
 }
 
 /**
@@ -52,7 +92,7 @@ export default function CompanyInterviewResult({ applicationId, interview }) {
       }));
       setRejectOpen(false);
     } catch (e) {
-      setDecisionError(e?.message || "The decision could not be saved.");
+      setDecisionError(staffError(e, "The decision could not be saved. Please try again."));
     } finally {
       setDeciding("");
     }
@@ -76,7 +116,7 @@ export default function CompanyInterviewResult({ applicationId, interview }) {
       })
       .catch((e) => {
         if (!cancelled) {
-          setError(e?.message || "Results could not be loaded.");
+          setError(staffError(e, "Results could not be loaded. Please try again."));
           setStatus("error");
         }
       });
@@ -99,7 +139,7 @@ export default function CompanyInterviewResult({ applicationId, interview }) {
               {interview.zoom.meeting_url}
             </a>
           </p>
-          <p>Scheduled: {interview.zoom.scheduled_at || "—"}</p>
+          <p>Scheduled: {formatMeetingTime(interview.zoom.scheduled_at) || "—"}</p>
           {interview.zoom.note && <p>{interview.zoom.note}</p>}
         </div>
       )}
@@ -155,9 +195,10 @@ export default function CompanyInterviewResult({ applicationId, interview }) {
                 </div>
                 <div className="ci-score-text">
                   <p>
-                    Set by a human platform reviewer: each answer is marked 1–5 and the score is
-                    the average. {(result.turns || []).length} questions answered.
+                    Approved by a human platform reviewer: each answer is marked 1–5 and the score
+                    is the average. {(result.turns || []).length} questions answered.
                   </p>
+                  <MarksSummary summary={result.marks_summary} turns={result.turns} />
                   {result.reviewer_note && <p className="ci-admin-note">Reviewer: {result.reviewer_note}</p>}
                 </div>
                 <div className="ci-decision">
@@ -197,34 +238,23 @@ export default function CompanyInterviewResult({ applicationId, interview }) {
                   {decisionError && <p className="ci-error" role="alert">{decisionError}</p>}
                 </div>
               </div>
-              {result.integrity && (
-                <div className="ci-integrity" role="status">
-                  <span className={
-                    "status-pill " +
-                    (result.integrity.label === "Needs review"
-                      ? "status-review"
-                      : result.integrity.label === "Medium"
-                        ? "status-review"
-                        : "status-valid")
-                  }>
-                    {result.integrity.label}
-                  </span>
-                  <span>
-                    Confirmed flags: {result.integrity.confirmed_flags ?? 0}
-                  </span>
+              {/* Companies get only "review completed" — never labels, points, flags or notes. */}
+              {result.integrity?.review_completed && (
+                <div className="ci-integrity">
+                  <span className="status-pill status-valid">Integrity review completed</span>
                   <p className="cr-footnote">
-                    Advisory human-review label for interview integrity. It never changed the
-                    answers or the score, and no images or raw events are shared with your organisation.
+                    {typeof result.integrity.notice === "string" && result.integrity.notice
+                      ? result.integrity.notice
+                      : "A platform reviewer checked the proctoring signals before approval. Details are not shared with companies and never changed the answers or the score."}
                   </p>
-                  {(result.integrity.reviewer_notes || []).map((note, index) => (
-                    <p key={index} className="ci-admin-note">Reviewer note: {note}</p>
-                  ))}
                 </div>
               )}
               <p className="cr-footnote">
-                Marks and notes are the platform reviewer&apos;s final decision. An AI draft may have
-                helped the reviewer, but only human-approved marks are shown here.
+                {result.marks_are_human_review_only === false
+                  ? "Marks and notes are the platform reviewer’s final decision. Some marks are AI drafts the reviewer explicitly accepted; those answers are labelled “AI draft accepted”."
+                  : "Marks and notes are the platform reviewer’s final decision; every mark was set by a human reviewer."}
               </p>
+              {result.score_scale && <p className="cr-footnote">{result.score_scale}</p>}
               {result.audio_mode === "transcript_only" && (
                 <p className="cr-footnote">
                   Transcript-only deployment: audio was not stored for this interview.
@@ -252,6 +282,9 @@ export default function CompanyInterviewResult({ applicationId, interview }) {
                         <span>{Math.round(turn.answer_ms / 1000)}s answer</span>
                       ) : null}
                       {turn.admin_mark != null && <span className="ci-mark">Mark: {turn.admin_mark}/5</span>}
+                      {turn.admin_mark != null && turn.mark_source && (
+                        <MarkSourceBadge source={turn.mark_source} />
+                      )}
                     </div>
                     {turn.admin_note && <p className="ci-admin-note">Reviewer note: {turn.admin_note}</p>}
                     {turn.audio_url && (

@@ -11,6 +11,16 @@ import "./exam-room.css";
 import "./cv-update.css";
 import "./interview.css";
 import "./design-system.css";
+import "./app-shell.css";
+
+// Non-render-blocking web fonts (BRW-15): index.html loads the stylesheet as
+// media="print"; apply it once it has arrived.
+const webfonts = document.getElementById("sb-webfonts");
+if (webfonts && webfonts.media !== "all") {
+  const apply = () => { webfonts.media = "all"; };
+  if (webfonts.sheet) apply();
+  else webfonts.addEventListener("load", apply, { once: true });
+}
 
 // Small compatibility shims for older Safari/Edge/Chromium builds.
 if (typeof String.prototype.replaceAll !== "function") {

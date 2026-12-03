@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useReducer, useRef } from "react";
 import { PHASES, initialInterviewState, reduce } from "./interviewMachine.js";
 
+const TICKING = new Set([PHASES.READY, PHASES.LISTENING, PHASES.CONFIRM]);
+
 /**
  * React wrapper around the pure machine. All timers live here; the page never
- * runs its own silence/countdown clocks, so the rules are enforced in one place.
- * `blocked` (a fullscreen/camera overlay) freezes silence logic while the
- * 3-minute cap and recording continue.
+ * runs its own ready/silence/countdown clocks, so the rules are enforced in one
+ * place. `blocked` (a fullscreen/camera overlay) freezes the READY hand-over
+ * and the silence logic while the 3-minute cap and recording continue.
  */
 export default function useInterviewMachine(blocked = false) {
   const [state, dispatch] = useReducer(reduce, undefined, initialInterviewState);
@@ -14,7 +16,7 @@ export default function useInterviewMachine(blocked = false) {
   blockedRef.current = blocked;
 
   useEffect(() => {
-    if (state.phase !== PHASES.LISTENING && state.phase !== PHASES.CONFIRM) return undefined;
+    if (!TICKING.has(state.phase)) return undefined;
     const timer = setInterval(() => {
       dispatch({ type: "tick", now: Date.now(), blocked: blockedRef.current });
     }, 200);
@@ -40,11 +42,14 @@ export default function useInterviewMachine(blocked = false) {
   const skipReading = useCallback(() => {
     dispatch({ type: "skip_reading", now: Date.now() });
   }, []);
-  const ttsUnavailable = useCallback(() => {
-    dispatch({ type: "tts_unavailable", now: Date.now() });
+  const ttsUnavailable = useCallback((readingMs = 0) => {
+    dispatch({ type: "tts_unavailable", readingMs, now: Date.now() });
   }, []);
   const answerNow = useCallback(() => {
     dispatch({ type: "answer_now", now: Date.now() });
+  }, []);
+  const replay = useCallback(() => {
+    dispatch({ type: "replay", now: Date.now() });
   }, []);
   const markSpeech = useCallback(() => {
     dispatch({ type: "speech_detected", now: Date.now() });
@@ -77,6 +82,7 @@ export default function useInterviewMachine(blocked = false) {
     skipReading,
     ttsUnavailable,
     answerNow,
+    replay,
     markSpeech,
     submitNow,
     keepSpeaking,

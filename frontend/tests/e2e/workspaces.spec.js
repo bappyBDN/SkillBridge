@@ -4,7 +4,7 @@ import { expect, test } from "@playwright/test";
 // deployment. Real invitation authorization is covered by backend integration tests.
 async function workspace(page, role, {
   onboarding = false, teamError = false, cvError = false, passports = [], appeals = [], staff = [],
-  identityReviews = [], cvIdentity = null, fromProfile = true, hasCv = true,
+  identityReviews = [], cvIdentity = null, fromProfile = true, hasCv = true, withdrawn = false,
   attempts = [
     { id: "new", kind: "post", status: "done", overall: 86, review_decision: "approved", finalized: true, finished: 1763200000 },
     { id: "old", kind: "pre", status: "done", overall: 64, review_decision: "approved", finalized: true, finished: 1763000000 },
@@ -13,7 +13,9 @@ async function workspace(page, role, {
   ],
 } = {}) {
   const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
+  // WebKit reports requests cancelled at navigation/teardown as "... due to access
+  // control checks" page errors; they are not application errors.
+  page.on("pageerror", (error) => { if (!/due to access control checks/.test(error.message)) errors.push(error.message); });
   await page.addInitScript(() => { localStorage.setItem("sb_token", "browser-test-token"); localStorage.setItem("sb_lang", "en"); });
   const state = {
     user: { name: "Sadia Rahman", email: "sadia@example.test" }, consented: true, from_profile: fromProfile,
@@ -95,7 +97,9 @@ async function workspace(page, role, {
       return ok({ role: body.role });
     }
     if (path === "/company/invitations") return ok({ items: [{ id: "invite-1", company_name: "Northstar Technologies", company_role: "recruiter", invite_token: "synthetic-invite" }] });
-    if (path === "/company/applications/application-1") return ok({ application_id: "application-1", candidate_name: "Sadia Rahman", job_title: "Data Analyst", status: "submitted", candidate_cv: { available: true, filename: "sadia-cv.pdf", url: "/api/company/applications/application-1/cv" }, candidate_skills: [], required_skills: [], assessment_history: [], notes: [], history: [] });
+    if (path === "/company/applications/application-1") return ok(withdrawn
+      ? { application_id: "application-1", candidate_name: "Sadia Rahman", job_title: "Data Analyst", status: "withdrawn", candidate_data_available: false, results_shared: true, passport: null, candidate_cv: { available: false }, candidate_skills: [], required_skills: [], assessment_history: [], notes: [], history: [] }
+      : { application_id: "application-1", candidate_name: "Sadia Rahman", job_title: "Data Analyst", status: "submitted", candidate_data_available: true, candidate_cv: { available: true, filename: "sadia-cv.pdf", url: "/api/company/applications/application-1/cv" }, candidate_skills: [], required_skills: [], assessment_history: [], notes: [], history: [] });
     if (path.endsWith("/cv")) {
       if (cvError) return ok({ detail: "CV temporarily unavailable" }, 503);
       return route.fulfill({ contentType: "application/pdf", body: "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 0/Kids[]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF" });
@@ -262,6 +266,41 @@ test("admin appeal queue handles open, blocked and final appeals", async ({ page
   expect(calls.some((call) => call.path === "/admin/appeals/open-appeal/decision" && call.method === "POST"
     && call.body.decision === "overturned"
     && call.body.reason === "Session logs confirm the connection dropped before submission.")).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+test("admin decision dialog is a native modal: Escape closes it and a written reason is never discarded silently", async ({ page }) => {
+  const { errors, calls } = await workspace(page, "admin", {
+    appeals: [
+      { attempt_id: "open-appeal", candidate_name: "Sadia Rahman", email: "sadia@example.test", appeal: "Please review my saved answer.", kind: "pre", finished: 1763200000, review_decision: "invalidated", original_reviewer_id: 9, original_reviewer_name: "Reviewer One", decision: null, open: true, can_decide: true, blocked_reason: "", other_admin_available: true },
+    ],
+  });
+  await page.locator("button:visible").filter({ hasText: "Candidate appeals" }).first().click();
+  const openRow = page.locator("tr").filter({ hasText: "open-appeal" });
+  const decision = page.getByRole("dialog", { name: /Confirm/ });
+
+  // A clean form closes on Escape and focus returns to the button that opened it.
+  await openRow.getByRole("button", { name: "Overturn" }).click();
+  await expect(decision).toBeVisible();
+  await expect(page.getByLabel("Decision reason")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(decision).toHaveCount(0);
+  await expect(openRow.getByRole("button", { name: "Overturn" })).toBeFocused();
+
+  // A half-written reason asks before it is discarded.
+  await openRow.getByRole("button", { name: "Overturn" }).click();
+  await page.getByLabel("Decision reason").fill("Partly written reason");
+  await page.keyboard.press("Escape");
+  const discard = page.getByRole("dialog", { name: "Discard your changes?" });
+  await expect(discard).toBeVisible();
+  await discard.getByRole("button", { name: "Keep editing" }).click();
+  await expect(discard).toHaveCount(0);
+  await expect(page.getByLabel("Decision reason")).toHaveValue("Partly written reason");
+  await decision.getByRole("button", { name: "Cancel" }).click();
+  await expect(discard).toBeVisible();
+  await discard.getByRole("button", { name: "Discard changes" }).click();
+  await expect(decision).toHaveCount(0);
+  expect(calls.some((call) => call.path.startsWith("/admin/appeals/open-appeal/decision"))).toBe(false);
   expect(errors).toEqual([]);
 });
 
@@ -444,9 +483,14 @@ test("admin CV preview uses an authenticated URL exactly once and supports downl
   const request = calls.find((call) => call.path === "/admin/candidates/42/cv");
   expect(request?.headers.authorization).toBe("Bearer browser-test-token");
   expect(calls.some((call) => call.path.startsWith("/api/"))).toBe(false);
-  const download = page.waitForEvent("download");
-  await dialog.getByRole("link", { name: "Download PDF" }).click();
-  expect((await download).suggestedFilename()).toBe("sadia-cv.pdf");
+  const downloadLink = dialog.getByRole("link", { name: "Download PDF" });
+  await expect(downloadLink).toHaveAttribute("download", "sadia-cv.pdf");
+  // Playwright's WebKit build reports no suggested filename for blob: downloads.
+  if (testInfo.project.use.browserName !== "webkit" && !/webkit/i.test(testInfo.project.name)) {
+    const download = page.waitForEvent("download");
+    await downloadLink.click();
+    expect((await download).suggestedFilename()).toBe("sadia-cv.pdf");
+  }
   await page.screenshot({ path: testInfo.outputPath("admin-cv-preview.png") });
   await page.keyboard.press("Escape");
   await expect(dialog).not.toBeVisible();
@@ -459,6 +503,16 @@ test("company applicant CV also previews through the protected endpoint", async 
   await page.locator(".cr-applicant-row").first().click();
   await expect(page.getByTitle("CV preview: sadia-cv.pdf")).toHaveAttribute("src", /^blob:/);
   expect(calls.some((call) => call.path === "/company/applications/application-1/cv")).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+test("a withdrawn or closed application shows a neutral unavailable state, not errors", async ({ page }) => {
+  const { errors, calls } = await workspace(page, "company", { withdrawn: true });
+  await page.locator(".cr-applicant-row").first().click();
+  await expect(page.getByTestId("candidate-data-unavailable")).toContainText("Candidate data is no longer available");
+  await expect(page.locator(".cr-passport-card")).toHaveCount(0);
+  await expect(page.locator(".cr-drawer .err, .cr-drawer [role=alert]")).toHaveCount(0);
+  expect(calls.some((call) => call.path === "/company/applications/application-1/cv")).toBe(false);
   expect(errors).toEqual([]);
 });
 

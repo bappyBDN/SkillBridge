@@ -33,8 +33,11 @@ NOTES = {
     "screen_share_unavailable": "A live screen-sharing track was unavailable.",
     "identity_mismatch": "Local face comparison did not meet its similarity threshold. This is an advisory comparison, not proof of impersonation.",
     "identity_skipped": "Local face comparison was unavailable and was acknowledged for manual identity review.",
+    "screen_surface_unverified": "The browser could not report whether the entire screen was shared (for example Firefox). A reviewer should check the screen evidence; this is not misconduct.",
 }
-EVIDENCE_EVENTS = set(NOTES)
+# Server-generated advisory records that never carry an uploaded snapshot.
+_NON_EVIDENCE_NOTES = {"screen_surface_unverified"}
+EVIDENCE_EVENTS = set(NOTES) - _NON_EVIDENCE_NOTES
 
 
 def is_proctored(saved_policy) -> bool:

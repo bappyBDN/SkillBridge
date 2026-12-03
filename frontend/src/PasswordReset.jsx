@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { api } from "./api.js";
-import { useT } from "./i18n.js";
+import { useErrorText, useT } from "./i18n.js";
 
 function readToken(hash) {
   const query = (hash || "").split("?")[1] || "";
@@ -10,20 +10,24 @@ function readToken(hash) {
 /** Public route for requesting and completing a password reset by email. */
 export default function PasswordReset({ hash }) {
   const t = useT();
+  const errorText = useErrorText();
   const token = readToken(hash);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState(null);
   const [notice, setNotice] = useState("");
   const [devLink, setDevLink] = useState("");
   const [done, setDone] = useState(false);
   const mismatch = Boolean(confirmPassword) && confirmPassword !== password;
+  const hintId = useId();
+  const mismatchId = useId();
+  const errorId = useId();
 
   const request = async (event) => {
     event.preventDefault();
-    setError("");
+    setError(null);
     setNotice("");
     setDevLink("");
     setBusy(true);
@@ -34,7 +38,7 @@ export default function PasswordReset({ hash }) {
         setDevLink(`#/reset-password?token=${encodeURIComponent(result.reset_token)}`);
       }
     } catch (x) {
-      setError(x.message || t("error"));
+      setError(x);
     } finally {
       setBusy(false);
     }
@@ -42,7 +46,7 @@ export default function PasswordReset({ hash }) {
 
   const reset = async (event) => {
     event.preventDefault();
-    setError("");
+    setError(null);
     if (password !== confirmPassword) {
       setError(t("settingsPasswordMismatch"));
       return;
@@ -54,11 +58,13 @@ export default function PasswordReset({ hash }) {
       setPassword("");
       setConfirmPassword("");
     } catch (x) {
-      setError(x.status === 400 ? t("resetInvalid") : (x.message || t("error")));
+      setError(x.status === 400 ? t("resetInvalid") : x);
     } finally {
       setBusy(false);
     }
   };
+
+  const errorNode = error && <p className="err" role="alert" id={errorId}>{errorText(error)}</p>;
 
   return (
     <main className="wrap">
@@ -66,7 +72,7 @@ export default function PasswordReset({ hash }) {
         <h2>{t("resetTitle")}</h2>
         {done ? (
           <>
-            <p className="success-note">{t("resetDone")}</p>
+            <p className="success-note" role="status">{t("resetDone")}</p>
             <a className="btn" href="#signin">{t("resetBack")}</a>
           </>
         ) : token ? (
@@ -84,8 +90,9 @@ export default function PasswordReset({ hash }) {
                   maxLength={128}
                   autoComplete="new-password"
                   aria-label={t("settingsNewPassword")}
+                  aria-describedby={hintId}
                 />
-                <small className="muted">{t("settingsPasswordHint")}</small>
+                <small className="muted" id={hintId}>{t("settingsPasswordHint")}</small>
               </label>
               <label>
                 {t("settingsConfirmPassword")}
@@ -96,12 +103,14 @@ export default function PasswordReset({ hash }) {
                   required
                   autoComplete="new-password"
                   aria-label={t("settingsConfirmPassword")}
+                  aria-invalid={mismatch || undefined}
+                  aria-describedby={mismatch ? mismatchId : undefined}
                 />
-                {mismatch && <small className="err">{t("settingsPasswordMismatch")}</small>}
+                {mismatch && <small className="err" id={mismatchId}>{t("settingsPasswordMismatch")}</small>}
               </label>
-              {error && <p className="err" role="alert">{error}</p>}
+              {errorNode}
               <div className="row">
-                <button className="btn" disabled={busy || mismatch || password.length < 8}>
+                <button className="btn" disabled={busy || mismatch || password.length < 8} aria-busy={busy}>
                   {busy ? t("saving") : t("resetSubmit")}
                 </button>
                 <a className="btn ghost" href="#signin">{t("resetBack")}</a>
@@ -121,13 +130,15 @@ export default function PasswordReset({ hash }) {
                   required
                   autoComplete="email"
                   aria-label={t("resetEmail")}
+                  aria-invalid={error ? true : undefined}
+                  aria-describedby={error ? errorId : undefined}
                 />
               </label>
-              {error && <p className="err" role="alert">{error}</p>}
+              {errorNode}
               {notice && <p className="success-note" role="status">{notice}</p>}
               {devLink && <p className="note"><a href={devLink}>{t("settingsResetDevLink")}</a></p>}
               <div className="row">
-                <button className="btn" disabled={busy}>{busy ? t("saving") : t("resetSend")}</button>
+                <button className="btn" disabled={busy} aria-busy={busy}>{busy ? t("saving") : t("resetSend")}</button>
                 <a className="btn ghost" href="#signin">{t("resetBack")}</a>
               </div>
             </form>

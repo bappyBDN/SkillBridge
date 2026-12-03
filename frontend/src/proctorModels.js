@@ -6,8 +6,18 @@
 // sent anywhere by this module.
 import { useEffect, useState } from "react";
 
-const FACE_MODEL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
-const OBJECT_MODEL = "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float32/1/efficientdet_lite0.tflite";
+// Self-hosted copies are tried first (copied into public/mediapipe/models at
+// build time when present locally, see vite.config.js), then Google's CDN, so
+// networks that block storage.googleapis.com still work when the files ship
+// with the app (BRW-05).
+const FACE_MODELS = [
+  "/mediapipe/models/face_landmarker.task",
+  "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+];
+const OBJECT_MODELS = [
+  "/mediapipe/models/efficientdet_lite0.tflite",
+  "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float32/1/efficientdet_lite0.tflite",
+];
 
 const status = { vision: "idle", identity: "idle", visionError: "", identityError: "" };
 const listeners = new Set();
@@ -25,6 +35,18 @@ const blankCanvas = () => {
   return canvas;
 };
 
+/** HEAD-check a self-hosted model so a missing file falls through quickly. */
+async function modelFileAvailable(path) {
+  try {
+    const response = await fetch(path, { method: "HEAD", cache: "no-store" });
+    const type = response.headers.get("content-type") || "";
+    // Dev servers answer unknown paths with the SPA's index.html.
+    return response.ok && !type.includes("text/html");
+  } catch {
+    return false;
+  }
+}
+
 let visionPromise = null;
 export function preloadVisionModels() {
   if (!visionPromise) {
@@ -32,14 +54,25 @@ export function preloadVisionModels() {
     visionPromise = (async () => {
       const vision = await import("@mediapipe/tasks-vision");
       const files = await vision.FilesetResolver.forVisionTasks("/mediapipe/wasm");
-      const create = async (Task, options) => {
-        try { return await Task.createFromOptions(files, { ...options, baseOptions: { ...options.baseOptions, delegate: "GPU" } }); }
-        catch { return Task.createFromOptions(files, { ...options, baseOptions: { ...options.baseOptions, delegate: "CPU" } }); }
+      const createWith = async (Task, options, modelAssetPath) => {
+        const base = { ...options.baseOptions, modelAssetPath };
+        try { return await Task.createFromOptions(files, { ...options, baseOptions: { ...base, delegate: "GPU" } }); }
+        catch { return Task.createFromOptions(files, { ...options, baseOptions: { ...base, delegate: "CPU" } }); }
+      };
+      // Try each source in order: the self-hosted file, then the CDN.
+      const create = async (Task, options, sources) => {
+        let lastError;
+        for (const source of sources) {
+          if (source.startsWith("/") && !(await modelFileAvailable(source))) continue;
+          try { return await createWith(Task, options, source); }
+          catch (error) { lastError = error; }
+        }
+        throw lastError || new Error("model load failed");
       };
       // Load both models in parallel instead of one after the other.
       const [faceResult, objectResult] = await Promise.allSettled([
-        create(vision.FaceLandmarker, { baseOptions: { modelAssetPath: FACE_MODEL }, runningMode: "VIDEO", numFaces: 3 }),
-        create(vision.ObjectDetector, { baseOptions: { modelAssetPath: OBJECT_MODEL }, runningMode: "VIDEO", scoreThreshold: 0.45, maxResults: 10 }),
+        create(vision.FaceLandmarker, { runningMode: "VIDEO", numFaces: 3 }, FACE_MODELS),
+        create(vision.ObjectDetector, { runningMode: "VIDEO", scoreThreshold: 0.45, maxResults: 10 }, OBJECT_MODELS),
       ]);
       if (faceResult.status !== "fulfilled") throw faceResult.reason;
       const models = { face: faceResult.value, objects: objectResult.status === "fulfilled" ? objectResult.value : null };

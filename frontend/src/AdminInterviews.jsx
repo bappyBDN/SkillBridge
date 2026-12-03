@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "./api.js";
 import AdminProctorPanel from "./AdminProctorPanel.jsx";
+import { MarkSourceBadge } from "./CompanyInterviewResult.jsx";
+import { staffError } from "./interviewErrors.js";
 
 const STATUS_OPTIONS = [
   ["submitted,in_review", "Awaiting review"],
@@ -18,6 +20,26 @@ const SOURCE_LABEL = {
 
 function stamp(value) {
   return value ? new Date(Number(value) * 1000).toLocaleString() : "—";
+}
+
+/** Server timing for reviewers, when the backend provides it. */
+function TurnTiming({ turn }) {
+  const parts = [];
+  if (turn.answer_started_at) parts.push(`Recording started ${stamp(turn.answer_started_at)}`);
+  const raw = turn.timings ?? turn.timing;
+  const timing = raw && typeof raw === "object" ? raw : null;
+  if (timing) {
+    Object.entries(timing).forEach(([key, value]) => {
+      if (value == null || value === "" || typeof value === "object") return;
+      const label = key.replaceAll("_", " ");
+      parts.push(/_ms$/.test(key) ? `${label.replace(/ ms$/, "")}: ${duration(value)}` : `${label}: ${value}`);
+    });
+  }
+  const elapsed = turn.server_elapsed_ms ?? turn.server_answer_ms;
+  if (elapsed != null) parts.push(`Server-measured answer time ${duration(elapsed)}`);
+  if (turn.audio_mime) parts.push(`Audio ${turn.audio_mime}`);
+  if (!parts.length) return null;
+  return <p className="cr-footnote ai-turn-timing">{parts.join(" · ")}</p>;
 }
 
 function duration(ms) {
@@ -49,6 +71,7 @@ export default function AdminInterviews() {
   const [notice, setNotice] = useState("");
   const [tab, setTab] = useState("interview");
   const [aiBusy, setAiBusy] = useState("");
+  const [unmarked, setUnmarked] = useState(null);
 
   const loadQueue = useCallback(async () => {
     setQueueStatus("loading");
@@ -58,7 +81,7 @@ export default function AdminInterviews() {
       setItems(Array.isArray(data?.items) ? data.items : []);
       setQueueStatus("ready");
     } catch (e) {
-      setQueueError(e?.message || "The review queue could not be loaded.");
+      setQueueError(staffError(e, "The review queue could not be loaded."));
       setQueueStatus("error");
     }
   }, [statusFilter]);
@@ -92,7 +115,7 @@ export default function AdminInterviews() {
       );
       setDetailStatus("ready");
     } catch (e) {
-      setDetailError(e?.message || "This interview could not be loaded.");
+      setDetailError(staffError(e, "This interview could not be loaded."));
       setDetailStatus("error");
     }
   }, []);
@@ -100,6 +123,7 @@ export default function AdminInterviews() {
   const select = (inviteId) => {
     setSelectedId(inviteId);
     setNotice("");
+    setUnmarked(null);
     setTab("interview");
     loadDetail(inviteId);
   };
@@ -122,7 +146,7 @@ export default function AdminInterviews() {
       setNotice(`Turn ${turn.turn_no} saved. The original transcript is kept.`);
       await loadDetail(selectedId);
     } catch (e) {
-      setDetailError(e?.message || "The turn could not be saved.");
+      setDetailError(staffError(e, "The turn could not be saved."));
     } finally {
       setTurnBusy("");
     }
@@ -141,17 +165,36 @@ export default function AdminInterviews() {
           : "The AI provider is unavailable. Please mark the answers yourself.");
       } else {
         const result = await api(`/admin/interviews/${selectedId}/accept-ai-marks`, { method: "POST" });
-        setNotice(`${result.filled} AI draft mark(s) copied into your marks. Adjust any you disagree with.`);
+        const summary = result.marks_summary;
+        setNotice(`${result.filled ?? 0} AI draft mark(s) copied and labelled “AI draft accepted”. Adjust any you disagree with; a changed mark becomes your own.`
+          + (summary ? ` Now: ${summary.human ?? 0} human, ${summary.ai_accepted ?? 0} AI draft accepted, ${summary.unmarked ?? 0} unmarked.` : ""));
       }
       await loadDetail(selectedId);
     } catch (e) {
-      setDetailError(e?.message || "The AI draft action failed.");
+      setDetailError(staffError(e, "The AI draft action failed."));
     } finally {
       setAiBusy("");
     }
   };
 
-  const decide = async (decision) => {
+  const unmarkedTurns = (detail?.turns || []).filter((turn) => turn.answered_at && turn.mark == null);
+
+  // "Go mark them": jump to the first unmarked answer and focus its mark.
+  const goMarkUnmarked = () => {
+    const ids = unmarked?.turnIds || [];
+    const first = (ids.length && (detail?.turns || []).find((turn) => ids.includes(String(turn.turn_id))))
+      || unmarkedTurns[0];
+    setTab("interview");
+    if (!first) return;
+    // Wait one frame in case the Interview tab was just switched back to.
+    window.requestAnimationFrame(() => {
+      const row = document.getElementById(`ai-turn-${first.turn_id}`);
+      row?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      row?.querySelector?.("select, input, button")?.focus?.();
+    });
+  };
+
+  const decide = async (decision, { acceptAiDrafts = false } = {}) => {
     if (decisionBusy) return;
     const note = decisionNote.trim();
     if ((decision === "redo" || decision === "reject") && note.length < 3) {
@@ -159,21 +202,37 @@ export default function AdminInterviews() {
       return;
     }
     const verb = decision === "approve" ? "release the results to the company" : decision === "redo" ? "issue one new interview invitation" : "reject this interview";
-    if (!window.confirm(`Are you sure you want to ${verb}?`)) return;
+    // Accepting AI drafts is its own explicit button, so it needs no second prompt.
+    if (!acceptAiDrafts && !window.confirm(`Are you sure you want to ${verb}?`)) return;
     setDecisionBusy(decision);
     setDetailError("");
     setNotice("");
     try {
       const send = (confirmAppeals) => api(`/admin/interviews/${selectedId}/decision`, {
         method: "POST",
-        body: { decision, note, confirm_appeals: Boolean(confirmAppeals) },
+        body: {
+          decision,
+          note,
+          confirm_appeals: Boolean(confirmAppeals),
+          ...(acceptAiDrafts ? { accept_ai_drafts: true } : {}),
+        },
       });
       let result;
       try {
         result = await send(false);
       } catch (first) {
+        const code = String(first?.detail?.code || first?.code || "");
+        if (decision === "approve" && first?.status === 409 && code === "unmarked_answers") {
+          // Approval would release AI marks as the score: the reviewer decides.
+          setUnmarked({
+            count: Number(first?.detail?.count) || unmarkedTurns.length,
+            turnIds: Array.isArray(first?.detail?.turn_ids) ? first.detail.turn_ids.map(String) : [],
+          });
+          setDecisionBusy("");
+          return;
+        }
         if (decision === "approve" && first?.status === 409
-            && String(first?.message || "").includes("unresolved_appeals")) {
+            && (code === "unresolved_appeals" || String(first?.message || "").includes("unresolved_appeals"))) {
           const proceed = window.confirm(
             "This interview has unresolved flag appeals. Approve and release anyway? "
             + "The appeal text and your decision are kept in the audit trail.",
@@ -187,9 +246,12 @@ export default function AdminInterviews() {
           throw first;
         }
       }
+      setUnmarked(null);
       setNotice(
         decision === "approve"
-          ? "Approved. The company can now read the reviewed answers."
+          ? acceptAiDrafts
+            ? "Approved. Unmarked answers took the AI draft mark and are labelled “AI draft accepted” for the company."
+            : "Approved. The company can now read the reviewed answers."
           : decision === "redo"
             ? `Redo requested. New invitation ${result.new_invite_id}.`
             : "Rejected. The reason was recorded in the audit trail.",
@@ -198,7 +260,7 @@ export default function AdminInterviews() {
       await loadQueue();
       await loadDetail(selectedId);
     } catch (e) {
-      setDetailError(e?.message || "The decision could not be saved.");
+      setDetailError(staffError(e, "The decision could not be saved."));
     } finally {
       setDecisionBusy("");
     }
@@ -371,7 +433,19 @@ export default function AdminInterviews() {
                       ? `${detail.final_score}%`
                       : detail.human_score == null ? "—" : `${detail.human_score}%`}
                   </strong>
-                  <small>Average of your 1–5 marks. This is what the company sees.</small>
+                  <small>Average of the 1–5 marks. This is what the company sees.</small>
+                  {detail.marks_summary && (
+                    <small>
+                      {detail.marks_summary.human ?? 0} human · {detail.marks_summary.ai_accepted ?? 0} AI draft accepted
+                      {detail.marks_summary.unmarked ? ` · ${detail.marks_summary.unmarked} unmarked` : ""}
+                    </small>
+                  )}
+                  {Number(detail.over_time_count) > 0 && (
+                    <small>
+                      {detail.over_time_count} {Number(detail.over_time_count) === 1 ? "answer" : "answers"} ran
+                      past the {Math.round(Number(detail.time_limit_seconds || 180) / 60)}-minute limit
+                    </small>
+                  )}
                 </div>
                 {editable && (
                   <div className="ai-score-actions">
@@ -393,7 +467,8 @@ export default function AdminInterviews() {
                   const draft = turnDraft(turn);
                   const answered = Boolean(turn.answered_at);
                   return (
-                    <li key={turn.turn_id} className="ai-review-turn">
+                    <li key={turn.turn_id} id={`ai-turn-${turn.turn_id}`}
+                        className={"ai-review-turn" + (unmarked && answered && turn.mark == null ? " needs-mark" : "")}>
                       <div className="ai-review-turn-head">
                         <strong>Q{turn.turn_no}</strong>
                         <span className="ci-source">
@@ -403,7 +478,14 @@ export default function AdminInterviews() {
                           Asked {stamp(turn.asked_at)} · Answered {stamp(turn.answered_at)} ·{" "}
                           {duration(turn.audio_ms)}
                         </span>
+                        {turn.over_time && (
+                          <span className="ai-turn-flag" title="The server-measured answer time went past the answer time limit plus its grace period. Advisory only.">
+                            Over time
+                          </span>
+                        )}
+                        {turn.mark != null && <MarkSourceBadge source={turn.mark_source} />}
                       </div>
+                      <TurnTiming turn={turn} />
                       <p className="ci-question">{turn.question}</p>
 
                       {!answered ? (
@@ -502,9 +584,15 @@ export default function AdminInterviews() {
                   <h3>Review decision</h3>
                   <p className="cr-footnote">
                     Approve releases the Q/A pairs, your marks, the final score and your note to
-                    the company. Answers you did not mark take the AI draft mark when you approve.
-                    A redo is allowed once.
+                    the company. If some answers are unmarked you will be asked to mark them or to
+                    explicitly accept their AI draft marks; accepted drafts are labelled
+                    “AI draft accepted” for the company. A redo is allowed once.
                   </p>
+                  {unmarkedTurns.length > 0 && !unmarked && (
+                    <p className="cr-footnote">
+                      {unmarkedTurns.length} answered {unmarkedTurns.length === 1 ? "question has" : "questions have"} no mark yet.
+                    </p>
+                  )}
                   <label>
                     Reason / note (required for redo or reject)
                     <textarea
@@ -540,6 +628,34 @@ export default function AdminInterviews() {
                       {decisionBusy === "reject" ? "Saving…" : "Reject"}
                     </button>
                   </div>
+                  {unmarked && (
+                    <div className="ai-unmarked" role="alert">
+                      <strong>
+                        {unmarked.count} {unmarked.count === 1 ? "answer is" : "answers are"} not marked
+                      </strong>
+                      <p>
+                        The released score is the average of the marks. Mark the remaining answers
+                        yourself, or accept the AI draft marks for exactly those answers. Accepted
+                        drafts are shown to the company as “AI draft accepted”, never as your own marks.
+                      </p>
+                      <div className="ai-review-actions">
+                        <button type="button" className="btn ghost" onClick={goMarkUnmarked}>
+                          Go mark them
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={Boolean(decisionBusy)}
+                          onClick={() => decide("approve", { acceptAiDrafts: true })}
+                        >
+                          {decisionBusy === "approve" ? "Approving…" : "Accept AI draft marks for unmarked answers"}
+                        </button>
+                        <button type="button" className="cr-text-btn" onClick={() => setUnmarked(null)}>
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="ai-review-decision">

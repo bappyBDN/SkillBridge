@@ -1,14 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  RECOGNITION_MAX_FAILURES,
+  isFatalRecognitionError,
+  recognitionBackoffMs,
+} from "./interviewMedia.js";
 
 /**
- * Browser SpeechRecognition (Chrome/Edge only) used as a live preview and as
- * the transcript fallback when server-side Whisper is unavailable.
+ * Browser SpeechRecognition (Chrome, Edge and Safari expose it; Firefox does
+ * not) used as a live caption preview and as the transcript fallback when
+ * server-side transcription is unavailable.
  *
- * The browser may send audio to its vendor for this preview; the consent screen
- * says so. Recognition auto-restarts while listening because Chrome stops the
- * engine after a short silence.
+ * The browser may send audio to its vendor for this preview; the consent
+ * screen says so. Chrome ends a session after a short silence, so recognition
+ * restarts while listening — quickly after a normal end, with exponential
+ * backoff (capped) after errors, and never after a fatal error (network,
+ * language not supported, microphone capture, permission). `disabled` turns
+ * it off entirely (mobile browsers, where it fights the recorder for the mic).
  */
-export default function useBrowserRecognition({ lang, active }) {
+export default function useBrowserRecognition({ lang, active, disabled = false }) {
   const Recognition =
     typeof window !== "undefined"
       ? window.SpeechRecognition || window.webkitSpeechRecognition
@@ -17,10 +26,13 @@ export default function useBrowserRecognition({ lang, active }) {
 
   const [transcript, setTranscript] = useState("");
   const [listening, setListening] = useState(false);
+  const [fatalError, setFatalError] = useState("");
   const recognitionRef = useRef(null);
   const finalRef = useRef("");
   const activeRef = useRef(false);
   const restartRef = useRef(0);
+  const failuresRef = useRef(0);
+  const fatalRef = useRef("");
   const langRef = useRef(lang);
 
   langRef.current = lang;
@@ -31,10 +43,19 @@ export default function useBrowserRecognition({ lang, active }) {
   }, []);
 
   useEffect(() => {
-    activeRef.current = Boolean(active);
+    // A new language deserves a fresh attempt.
+    fatalRef.current = "";
+    setFatalError("");
+  }, [lang]);
+
+  const run = Boolean(active) && !disabled;
+
+  useEffect(() => {
+    activeRef.current = run;
     if (!supported || !Recognition) return undefined;
 
     const cleanup = () => {
+      activeRef.current = false;
       clearTimeout(restartRef.current);
       const current = recognitionRef.current;
       recognitionRef.current = null;
@@ -46,13 +67,23 @@ export default function useBrowserRecognition({ lang, active }) {
       setListening(false);
     };
 
-    if (!active) {
+    if (!run || fatalRef.current) {
       cleanup();
       return cleanup;
     }
+    failuresRef.current = 0;
 
-    const startEngine = () => {
-      if (!activeRef.current) return;
+    const scheduleRestart = (failed) => {
+      if (!activeRef.current || fatalRef.current) return;
+      if (failed) failuresRef.current += 1;
+      if (failuresRef.current > RECOGNITION_MAX_FAILURES) return;
+      clearTimeout(restartRef.current);
+      restartRef.current = setTimeout(startEngine, recognitionBackoffMs(failuresRef.current));
+    };
+
+    function startEngine() {
+      if (!activeRef.current || fatalRef.current) return;
+      let failed = false;
       try {
         const recognition = new Recognition();
         recognition.lang = langRef.current || "en-US";
@@ -61,6 +92,7 @@ export default function useBrowserRecognition({ lang, active }) {
         recognition.maxAlternatives = 1;
         recognition.onstart = () => setListening(true);
         recognition.onresult = (event) => {
+          failuresRef.current = 0;
           let finalText = "";
           let interimText = "";
           for (let i = event.resultIndex; i < event.results.length; i += 1) {
@@ -74,33 +106,34 @@ export default function useBrowserRecognition({ lang, active }) {
           setTranscript(`${finalRef.current} ${interimText}`.replace(/\s+/g, " ").trim());
         };
         recognition.onerror = (event) => {
-          // "no-speech"/"aborted" are normal; the restart below keeps it alive.
-          if (event?.error === "not-allowed" || event?.error === "service-not-allowed") {
+          const code = String(event?.error || "");
+          if (isFatalRecognitionError(code)) {
+            fatalRef.current = code;
+            setFatalError(code);
             activeRef.current = false;
             setListening(false);
+            return;
           }
+          // "no-speech" and "aborted" are normal; anything else backs off.
+          if (code && code !== "no-speech" && code !== "aborted") failed = true;
         };
         recognition.onend = () => {
           setListening(false);
-          if (activeRef.current) {
-            clearTimeout(restartRef.current);
-            restartRef.current = setTimeout(startEngine, 250);
-          }
+          if (recognitionRef.current === recognition) recognitionRef.current = null;
+          scheduleRestart(failed);
+          failed = false;
         };
         recognitionRef.current = recognition;
         recognition.start();
       } catch {
         setListening(false);
-        if (activeRef.current) {
-          clearTimeout(restartRef.current);
-          restartRef.current = setTimeout(startEngine, 500);
-        }
+        scheduleRestart(true);
       }
-    };
+    }
 
     startEngine();
     return cleanup;
-  }, [active, supported, Recognition]);
+  }, [run, supported, Recognition]);
 
-  return { supported, transcript, listening, reset };
+  return { supported, transcript, listening, reset, fatalError };
 }

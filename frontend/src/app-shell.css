@@ -1,0 +1,103 @@
+/* App-shell additions for WS3 fixes (loaded last from main.jsx). Small,
+   self-contained rules; design-system consolidation is tracked as UI-10. */
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* A11Y-05: low time is shown by text + icon, not colour alone. */
+.timer-low-cue {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 8px;
+  padding: 1px 8px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #9a3412;
+  background: #fff7ed;
+  white-space: nowrap;
+}
+
+/* FUNC-03: non-destructive retry banner above an existing result. */
+.sb-retry-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  margin: 0 0 14px;
+  padding: 10px 14px;
+  border: 1px solid #f3c7a5;
+  border-radius: 12px;
+  background: #fff8f1;
+}
+.sb-retry-banner .err { margin: 0; }
+
+/* BRW-11: one-time notice for browsers below the supported floor. */
+.sb-browser-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px 16px;
+  padding: 10px 16px;
+  background: #fff7e6;
+  border-bottom: 1px solid #e8c98a;
+  color: #5b3b00;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.sb-browser-notice p { margin: 0; }
+
+/* BRW-12: desktop requirement before consent and on the dashboard. */
+.sb-device-notice {
+  margin: 0 0 16px;
+  padding: 12px 16px;
+  border: 1px solid #e8c98a;
+  border-left: 4px solid #b7791f;
+  border-radius: 12px;
+  background: #fffaf0;
+  color: #4a3410;
+}
+.sb-device-notice strong { display: block; margin-bottom: 4px; }
+.sb-device-notice p { margin: 0; line-height: 1.55; }
+
+/* BRW-02/05/07: setup explanations next to the system-check chips. */
+.sb-browser-reason { margin-top: 12px; }
+.ies-chip.warn { background: #fff7e6; border-color: #f0d49b; color: #7a4b00; }
+.ies-chip.warn i { background: #b7791f; }
+
+/* UI-01: an unverified signature is a warning, never a check mark. */
+.credential-verified.is-warning {
+  border-color: #f0c48a;
+  background: #fff6e8;
+  color: #8a4b00;
+}
+
+/* Audit log: optional IP and request id under the target. */
+.ad-audit-target small { display: block; margin-top: 2px; color: #5f6f6b; font-size: 12px; word-break: break-all; }
+
+/* UI-03: curated prototype learning content is labelled MOCK / Curated. */
+.learn-verified.learn-mock {
+  background: #fff6e0;
+  border: 1px dashed #c58b1a;
+  color: #6b4500;
+}
+.chip-mock-inline {
+  display: inline-block;
+  padding: 1px 7px;
+  border: 1px dashed #c58b1a;
+  border-radius: 999px;
+  color: #6b4500;
+  font-weight: 600;
+}

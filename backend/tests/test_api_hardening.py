@@ -155,37 +155,22 @@ def test_mismatched_cv_requires_an_explicit_confirmation():
     assert review is not None
 
 
-def test_mfa_enrolment_activates_and_requires_the_code_at_login(monkeypatch):
-    import security as SEC
-    monkeypatch.setattr(main, "MFA_ENABLED", True)
-
+def test_mfa_is_permanently_off_and_login_returns_a_token_even_if_columns_are_set():
+    # Two-step verification was retired by product decision: stale mfa_* column
+    # values must never produce a challenge, and every MFA route is a clean 404.
     _register("mfa@example.com")
-    headers = _headers(_token("mfa@example.com"))
-    status = client.get("/api/auth/mfa/status", headers=headers).json()
-    assert status["enabled"] is False
-    assert status["required"] is False
-
-    enroll = client.post("/api/auth/mfa/enroll", json={"email": "mfa@example.com", "password": STRONG})
-    assert enroll.status_code == 200
-    payload = enroll.json()
-    assert payload["secret"] and len(payload["recovery_codes"]) == 8
-
-    activate = client.post("/api/auth/mfa/activate", json={
-        "challenge": payload["challenge"],
-        "code": SEC.totp_code(payload["secret"]),
-    })
-    assert activate.status_code == 200
-    assert activate.json()["token"]
-
+    main.run("UPDATE users SET mfa_enabled=1, mfa_secret='JBSWY3DPEHPK3PXP' WHERE email=?", ("mfa@example.com",))
     login = client.post("/api/auth/login", json={"email": "mfa@example.com", "password": STRONG})
-    assert login.json().get("mfa_required") is True
-    assert "token" not in login.json()
-
-    verified = client.post("/api/auth/mfa/verify", json={
-        "challenge": login.json()["challenge"],
-        "code": SEC.totp_code(payload["secret"]),
-    })
-    assert verified.status_code == 200 and verified.json()["token"]
+    assert login.status_code == 200 and login.json()["token"]
+    assert "mfa_required" not in login.json() and "challenge" not in login.json()
+    headers = _headers(login.json()["token"])
+    status = client.get("/api/auth/mfa/status", headers=headers).json()
+    assert status["available"] is False and status["enabled"] is False and status["required"] is False
+    for path in ("enroll", "activate", "verify", "disable"):
+        response = client.post(f"/api/auth/mfa/{path}", json={"email": "mfa@example.com", "password": STRONG},
+                               headers=headers)
+        assert response.status_code == 404, path
+        assert response.json()["detail"] == "Two-step verification is not available"
 
 
 def test_admin_can_clear_an_identity_review():

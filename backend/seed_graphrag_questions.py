@@ -186,6 +186,12 @@ def seed():
     # Materialise the Skill -> Question graph edges (HAS_QUESTION) after seeding.
     import main
     edges = main.sync_skill_question_edges()
+    # Prebuild the database knowledge graph (kg_* tables) so the first blueprint
+    # after boot does not pay for it. Same row set as the blueprint endpoint;
+    # a no-op when the bank fingerprint is unchanged. Never fails the seed.
+    import graphrag
+    graph = graphrag.ensure_question_graph(main.allr(
+        "SELECT * FROM question_bank WHERE status='active' AND subcategory != 'Legacy curated'"))
     total = len(FUNDAMENTALS) + len(CV_QUESTIONS)
     per_topic = {}
     for topic, *_ in FUNDAMENTALS:
@@ -195,6 +201,8 @@ def seed():
     print(f"[graphrag-seed] inserted/verified {total} deterministic synthetic questions")
     print("[graphrag-seed] per-topic counts:", ", ".join(f"{k}={v}" for k, v in sorted(per_topic.items())))
     print(f"[graphrag-seed] skill->question graph edges: {edges}")
+    print(f"[graphrag-seed] knowledge graph: {graph.get('graph_store')} "
+          f"(rebuilt={graph.get('rebuilt')}, question edges={graph.get('graph_question_edges', 'unchanged')})")
     print("[graphrag-seed] Safe to rerun; existing question IDs are not overwritten.")
 
 if __name__ == "__main__":

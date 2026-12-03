@@ -1,4 +1,4 @@
-FROM node:20-alpine AS build
+FROM node:20.19.5-alpine3.22 AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -7,7 +7,7 @@ COPY . .
 # VITE_API_BASE_URL is left unset: nginx proxies /api to the backend same-origin.
 RUN npm run build
 
-FROM nginx:1.27-alpine
+FROM nginx:1.27.5-alpine
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /app/dist /usr/share/nginx/html
 EXPOSE 80

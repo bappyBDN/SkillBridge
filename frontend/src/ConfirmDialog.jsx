@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef } from "react";
+import { closeDialog, dialogOpener, showDialog } from "./browserSupport.js";
 
 /**
  * Keyboard-operable confirmation dialog. The native <dialog> element opened
@@ -25,12 +26,10 @@ export default function ConfirmDialog({
     const dialog = ref.current;
     if (!dialog) return;
     if (open && !dialog.open) {
-      opener.current = document.activeElement;
-      if (typeof dialog.showModal === "function") dialog.showModal();
-      else dialog.setAttribute("open", "");
+      opener.current = dialogOpener();
+      showDialog(dialog);
     } else if (!open && dialog.open) {
-      if (typeof dialog.close === "function") dialog.close();
-      else dialog.removeAttribute("open");
+      closeDialog(dialog);
       opener.current?.focus?.();
     }
   }, [open]);

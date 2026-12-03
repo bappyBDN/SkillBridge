@@ -1,4 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { getUserMediaSafe } from "./browserSupport.js";
+
+/**
+ * Map a getUserMedia / AudioContext failure to an error code that the UI
+ * translates (errors.js + i18n). Raw engine messages such as "undefined is not
+ * an object (evaluating 'navigator.mediaDevices…')" are never shown (BRW-07).
+ */
+export function deviceErrorCode(error, kind) {
+  const name = error?.name || "";
+  if (error?.code === "media_devices_unavailable" || error?.message === "media_devices_unavailable") return "media_devices_unavailable";
+  if (typeof error?.message === "string" && /^(camera|microphone|audio)_[a-z_]+$/.test(error.message)) return error.message;
+  if (name === "NotAllowedError" || name === "SecurityError" || name === "PermissionDeniedError") return `${kind}_permission_denied`;
+  if (name === "NotFoundError" || name === "DevicesNotFoundError" || name === "OverconstrainedError") return `${kind}_not_found`;
+  if (name === "NotReadableError" || name === "TrackStartError" || name === "AbortError") return `${kind}_in_use`;
+  if (name === "TypeError" && typeof navigator !== "undefined" && !navigator.mediaDevices) return "media_devices_unavailable";
+  return `${kind}_start_failed`;
+}
 
 export const trackLive = (stream, kind = "video") => Boolean(
   (kind === "audio" ? stream?.getAudioTracks() : stream?.getVideoTracks())
@@ -23,7 +40,7 @@ export default function useExamDevices(enabled) {
     let stream;
     const video = document.createElement("video");
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+      stream = await getUserMediaSafe({ video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
       video.muted = true;
       video.playsInline = true;
       video.srcObject = stream;
@@ -32,17 +49,17 @@ export default function useExamDevices(enabled) {
         const deadline = Date.now() + 8000;
         const check = () => {
           if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0 && trackLive(stream)) return resolve();
-          if (Date.now() >= deadline) return reject(new Error("Camera permission was granted but no live frames arrived. Check your webcam and try again."));
+          if (Date.now() >= deadline) return reject(new Error("camera_no_frames"));
           requestAnimationFrame(check);
         };
         check();
       });
-      if (!allowed.current) throw new Error("Camera setup was cancelled.");
+      if (!allowed.current) throw new Error("camera_setup_cancelled");
       setCamera(stream);
       setCameraReady(true);
     } catch (e) {
       stream?.getTracks().forEach((track) => track.stop());
-      setError(e.name === "NotAllowedError" ? "Camera access was denied. Allow webcam access in the browser and click Enable camera again." : e.message);
+      setError(deviceErrorCode(e, "camera"));
     } finally {
       video.pause();
       video.srcObject = null;
@@ -56,22 +73,24 @@ export default function useExamDevices(enabled) {
     let stream, context;
     try {
       const Context = window.AudioContext || window.webkitAudioContext;
-      if (!Context) throw new Error("This browser cannot perform the required local microphone-level check.");
+      if (!Context) throw new Error("audio_check_unsupported");
+      // Check for the media API before creating an AudioContext we would leak.
+      if (typeof navigator === "undefined" || typeof navigator.mediaDevices?.getUserMedia !== "function") throw new Error("media_devices_unavailable");
       context = new Context();
       // Resume directly within the user's click, before the permission picker.
       await context.resume();
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-      if (!trackLive(stream, "audio") || context.state !== "running") throw new Error("Microphone monitoring is not active. Allow access and try again.");
+      stream = await getUserMediaSafe({ audio: true, video: false });
+      if (!trackLive(stream, "audio") || context.state !== "running") throw new Error("microphone_inactive");
       const probe = context.createMediaStreamSource(stream);
       probe.disconnect();
-      if (!allowed.current) throw new Error("Microphone setup was cancelled.");
+      if (!allowed.current) throw new Error("microphone_setup_cancelled");
       setMicrophone(stream);
       setAudioContext(context);
       setMicrophoneReady(true);
     } catch (e) {
       stream?.getTracks().forEach((track) => track.stop());
       context?.close().catch(() => {});
-      setError(e.name === "NotAllowedError" ? "Microphone access was denied. Allow microphone access and click Enable microphone again." : e.message);
+      setError(e?.message === "audio_check_unsupported" ? "audio_check_unsupported" : deviceErrorCode(e, "microphone"));
     } finally { setBusy(false); }
   }, [enabled, busy]);
   useEffect(() => {
