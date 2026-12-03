@@ -19,12 +19,18 @@ services:
       retries: 20
     restart: unless-stopped
   backend:
-    build: ./backend
+    build:
+      context: ./backend
+      args:
+        # true = also install Meilisearch/Neo4j clients (requirements-graph.txt).
+        # The default database knowledge graph needs neither.
+        INSTALL_GRAPH_EXTRAS: ${INSTALL_GRAPH_EXTRAS:-false}
     env_file: .env
     environment:
       # Fails closed (SEC-05): production unless .env explicitly sets ENV=development.
       ENV: ${ENV:-production}
-      DATABASE_URL: ${DATABASE_URL}
+      # Empty = SQLite at DB_PATH on the sb_data volume; set it in .env for Neon/Postgres.
+      DATABASE_URL: ${DATABASE_URL:-}
       DB_PATH: /data/skillbridge.db
       # 'database' keeps CVs/photos in the app DB; 'local' writes to the volume.
       STORAGE_BACKEND: ${STORAGE_BACKEND:-database}
@@ -33,6 +39,10 @@ services:
       TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}
       FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-*}
       SEED_QUESTION_BANK_ON_BOOT: ${SEED_QUESTION_BANK_ON_BOOT:-true}
+      # Seed in the background after the API is listening (healthcheck passes even
+      # with a slow remote database). true = seed before the server starts.
+      SEED_QUESTION_BANK_BLOCKING: ${SEED_QUESTION_BANK_BLOCKING:-false}
+      SPACY_MODEL: ${SPACY_MODEL:-blank:en}
       WEB_CONCURRENCY: ${WEB_CONCURRENCY:-1}
     volumes:
       - sb_data:/data
