@@ -2199,8 +2199,8 @@ class CustomQuestion(BaseModel):
 
 
 class InterviewMethodBody(BaseModel):
-    method: Literal["zoom", "ai"]
-    # Manual / Zoom
+    method: Literal["zoom", "ai", "live"]
+    # Manual / Zoom, and the time/note of a built-in live interview
     meeting_url: str = Field(default="", max_length=500)
     scheduled_at: str = Field(default="", max_length=80)
     note: str = Field(default="", max_length=2000)
@@ -2310,6 +2310,12 @@ def set_interview_method(application_id: str, body: InterviewMethodBody,
     if not int(app_row.get("shortlisted") or 0):
         raise HTTPException(409, "Shortlist this candidate before choosing an interview method")
     now = _now()
+    import live_interview
+    if body.method == "live":
+        # Built-in WebRTC room instead of an external meeting link.
+        return live_interview.schedule(company, app_row, user, body.scheduled_at, body.note, body.language)
+    # Switching to another method cancels a scheduled built-in room (409 while it is live).
+    live_interview.cancel_for_application(application_id, user["id"])
     if body.method == "zoom":
         import interview_providers
         try:
@@ -2497,7 +2503,7 @@ def _invite_summary(invite: dict) -> dict:
     }
 
 
-def company_application_summary(application_id: str, company_id: str) -> dict:
+def company_application_summary(application_id: str, company_id: str, user_id: Optional[int] = None) -> dict:
     """Company-safe interview status. Never exposes answers or admin notes."""
     invite = main.one(
         "SELECT * FROM ai_interview_invites WHERE application_id=? AND company_id=? "
@@ -2509,6 +2515,7 @@ def company_application_summary(application_id: str, company_id: str) -> dict:
         "interview_method": (app_row["interview_method"] if app_row else "none") or "none",
         "invite": None,
         "zoom": None,
+        "live": None,
     }
     if invite:
         result["invite"] = _invite_summary(dict(invite))
@@ -2516,6 +2523,11 @@ def company_application_summary(application_id: str, company_id: str) -> dict:
                     (application_id,))
     if zoom:
         result["zoom"] = {key: zoom[key] for key in ("meeting_url", "scheduled_at", "note")}
+    try:
+        import live_interview
+        result["live"] = live_interview.company_summary(application_id, user_id or 0)
+    except Exception:  # the live room must never break the applicant page
+        log.warning("live interview summary unavailable", exc_info=True)
     return result
 
 

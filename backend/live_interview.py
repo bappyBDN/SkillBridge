@@ -1,0 +1,710 @@
+"""Built-in live 1-on-1 interview room (WebRTC + WebSocket signaling).
+
+A company that shortlisted a candidate can choose "Built-in live video
+interview" instead of an external Zoom link. The recruiter who schedules it is
+the INTERVIEWER; the applicant is the CANDIDATE. Nobody else can join.
+
+What runs where (zero third-party cost):
+
+* Video, audio and screen sharing are peer-to-peer WebRTC between the two
+  browsers (public STUN by default; ``LIVE_INTERVIEW_ICE_SERVERS`` can add a
+  TURN server). Media never passes through this server and is never recorded.
+* This module is the signaling server: one WebSocket per participant at
+  ``/api/live-interviews/{id}/ws``. It relays SDP/ICE messages, persists every
+  finalized transcript line and every proctoring alert, and forwards alerts to
+  the interviewer only.
+* Speech-to-text runs in each participant's own browser (Web Speech API). The
+  server tags each line with the speaker's role from the authenticated ticket;
+  a client can never claim to be the other participant.
+
+Product rules (AGENTS.md):
+
+* Proctoring alerts are advisory observations for the human interviewer. They
+  never score, fail or reject a candidate; the summary label is
+  High trust / Medium / Needs review, computed by ``interview_integrity``.
+* No emotion, personality or demographic inference: the browser reports only
+  face count, head pose / gaze direction and tab/window focus.
+* The candidate sees and accepts a notice (camera, microphone, transcript,
+  alerts shown to the interviewer) before a join ticket is issued.
+
+State is in the database; the in-memory hub only holds the open sockets, so a
+deployment must route both participants of a room to the same worker (the
+default ``WEB_CONCURRENCY=1`` does).
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import os
+import time
+import uuid
+from typing import Dict, List, Literal, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
+
+import interview_integrity as INTEGRITY
+import main
+
+router = APIRouter(tags=["live-interview"])
+log = logging.getLogger("skillbridge.live_interview")
+
+INTERVIEWER = "INTERVIEWER"
+CANDIDATE = "CANDIDATE"
+ROLES = (INTERVIEWER, CANDIDATE)
+KIND_FOR_ROLE = {INTERVIEWER: "QUESTION", CANDIDATE: "ANSWER"}
+
+ACTIVE_STATUSES = ("scheduled", "live")
+CONSENT_VERSION = "live-interview-v1"
+LANGUAGES = ("en-US", "bn-BD")
+
+TICKET_TTL_SECONDS = 120
+MAX_TEXT_CHARS = 2000
+MAX_INTERIM_CHARS = 600
+MAX_TRANSCRIPT_ENTRIES = 3000
+MAX_PROCTOR_EVENTS = 200
+MAX_MESSAGE_BYTES = 64 * 1024
+PROCTOR_COOLDOWN_SECONDS = 15
+
+# Browser-reported observations the candidate client may send. Severity is
+# always recomputed on the server (interview_integrity.evaluate_event).
+PROCTOR_TYPES = (
+    "tab_hidden", "window_blur", "face_absent", "multiple_faces",
+    "head_turned", "gaze_away", "camera_lost", "camera_analysis_unavailable",
+)
+ALERT_MESSAGES = {
+    "tab_hidden": "Candidate switched tabs or minimised the window",
+    "window_blur": "Candidate's interview window lost focus",
+    "face_absent": "No face detected on the candidate's camera",
+    "multiple_faces": "Multiple faces detected on the candidate's camera",
+    "head_turned": "Candidate looking away from the screen",
+    "gaze_away": "Candidate looking away from the screen",
+    "camera_lost": "Candidate's camera stopped",
+    "camera_analysis_unavailable": "On-device camera analysis is unavailable for this candidate",
+}
+ADVISORY_NOTE = (
+    "Advisory browser observations for the interviewer. They can have innocent causes "
+    "(lighting, notes, a second monitor, accessibility tools) and never score, fail or "
+    "reject a candidate."
+)
+
+SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS live_interviews(
+        id TEXT PRIMARY KEY, application_id TEXT NOT NULL, company_id TEXT NOT NULL,
+        job_id TEXT NOT NULL, candidate_id INTEGER NOT NULL, interviewer_id INTEGER NOT NULL,
+        scheduled_at TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
+        language TEXT NOT NULL DEFAULT 'en-US', status TEXT NOT NULL DEFAULT 'scheduled',
+        consent_version TEXT, candidate_consent_at REAL,
+        started_at REAL, ended_at REAL, ended_by INTEGER,
+        integrity_json TEXT NOT NULL DEFAULT '{}', content_purged_at REAL,
+        created_at REAL NOT NULL, updated_at REAL NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS live_interview_transcripts(
+        id TEXT PRIMARY KEY, interview_id TEXT NOT NULL, role TEXT NOT NULL,
+        kind TEXT NOT NULL, text TEXT NOT NULL, language TEXT NOT NULL DEFAULT 'en-US',
+        created_at REAL NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS live_interview_proctor_events(
+        id TEXT PRIMARY KEY, interview_id TEXT NOT NULL, type TEXT NOT NULL,
+        severity TEXT NOT NULL, duration_ms REAL NOT NULL DEFAULT 0,
+        detail TEXT NOT NULL DEFAULT '{}', review_status TEXT NOT NULL DEFAULT 'unreviewed',
+        created_at REAL NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS idx_live_interviews_application ON live_interviews(application_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_live_interviews_candidate ON live_interviews(candidate_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_live_transcripts_interview ON live_interview_transcripts(interview_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_live_proctor_interview ON live_interview_proctor_events(interview_id, created_at)",
+]
+
+
+def ensure_schema() -> None:
+    for statement in SCHEMA:
+        main.run(statement)
+
+
+ensure_schema()
+
+
+# --------------------------------------------------------------------------- helpers
+def _now() -> float:
+    return time.time()
+
+
+def _json(value, fallback):
+    try:
+        return json.loads(value) if value else fallback
+    except (TypeError, ValueError):
+        return fallback
+
+
+def retention_days() -> int:
+    try:
+        return max(1, int(os.getenv("LIVE_INTERVIEW_RETENTION_DAYS", "90")))
+    except ValueError:
+        return 90
+
+
+def ice_servers() -> List[dict]:
+    """STUN (and optional TURN) servers handed to both browsers.
+
+    Configured server-side so TURN credentials can be added without a frontend
+    rebuild. Invalid JSON falls back to Google's free public STUN server.
+    """
+    default = [{"urls": ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"]}]
+    raw = os.getenv("LIVE_INTERVIEW_ICE_SERVERS", "").strip()
+    if not raw:
+        return default
+    servers = _json(raw, None)
+    if not isinstance(servers, list) or not all(isinstance(s, dict) and s.get("urls") for s in servers):
+        log.warning("LIVE_INTERVIEW_ICE_SERVERS is not a JSON list of {urls: ...}; using public STUN")
+        return default
+    return servers
+
+
+def _load(interview_id: str) -> dict:
+    row = main.one("SELECT * FROM live_interviews WHERE id=?", (str(interview_id)[:64],))
+    if not row:
+        raise HTTPException(404, "Interview room not found")
+    return dict(row)
+
+
+def _role_for(user: dict, interview: dict) -> str:
+    """INTERVIEWER or CANDIDATE, or 404 (a stranger learns nothing)."""
+    if int(user["id"]) == int(interview["candidate_id"]):
+        app_row = main.one("SELECT status FROM applications WHERE id=?", (interview["application_id"],))
+        if not app_row or app_row["status"] == "withdrawn":
+            raise HTTPException(404, "Interview room not found")
+        return CANDIDATE
+    if int(user["id"]) == int(interview["interviewer_id"]):
+        import enterprise as ent
+        try:
+            company = ent.company_for_access(user)
+            ent.require_company_permission(user, company, "owner", "recruiter", "hiring_manager")
+        except HTTPException:
+            raise HTTPException(404, "Interview room not found")
+        if company["id"] != interview["company_id"]:
+            raise HTTPException(404, "Interview room not found")
+        return INTERVIEWER
+    raise HTTPException(404, "Interview room not found")
+
+
+def _transcript(interview_id: str) -> List[dict]:
+    rows = main.allr(
+        "SELECT id,role,kind,text,language,created_at FROM live_interview_transcripts "
+        "WHERE interview_id=? ORDER BY created_at, id", (interview_id,))
+    return [dict(r) for r in rows]
+
+
+def _events(interview_id: str) -> List[dict]:
+    rows = main.allr(
+        "SELECT id,type,severity,duration_ms,detail,review_status,created_at "
+        "FROM live_interview_proctor_events WHERE interview_id=? ORDER BY created_at, id",
+        (interview_id,))
+    events = []
+    for r in rows:
+        item = dict(r)
+        item["detail"] = _json(item.get("detail"), {})
+        item["message"] = ALERT_MESSAGES.get(item["type"], item["type"].replace("_", " "))
+        events.append(item)
+    return events
+
+
+def integrity_summary(events: List[dict]) -> dict:
+    """Advisory label from stored events (never a score or a decision)."""
+    label = INTEGRITY.trust_label(events)
+    after = label["after_review"]
+    return {
+        "label": after["label"], "points": after["points"], "counts": after["counts"],
+        "reasons": after["reasons"], "event_count": len(events),
+        "rule_version": label["rule_version"], "advisory": True, "note": ADVISORY_NOTE,
+    }
+
+
+def _public(interview: dict) -> dict:
+    return {
+        "id": interview["id"], "status": interview["status"],
+        "scheduled_at": interview["scheduled_at"], "note": interview["note"],
+        "language": interview["language"], "room_path": "#/interview/room/" + interview["id"],
+        "started_at": interview.get("started_at"), "ended_at": interview.get("ended_at"),
+    }
+
+
+# --------------------------------------------------------------------------- scheduling
+def cancel_for_application(application_id: str, user_id: int) -> int:
+    """Cancel scheduled rooms when the company switches to another method.
+
+    A room that is live right now cannot be replaced (409)."""
+    rows = main.allr("SELECT id,status FROM live_interviews WHERE application_id=? AND status IN ('scheduled','live')",
+                     (application_id,))
+    if any(r["status"] == "live" for r in rows):
+        raise HTTPException(409, "live_interview_in_progress")
+    now = _now()
+    for r in rows:
+        main.run("UPDATE live_interviews SET status='cancelled',updated_at=? WHERE id=? AND status='scheduled'",
+                 (now, r["id"]))
+        main.audit(user_id, "live_interview_cancelled", r["id"])
+    return len(rows)
+
+
+def schedule(company: dict, app_row: dict, user: dict, scheduled_at: str, note: str, language: str) -> dict:
+    """Create (or reschedule) the built-in room for one shortlisted application."""
+    scheduled_at = (scheduled_at or "").strip()
+    if not scheduled_at or len(scheduled_at) > 80:
+        raise HTTPException(422, "A scheduled time is required")
+    language = language if language in LANGUAGES else "en-US"
+    note = (note or "").strip()[:2000]
+    application_id = app_row["application_id"]
+    now = _now()
+    with main.transaction() as conn:
+        current = conn.execute(
+            "SELECT id,status FROM live_interviews WHERE application_id=? AND status IN ('scheduled','live') "
+            "ORDER BY created_at DESC LIMIT 1" + main._for_update(), (application_id,)).fetchone()
+        if current and current["status"] == "live":
+            raise HTTPException(409, "live_interview_in_progress")
+        if current:
+            interview_id = current["id"]
+            # Whoever (re)schedules runs the interview.
+            conn.execute("UPDATE live_interviews SET scheduled_at=?,note=?,language=?,interviewer_id=?,updated_at=? "
+                         "WHERE id=?", (scheduled_at, note, language, user["id"], now, interview_id))
+        else:
+            interview_id = uuid.uuid4().hex  # 128-bit, unguessable room id
+            conn.execute(
+                "INSERT INTO live_interviews(id,application_id,company_id,job_id,candidate_id,interviewer_id,"
+                "scheduled_at,note,language,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'scheduled',?,?)",
+                (interview_id, application_id, company["id"], app_row["job_id"], app_row["candidate_id"],
+                 user["id"], scheduled_at, note, language, now, now))
+        conn.execute("UPDATE applications SET interview_method='live' WHERE id=?", (application_id,))
+    main.audit(user["id"], "interview_method_live", application_id + ":" + interview_id)
+    import enterprise as ent
+    ent._notify(
+        app_row["candidate_id"], "interview_scheduled",
+        "Live interview scheduled: " + (app_row.get("job_title") or "your application"),
+        "Open your Applications page to see the time and join the interview room.",
+        "applications", dedupe_key=f"interview_live:{interview_id}:{scheduled_at}",
+    )
+    return {"application_id": application_id, "interview_method": "live", "interview_id": interview_id,
+            **_public(_load(interview_id))}
+
+
+def latest_for_application(application_id: str) -> Optional[dict]:
+    row = main.one("SELECT * FROM live_interviews WHERE application_id=? ORDER BY created_at DESC LIMIT 1",
+                   (application_id,))
+    return dict(row) if row else None
+
+
+def company_summary(application_id: str, user_id: int) -> Optional[dict]:
+    interview = latest_for_application(application_id)
+    if not interview or interview["status"] == "cancelled":
+        return None
+    return {**_public(interview), "is_interviewer": int(interview["interviewer_id"]) == int(user_id)}
+
+
+def candidate_summaries(candidate_id: int) -> Dict[str, dict]:
+    """{application_id: room info} for the candidate's applications page."""
+    out: Dict[str, dict] = {}
+    for row in main.allr("SELECT * FROM live_interviews WHERE candidate_id=? AND status<>'cancelled' "
+                         "ORDER BY created_at DESC", (candidate_id,)):
+        out.setdefault(row["application_id"], _public(dict(row)))
+    return out
+
+
+# --------------------------------------------------------------------------- tickets
+def make_ticket(interview_id: str, user_id: int, role: str, now: Optional[float] = None) -> str:
+    payload = {"iid": interview_id, "uid": int(user_id), "role": role,
+               "exp": (now or _now()) + TICKET_TTL_SECONDS, "n": uuid.uuid4().hex[:8]}
+    body = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode()
+    sig = hmac.new(main.SECRET.encode(), ("live:" + body).encode(), hashlib.sha256).hexdigest()
+    return body + "." + sig
+
+
+def read_ticket(ticket: str, interview_id: str) -> Optional[dict]:
+    try:
+        body, sig = str(ticket or "").split(".")
+        expected = hmac.new(main.SECRET.encode(), ("live:" + body).encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected):
+            return None
+        data = json.loads(base64.urlsafe_b64decode(body))
+    except Exception:
+        return None
+    if data.get("iid") != interview_id or data.get("role") not in ROLES or float(data.get("exp", 0)) < _now():
+        return None
+    return data
+
+
+# --------------------------------------------------------------------------- REST: participants
+class ConsentBody(BaseModel):
+    accept: bool = True
+
+
+class ReviewBody(BaseModel):
+    review_status: Literal["unreviewed", "dismissed", "confirmed"]
+
+
+@router.get("/api/live-interviews/{interview_id}")
+def room_info(interview_id: str, user=Depends(main.current_user)):
+    interview = _load(interview_id)
+    role = _role_for(user, interview)
+    job = main.one("SELECT j.title,c.name AS company_name FROM jobs j JOIN companies c ON c.id=j.company_id "
+                   "WHERE j.id=?", (interview["job_id"],))
+    counterpart_id = interview["interviewer_id"] if role == CANDIDATE else interview["candidate_id"]
+    counterpart = main.one("SELECT name FROM users WHERE id=?", (counterpart_id,))
+    data = {
+        **_public(interview), "role": role,
+        "job_title": job["title"] if job else "", "company_name": job["company_name"] if job else "",
+        "counterpart_name": counterpart["name"] if counterpart else "",
+        "consent_required": role == CANDIDATE and not interview.get("candidate_consent_at"),
+        "consent_version": CONSENT_VERSION,
+        "ice_servers": ice_servers(),
+        "transcript": _transcript(interview["id"]),
+    }
+    if role == INTERVIEWER:
+        events = _events(interview["id"])
+        data["alerts"] = events
+        data["integrity"] = _json(interview.get("integrity_json"), {}) or integrity_summary(events)
+    return data
+
+
+@router.post("/api/live-interviews/{interview_id}/consent")
+def room_consent(interview_id: str, body: ConsentBody, user=Depends(main.current_user)):
+    interview = _load(interview_id)
+    if _role_for(user, interview) != CANDIDATE:
+        raise HTTPException(403, "Only the candidate gives consent")
+    if not body.accept:
+        raise HTTPException(422, "Consent is required to join the interview room")
+    if interview["status"] not in ACTIVE_STATUSES:
+        raise HTTPException(409, "interview_closed")
+    main.run("UPDATE live_interviews SET candidate_consent_at=?,consent_version=?,updated_at=? WHERE id=?",
+             (_now(), CONSENT_VERSION, _now(), interview["id"]))
+    main.audit(user["id"], "live_interview_consent", interview["id"])
+    return {"ok": True, "consent_version": CONSENT_VERSION}
+
+
+@router.post("/api/live-interviews/{interview_id}/ticket")
+def room_ticket(interview_id: str, user=Depends(main.current_user)):
+    interview = _load(interview_id)
+    role = _role_for(user, interview)
+    if interview["status"] not in ACTIVE_STATUSES:
+        raise HTTPException(409, "interview_closed")
+    if role == CANDIDATE and not interview.get("candidate_consent_at"):
+        raise HTTPException(409, "consent_required")
+    main.rate_limit(f"live-ticket:{user['id']}", 30, 300)
+    return {"ticket": make_ticket(interview["id"], user["id"], role), "expires_in": TICKET_TTL_SECONDS,
+            "role": role}
+
+
+def _finish(interview_id: str, user_id: int) -> Optional[dict]:
+    """Mark the room completed and freeze the integrity summary. Idempotent."""
+    events = _events(interview_id)
+    summary = integrity_summary(events)
+    now = _now()
+    with main.transaction() as conn:
+        row = conn.execute("SELECT status FROM live_interviews WHERE id=?" + main._for_update(),
+                           (interview_id,)).fetchone()
+        if not row or row["status"] not in ACTIVE_STATUSES:
+            return None
+        conn.execute("UPDATE live_interviews SET status='completed',ended_at=?,ended_by=?,integrity_json=?,"
+                     "updated_at=? WHERE id=?", (now, user_id, json.dumps(summary), now, interview_id))
+    main.audit(user_id, "live_interview_completed", interview_id)
+    return summary
+
+
+@router.post("/api/live-interviews/{interview_id}/end")
+async def room_end(interview_id: str, user=Depends(main.current_user)):
+    interview = await run_in_threadpool(_load, interview_id)
+    role = await run_in_threadpool(_role_for, user, interview)
+    if role != INTERVIEWER:
+        raise HTTPException(403, "Only the interviewer can end the interview")
+    summary = await run_in_threadpool(_finish, interview["id"], user["id"])
+    await HUB.close_room(interview["id"], {"event": "room:ended", "data": {"by": INTERVIEWER}})
+    if summary is None:
+        current = await run_in_threadpool(_load, interview["id"])
+        return {"status": current["status"], "integrity": _json(current.get("integrity_json"), {})}
+    return {"status": "completed", "integrity": summary}
+
+
+# --------------------------------------------------------------------------- REST: company report
+@router.get("/api/company/applications/{application_id}/live-interview")
+def company_live_report(application_id: str, user=Depends(main.current_user)):
+    import ai_interview
+    company, _app = ai_interview._company_app(user, application_id, write=False)
+    interview = latest_for_application(application_id)
+    if not interview or interview["status"] == "cancelled" or interview["company_id"] != company["id"]:
+        raise HTTPException(404, "No built-in live interview for this application")
+    events = _events(interview["id"])
+    stored = _json(interview.get("integrity_json"), {})
+    return {
+        **_public(interview),
+        "interviewer": (main.one("SELECT name FROM users WHERE id=?", (interview["interviewer_id"],)) or {"name": ""})["name"],
+        "transcript": _transcript(interview["id"]),
+        "alerts": events,
+        "integrity": stored or integrity_summary(events),
+        "content_purged": bool(interview.get("content_purged_at")),
+        "retention_days": retention_days(),
+    }
+
+
+@router.patch("/api/company/applications/{application_id}/live-interview/alerts/{event_id}")
+def company_review_alert(application_id: str, event_id: str, body: ReviewBody, user=Depends(main.current_user)):
+    """The human dismisses or confirms one advisory alert (nothing automatic)."""
+    import ai_interview
+    company, _app = ai_interview._company_app(user, application_id, write=False)
+    interview = latest_for_application(application_id)
+    if not interview or interview["company_id"] != company["id"]:
+        raise HTTPException(404, "No built-in live interview for this application")
+    row = main.one("SELECT id FROM live_interview_proctor_events WHERE id=? AND interview_id=?",
+                   (event_id, interview["id"]))
+    if not row:
+        raise HTTPException(404, "Alert not found")
+    main.run("UPDATE live_interview_proctor_events SET review_status=? WHERE id=?", (body.review_status, event_id))
+    events = _events(interview["id"])
+    summary = integrity_summary(events)
+    if interview["status"] == "completed":
+        main.run("UPDATE live_interviews SET integrity_json=?,updated_at=? WHERE id=?",
+                 (json.dumps(summary), _now(), interview["id"]))
+    main.audit(user["id"], "live_interview_alert_reviewed", f"{event_id}:{body.review_status}")
+    return {"ok": True, "integrity": summary}
+
+
+# --------------------------------------------------------------------------- signaling hub
+class _Hub:
+    """Open sockets per room. One socket per role; a reconnect replaces the old one."""
+
+    def __init__(self):
+        self.rooms: Dict[str, Dict[str, WebSocket]] = {}
+        self.cooldowns: Dict[tuple, float] = {}
+
+    def peer(self, interview_id: str, role: str) -> Optional[WebSocket]:
+        return self.rooms.get(interview_id, {}).get(role)
+
+    async def add(self, interview_id: str, role: str, ws: WebSocket) -> None:
+        room = self.rooms.setdefault(interview_id, {})
+        old = room.get(role)
+        room[role] = ws
+        if old is not None and old is not ws:
+            try:
+                await old.send_json({"event": "room:replaced", "data": {}})
+                await old.close(code=4001)
+            except Exception:
+                pass
+
+    def remove(self, interview_id: str, role: str, ws: WebSocket) -> bool:
+        room = self.rooms.get(interview_id, {})
+        if room.get(role) is ws:
+            del room[role]
+            if not room:
+                self.rooms.pop(interview_id, None)
+                self._forget(interview_id)
+            return True
+        return False
+
+    async def send(self, interview_id: str, role: str, message: dict) -> None:
+        ws = self.peer(interview_id, role)
+        if ws is None:
+            return
+        try:
+            await ws.send_json(message)
+        except Exception:
+            pass
+
+    async def broadcast(self, interview_id: str, message: dict) -> None:
+        for role in ROLES:
+            await self.send(interview_id, role, message)
+
+    async def close_room(self, interview_id: str, message: dict) -> None:
+        room = dict(self.rooms.get(interview_id, {}))
+        for ws in room.values():
+            try:
+                await ws.send_json(message)
+                await ws.close(code=1000)
+            except Exception:
+                pass
+        self.rooms.pop(interview_id, None)
+        self._forget(interview_id)
+
+    def _forget(self, interview_id: str) -> None:
+        for key in [k for k in self.cooldowns if k[0] == interview_id]:
+            self.cooldowns.pop(key, None)
+
+    def cooled_down(self, interview_id: str, kind: str, now: float) -> bool:
+        key = (interview_id, kind)
+        if now - self.cooldowns.get(key, 0) < PROCTOR_COOLDOWN_SECONDS:
+            return False
+        self.cooldowns[key] = now
+        return True
+
+
+HUB = _Hub()
+OTHER = {INTERVIEWER: CANDIDATE, CANDIDATE: INTERVIEWER}
+
+
+def _mark_live(interview_id: str) -> None:
+    now = _now()
+    main.run("UPDATE live_interviews SET status='live',started_at=COALESCE(started_at,?),updated_at=? "
+             "WHERE id=? AND status='scheduled'", (now, now, interview_id))
+
+
+def _save_transcript(interview_id: str, role: str, text: str, language: str) -> Optional[dict]:
+    count = main.one("SELECT COUNT(*) AS n FROM live_interview_transcripts WHERE interview_id=?", (interview_id,))
+    if int(count["n"] or 0) >= MAX_TRANSCRIPT_ENTRIES:
+        return None
+    entry = {"id": uuid.uuid4().hex, "role": role, "kind": KIND_FOR_ROLE[role], "text": text,
+             "language": language if language in LANGUAGES else "en-US", "created_at": _now()}
+    main.run("INSERT INTO live_interview_transcripts(id,interview_id,role,kind,text,language,created_at) "
+             "VALUES (?,?,?,?,?,?,?)",
+             (entry["id"], interview_id, role, entry["kind"], text, entry["language"], entry["created_at"]))
+    return entry
+
+
+def _save_alert(interview_id: str, kind: str, duration_ms, detail) -> Optional[dict]:
+    evaluated = INTEGRITY.evaluate_event(kind, duration_ms, detail if isinstance(detail, dict) else {})
+    if not evaluated:
+        return None
+    count = main.one("SELECT COUNT(*) AS n FROM live_interview_proctor_events WHERE interview_id=?", (interview_id,))
+    if int(count["n"] or 0) >= MAX_PROCTOR_EVENTS:
+        return None
+    event = {"id": uuid.uuid4().hex, "type": kind, "severity": evaluated["severity"],
+             "duration_ms": evaluated["duration_ms"], "detail": evaluated["detail"],
+             "review_status": "unreviewed", "created_at": _now(),
+             "message": ALERT_MESSAGES.get(kind, kind)}
+    main.run("INSERT INTO live_interview_proctor_events(id,interview_id,type,severity,duration_ms,detail,"
+             "review_status,created_at) VALUES (?,?,?,?,?,?,'unreviewed',?)",
+             (event["id"], interview_id, kind, event["severity"], event["duration_ms"],
+              json.dumps(event["detail"]), event["created_at"]))
+    return event
+
+
+def _still_active(interview_id: str) -> bool:
+    row = main.one("SELECT status FROM live_interviews WHERE id=?", (interview_id,))
+    return bool(row and row["status"] in ACTIVE_STATUSES)
+
+
+@router.websocket("/api/live-interviews/{interview_id}/ws")
+async def room_socket(websocket: WebSocket, interview_id: str, ticket: str = ""):
+    """Signaling + live transcript + proctor alerts for one participant.
+
+    Messages are JSON ``{"event": name, "data": {...}}``. Browsers cannot set an
+    Authorization header on a WebSocket, so the client first obtains a
+    short-lived ticket from POST .../ticket (bearer-authenticated)."""
+    claims = read_ticket(ticket, interview_id)
+    if not claims or not await run_in_threadpool(_still_active, interview_id):
+        await websocket.close(code=4403)
+        return
+    role = claims["role"]
+    await websocket.accept()
+    await HUB.add(interview_id, role, websocket)
+    other = OTHER[role]
+    peer_present = HUB.peer(interview_id, other) is not None
+    if peer_present:
+        await run_in_threadpool(_mark_live, interview_id)
+    await websocket.send_json({"event": "room:joined", "data": {"role": role, "peer_present": peer_present}})
+    await HUB.send(interview_id, other, {"event": "peer:joined", "data": {"role": role}})
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            if len(raw) > MAX_MESSAGE_BYTES:
+                continue
+            try:
+                message = json.loads(raw)
+                event = str(message.get("event") or "")
+                data = message.get("data") if isinstance(message.get("data"), dict) else {}
+            except (ValueError, AttributeError):
+                continue
+            if event == "signal":
+                # SDP offers/answers and ICE candidates, relayed untouched.
+                await HUB.send(interview_id, other, {"event": "signal", "data": data})
+            elif event == "media:state":
+                state = {k: bool(data.get(k)) for k in ("camera", "microphone", "screen")}
+                await HUB.send(interview_id, other, {"event": "media:state", "data": state})
+            elif event == "transcript:interim":
+                text = str(data.get("text") or "").strip()[:MAX_INTERIM_CHARS]
+                await HUB.send(interview_id, other, {"event": "transcript:interim",
+                                                      "data": {"role": role, "text": text}})
+            elif event == "transcript:new_entry":
+                text = " ".join(str(data.get("text") or "").split())[:MAX_TEXT_CHARS]
+                if not text:
+                    continue
+                entry = await run_in_threadpool(_save_transcript, interview_id, role, text,
+                                                str(data.get("language") or ""))
+                if entry:
+                    await HUB.broadcast(interview_id, {"event": "transcript:new_entry", "data": entry})
+            elif event == "proctor:alert":
+                kind = str(data.get("type") or "")
+                if role != CANDIDATE or kind not in PROCTOR_TYPES:
+                    continue
+                if not HUB.cooled_down(interview_id, kind, _now()):
+                    continue
+                alert = await run_in_threadpool(_save_alert, interview_id, kind,
+                                                data.get("duration_ms"), data.get("detail"))
+                if alert:
+                    # Visible only to the interviewer.
+                    await HUB.send(interview_id, INTERVIEWER, {"event": "proctor:alert", "data": alert})
+            elif event == "room:end":
+                if role != INTERVIEWER:
+                    continue
+                summary = await run_in_threadpool(_finish, interview_id, claims["uid"])
+                await HUB.close_room(interview_id, {"event": "room:ended",
+                                                    "data": {"by": INTERVIEWER, "integrity": summary}})
+                return
+            elif event == "ping":
+                await websocket.send_json({"event": "pong", "data": {}})
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        log.warning("live interview socket error", exc_info=True)
+    finally:
+        if HUB.remove(interview_id, role, websocket):
+            await HUB.send(interview_id, other, {"event": "peer:left", "data": {"role": role}})
+
+
+# --------------------------------------------------------------------------- data rights
+def _delete_content(conn, interview_ids: List[str]) -> None:
+    for iid in interview_ids:
+        conn.execute("DELETE FROM live_interview_transcripts WHERE interview_id=?", (iid,))
+        conn.execute("DELETE FROM live_interview_proctor_events WHERE interview_id=?", (iid,))
+
+
+def purge_for_candidate(user_id: int) -> int:
+    ids = [r["id"] for r in main.allr("SELECT id FROM live_interviews WHERE candidate_id=?", (user_id,))]
+    with main.transaction() as conn:
+        _delete_content(conn, ids)
+        conn.execute("DELETE FROM live_interviews WHERE candidate_id=?", (user_id,))
+    return len(ids)
+
+
+def purge_for_application(application_id: str) -> int:
+    ids = [r["id"] for r in main.allr("SELECT id FROM live_interviews WHERE application_id=?", (application_id,))]
+    with main.transaction() as conn:
+        _delete_content(conn, ids)
+        conn.execute("DELETE FROM live_interviews WHERE application_id=?", (application_id,))
+    return len(ids)
+
+
+def purge_expired(now: Optional[float] = None) -> int:
+    """Drop transcripts and alerts of finished rooms after the retention window.
+
+    The room row (status, times, frozen summary) stays as non-content history."""
+    now = now or _now()
+    cutoff = now - retention_days() * 86400
+    ids = [r["id"] for r in main.allr(
+        "SELECT id FROM live_interviews WHERE content_purged_at IS NULL AND status IN ('completed','cancelled') "
+        "AND COALESCE(ended_at,updated_at)<?", (cutoff,))]
+    if not ids:
+        return 0
+    with main.transaction() as conn:
+        _delete_content(conn, ids)
+        for iid in ids:
+            conn.execute("UPDATE live_interviews SET content_purged_at=? WHERE id=?", (now, iid))
+    return len(ids)
+
+
+def export_for_candidate(user_id: int) -> List[dict]:
+    out = []
+    for row in main.allr("SELECT * FROM live_interviews WHERE candidate_id=? ORDER BY created_at", (user_id,)):
+        item = dict(row)
+        item["integrity"] = _json(item.pop("integrity_json", None), {})
+        item["transcript"] = _transcript(item["id"])
+        item["proctor_events"] = _events(item["id"])
+        out.append(item)
+    return out

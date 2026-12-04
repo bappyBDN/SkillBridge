@@ -1,3 +1,5 @@
+import { roomIdFromHash } from "./liveInterview.js";
+import { formatMeetingTime } from "./interviewMedia.js";
 import { lazy, Suspense, useEffect, useId, useState, useCallback, useRef, Component } from "react";
 import { api, getToken, sendExitBeacon, setToken } from "./api.js";
 import GoogleSignIn from "./GoogleSignIn.jsx";
@@ -51,6 +53,14 @@ const AgentConsole = lazy(() => import("./AgentConsole.jsx"));
 const VoiceInterview = lazy(() => import("./VoiceInterview.jsx"));
 // Interview cards pull in the bilingual interview strings; keep them out of the main chunk.
 const AIInterviewCards = lazy(() => import("./AIInterviewCards.jsx"));
+const LiveInterviewRoom = lazy(() => import("./LiveInterviewRoom.jsx"));
+
+/** A signed-out participant opened a live interview link: go back to it after sign-in. */
+function resumeLiveRoomAfterLogin() {
+  const target = sessionStorage.getItem("sb_after_login") || "";
+  sessionStorage.removeItem("sb_after_login");
+  if (roomIdFromHash(target)) location.hash = target;
+}
 
 const SAMPLE_CV = `Sadia Rahman
 House 14, Road 3, Mirpur, Dhaka
@@ -338,6 +348,7 @@ function Landing({ onAuthed }) {
       if (r.token) {
         setToken(r.token);
         onAuthed();
+        resumeLiveRoomAfterLogin();
         return;
       }
       // Registration accepted without an immediate session: ask to sign in.
@@ -1153,6 +1164,7 @@ function Landing({ onAuthed }) {
                   if (!r?.token) return;
                   setToken(r.token);
                   onAuthed();
+                  resumeLiveRoomAfterLogin();
                 }}
               />
               <div className="sb-auth-switch">
@@ -6352,6 +6364,22 @@ function CandidateApplications({ onOpenAssessments }) {
               {a.company_name} · {a.location}
             </p>
             <span className="status-pill" data-tone={statusTone(a.status)}>{humanizeStatus(a.status)}</span>
+            {a.live && (
+              <div className="application-interview">
+                <strong>
+                  Live video interview: {a.live.scheduled_at ? formatMeetingTime(a.live.scheduled_at) : "time to be confirmed"}
+                  {a.live.status === "completed" && " · completed"}
+                  {a.live.status === "live" && " · in progress"}
+                </strong>
+                {(a.live.status === "scheduled" || a.live.status === "live") && (
+                  <a className="btn sm" href={a.live.room_path}>Join interview room</a>
+                )}
+                {a.live.note && <small>{a.live.note}</small>}
+                {(a.live.status === "scheduled" || a.live.status === "live") && (
+                  <small>Runs on TalentForge in Chrome or Edge on a computer. You will need your camera and microphone.</small>
+                )}
+              </div>
+            )}
             {a.zoom && (
               <div className="application-interview">
                 <strong>Interview: {a.zoom.scheduled_at || "time to be confirmed"}</strong>
@@ -7245,6 +7273,8 @@ export default function App() {
   }, []);
   const m = hash.match(/^#\/p\/([\w-]+)/);
   const resetRoute = /^#\/reset-password/.test(hash);
+  const liveRoomId = roomIdFromHash(hash);
+  if (liveRoomId && !getToken()) sessionStorage.setItem("sb_after_login", hash);
   return (
     <ErrorBoundary>
       <LangCtx.Provider value={lang}>
@@ -7252,6 +7282,10 @@ export default function App() {
           <UnsupportedBrowserNotice />
           {resetRoute ? (
             <PasswordReset key={hash} hash={hash} />
+          ) : liveRoomId && getToken() ? (
+            <Suspense fallback={<p className="li-status" role="status">Opening the interview room…</p>}>
+              <LiveInterviewRoom key={liveRoomId} interviewId={liveRoomId} />
+            </Suspense>
           ) : m ? (
             <PublicPassport id={m[1]} />
           ) : (

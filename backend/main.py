@@ -1027,6 +1027,11 @@ def _purge_evidence_once() -> None:
         ai_interview.purge_expired_shots()
     except Exception:
         log.exception("Could not purge expired AI interview data")
+    try:
+        import live_interview
+        live_interview.purge_expired()
+    except Exception:
+        log.exception("Could not purge expired live interview data")
 
 
 async def _purge_expired_exam_evidence():
@@ -1609,6 +1614,9 @@ USER_DATA_REGISTRY = (
     ("application_notes", "author_id", "application_notes_authored"),
     ("agent_runs", "user_id", "agent_runs"),
     ("agent_artifacts", "user_id", "agent_artifacts"),
+    # Built-in live interview rooms; transcripts/alerts are removed first by
+    # live_interview.purge_for_candidate (they hang off the room id).
+    ("live_interviews", "candidate_id", "live_interviews"),
 )
 # Rows that hang off one of the user's applications rather than the user:
 # (table, label). Deleted/exported via application_id IN (their applications).
@@ -1771,6 +1779,15 @@ def user_data_rows(uid) -> dict:
     return data
 
 
+def _purge_live_application(app_id) -> None:
+    """Built-in live interview rooms of one application (transcripts, alerts)."""
+    try:
+        import live_interview
+        live_interview.purge_for_application(app_id)
+    except Exception:
+        log.exception("Could not purge live interview data for an application")
+
+
 def purge_user_data(uid) -> list[str]:
     """Delete every row linked to ``uid`` and report which tables were touched."""
     tables = known_tables()
@@ -1803,6 +1820,7 @@ def purge_user_data(uid) -> list[str]:
                         for app_id in app_ids:
                             if _ai_interview:
                                 _ai_interview.purge_for_application(app_id)
+                            _purge_live_application(app_id)
                             for table, _label in APPLICATION_DATA_REGISTRY:
                                 if table in tables:
                                     run(f"DELETE FROM {table} WHERE application_id=?", (app_id,))
@@ -1826,9 +1844,16 @@ def purge_user_data(uid) -> list[str]:
         log.exception("Could not purge AI interview data for a deleted account")
     # Rows hanging off the candidate's own applications (stage history,
     # recruiter notes about them, phase-two invites) go before the applications.
+    try:
+        import live_interview
+        live_interview.purge_for_candidate(uid)
+        touched.append("live_interviews")
+    except Exception:
+        log.exception("Could not purge live interview data for a deleted account")
     for app_id in _application_ids(uid):
         if _ai_interview:
             _ai_interview.purge_for_application(app_id)
+        _purge_live_application(app_id)
         for table, _label in APPLICATION_DATA_REGISTRY:
             if table in tables:
                 run(f"DELETE FROM {table} WHERE application_id=?", (app_id,))
@@ -2155,6 +2180,12 @@ def export_data(u=Depends(current_user)):
     except Exception:
         log.warning("AI interview export unavailable", exc_info=True)
         d["ai_interviews"] = []
+    try:
+        import live_interview
+        d["live_interviews"] = live_interview.export_for_candidate(u["id"])
+    except Exception:
+        log.warning("Live interview export unavailable", exc_info=True)
+        d["live_interviews"] = []
     # Rubric keywords are grading-key material: strip them like attempt state.
     d["answer_evaluations"] = [strip_key_material(evaluation_view(r)) for r in allr(
         "SELECT * FROM answer_evaluations WHERE attempt_id IN "
@@ -6165,6 +6196,11 @@ app.include_router(agent_console_router)
 # questions; audio lives in object storage, never in the database.
 from ai_interview import router as ai_interview_router
 app.include_router(ai_interview_router)
+
+# ------------------------------------------------------------------ Built-in live interview room (additive)
+# WebRTC signaling over WebSocket, live transcript and advisory proctor alerts.
+from live_interview import router as live_interview_router
+app.include_router(live_interview_router)
 
 # ------------------------------------------------------------------ Notification center (all roles)
 import notification_center as _notification_center

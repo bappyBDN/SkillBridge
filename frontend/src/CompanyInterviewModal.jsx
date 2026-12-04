@@ -69,6 +69,8 @@ export default function CompanyInterviewModal({ application, onClose, onSaved })
   const [busy, setBusy] = useState(false);
   const [method, setMethod] = useState("ai");
   const [zoom, setZoom] = useState({ meeting_url: "", scheduled_at: "", note: "" });
+  const [liveSaved, setLiveSaved] = useState(null);
+  const [live, setLive] = useState({ scheduled_at: "", note: "", language: "en-US" });
   const [ai, setAi] = useState({
     deadline_days: 1,
     language: "en-US",
@@ -116,7 +118,14 @@ export default function CompanyInterviewModal({ application, onClose, onSaved })
         if (cancelled) return;
         setDetail(data);
         const summary = data.interview || {};
-        if (summary.zoom) {
+        if (summary.live) {
+          setLive({
+            scheduled_at: isoToLocalInput(summary.live.scheduled_at),
+            note: summary.live.note || "",
+            language: summary.live.language || "en-US",
+          });
+          setMethod("live");
+        } else if (summary.zoom) {
           setZoom({
             meeting_url: summary.zoom.meeting_url || "",
             scheduled_at: isoToLocalInput(summary.zoom.scheduled_at),
@@ -162,13 +171,20 @@ export default function CompanyInterviewModal({ application, onClose, onSaved })
     setError("");
     try {
       let body;
-      if (method === "zoom") {
+      if (method === "live") {
+        body = { method: "live", ...live, scheduled_at: localInputToIso(live.scheduled_at) };
+      } else if (method === "zoom") {
         // Stored with the time-zone offset so everyone sees the same instant.
         body = { method: "zoom", ...zoom, scheduled_at: localInputToIso(zoom.scheduled_at) };
       } else {
         body = { method: "ai", ...ai, custom_questions: toPayload(custom) };
       }
-      await api(`/company/applications/${appId}/interview`, { method: "POST", body });
+      const saved = await api(`/company/applications/${appId}/interview`, { method: "POST", body });
+      if (method === "live" && saved?.room_path) {
+        setLiveSaved(saved);
+        onSaved?.();
+        return;
+      }
       onSaved?.();
       onClose?.();
     } catch (e) {
@@ -243,7 +259,20 @@ export default function CompanyInterviewModal({ application, onClose, onSaved })
           </div>
         )}
 
-        {!loading && !activeInvite && (
+        {liveSaved && (
+          <div className="ci-live-saved" role="status">
+            <p>
+              <strong>Live interview scheduled</strong> for {formatMeetingTime(liveSaved.scheduled_at)}.
+              The candidate was notified and will find a Join button on their Applications page.
+            </p>
+            <div className="ci-modal-actions">
+              <button type="button" className="btn ghost" onClick={onClose}>Close</button>
+              <a className="btn" href={liveSaved.room_path} onClick={onClose}>Open interview room</a>
+            </div>
+          </div>
+        )}
+
+        {!loading && !activeInvite && !liveSaved && (
           <form onSubmit={submit} className="ci-form" noValidate={method === "ai"}>
             <fieldset className="ci-methods">
               <legend>Interview method</legend>
@@ -276,9 +305,59 @@ export default function CompanyInterviewModal({ application, onClose, onSaved })
                   <small>Add a meeting link and time. A human runs the interview.</small>
                 </span>
               </label>
+              <label className={method === "live" ? "selected" : ""}>
+                <input
+                  type="radio"
+                  name="method"
+                  value="live"
+                  checked={method === "live"}
+                  onChange={() => setMethod("live")}
+                />
+                <span>
+                  <strong>Built-in live video interview</strong>
+                  <small>
+                    A private 1-on-1 video room on TalentForge with screen sharing, a live
+                    transcript and advisory proctoring alerts. No external link needed.
+                  </small>
+                </span>
+              </label>
             </fieldset>
 
-            {method === "zoom" ? (
+            {method === "live" ? (
+              <div className="ci-grid">
+                <label>
+                  Scheduled at ({utcOffsetLabel()})
+                  <input
+                    type="datetime-local"
+                    required
+                    value={live.scheduled_at}
+                    onChange={(e) => setLive({ ...live, scheduled_at: e.target.value })}
+                  />
+                </label>
+                <label>
+                  Default transcript language
+                  <select value={live.language} onChange={(e) => setLive({ ...live, language: e.target.value })}>
+                    <option value="en-US">English</option>
+                    <option value="bn-BD">বাংলা (Bangla)</option>
+                  </select>
+                </label>
+                <label className="ci-span-2">
+                  Note for the candidate
+                  <textarea
+                    rows="2"
+                    value={live.note}
+                    onChange={(e) => setLive({ ...live, note: e.target.value })}
+                    placeholder="What to prepare, how long it takes…"
+                  />
+                </label>
+                <p className="cr-footnote ci-span-2">
+                  Only you (as the interviewer) and this candidate can open the room. Video is
+                  peer-to-peer and never recorded; the transcript and proctoring log are saved to
+                  this application. Proctoring alerts are advisory and never reject a candidate.
+                  Works best in a current Chrome or Edge on a computer.
+                </p>
+              </div>
+            ) : method === "zoom" ? (
               <div className="ci-grid">
                 <label className="ci-span-2">
                   Meeting URL
@@ -391,7 +470,7 @@ export default function CompanyInterviewModal({ application, onClose, onSaved })
                 Cancel
               </button>
               <button type="submit" className="btn" disabled={busy}>
-                {busy ? "Saving…" : method === "ai" ? "Create AI interview" : "Save meeting details"}
+                {busy ? "Saving…" : method === "ai" ? "Create AI interview" : method === "live" ? "Schedule live interview" : "Save meeting details"}
               </button>
             </div>
           </form>

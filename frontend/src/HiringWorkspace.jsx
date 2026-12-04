@@ -12,6 +12,7 @@ import { statusTone } from "./status.js";
 import { NotificationBell } from "./NotificationCenter.jsx";
 import CompanyInterviewModal from "./CompanyInterviewModal.jsx";
 import CompanyInterviewResult from "./CompanyInterviewResult.jsx";
+import LiveInterviewReport from "./LiveInterviewReport.jsx";
 import InterviewGuide from "./InterviewGuide.jsx";
 
 const AdminConsole = lazy(() => import("./AdminConsole.jsx"));
@@ -2483,7 +2484,9 @@ export default function HiringWorkspace({ role, onLogout }) {
                   )}
                   {detail.shortlisted && (
                     <span className="status-pill status-review">
-                      {detail.interview_method === "zoom"
+                      {detail.interview_method === "live"
+                        ? "Live interview"
+                        : detail.interview_method === "zoom"
                         ? U.manualZoom
                         : detail.interview_method === "ai"
                           ? U.aiInterview
@@ -2494,6 +2497,10 @@ export default function HiringWorkspace({ role, onLogout }) {
                 <CompanyInterviewResult
                   applicationId={detail.application_id}
                   interview={detail.interview}
+                />
+                <LiveInterviewReport
+                  applicationId={detail.application_id}
+                  live={detail.interview?.live || null}
                 />
               </div>
               {detail.candidate_data_available !== false && (
