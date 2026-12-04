@@ -1,0 +1,189 @@
+.tf-interview-guide {
+  display: grid;
+  gap: 14px;
+  padding: 18px;
+  border: 1px solid #dcebe6;
+  border-radius: 14px;
+  background: #fbfdfc;
+}
+.tf-interview-guide.is-copilot {
+  margin-bottom: 16px;
+}
+.cr-job-entry {
+  display: grid;
+  gap: 9px;
+}
+.tf-interview-guide-head,
+.tf-interview-guide-head > div,
+.tf-interview-question > header {
+  display: flex;
+}
+.tf-interview-guide-head {
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+.tf-interview-guide-kicker {
+  color: #157c59;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+.tf-interview-guide-head h3 {
+  margin: 3px 0;
+  color: #26443c;
+  font-size: 18px;
+}
+.tf-interview-guide-head p,
+.tf-interview-guide-fixed-context {
+  margin: 0;
+  color: #71817c;
+  font-size: 12px;
+}
+.tf-interview-guide-context {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.tf-interview-guide-context label,
+.tf-interview-guide-filter label,
+.tf-interview-guide-applicant {
+  display: grid;
+  gap: 5px;
+  color: #536c66;
+  font-size: 12px;
+  font-weight: 700;
+}
+.tf-interview-guide-context select,
+.tf-interview-guide-filter select,
+.tf-interview-guide-applicant select {
+  min-width: 0;
+  padding: 9px;
+  border: 1px solid #dce7e3;
+  border-radius: 8px;
+  background: #fff;
+  color: #334e47;
+  font: inherit;
+}
+.tf-interview-guide-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.tf-interview-guide-actions .cr-primary,
+.tf-interview-guide-actions .cr-outline-btn {
+  width: auto;
+  margin: 0;
+}
+.tf-interview-guide-filter {
+  display: flex;
+  justify-content: space-between;
+  align-items: end;
+  gap: 12px;
+  border-top: 1px solid #e8efec;
+  padding-top: 12px;
+}
+.tf-interview-guide-filter span {
+  color: #60736d;
+  font-size: 12px;
+}
+.tf-interview-guide-questions {
+  display: grid;
+  gap: 14px;
+}
+.tf-interview-guide-category h4 {
+  margin: 0 0 8px;
+  color: #31574c;
+  font-size: 14px;
+}
+.tf-interview-guide-category {
+  display: grid;
+  gap: 8px;
+}
+.tf-interview-question {
+  padding: 13px;
+  border: 1px solid #e4ece9;
+  border-radius: 10px;
+  background: #fff;
+}
+.tf-interview-question > header {
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.tf-interview-skill {
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: #eaf6f1;
+  color: #157c59;
+  font-size: 11px;
+  font-weight: 800;
+}
+.tf-interview-select {
+  border: 1px solid #cbd9d4;
+  border-radius: 7px;
+  padding: 5px 9px;
+  background: #fff;
+  color: #506963;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.tf-interview-select.selected {
+  border-color: #198660;
+  background: #eaf6f1;
+  color: #116b4b;
+}
+.tf-interview-question-text {
+  margin: 10px 0 7px;
+  color: #253e37;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.5;
+}
+.tf-interview-rationale {
+  margin: 0;
+  color: #647770;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.tf-interview-question h5 {
+  margin: 10px 0 4px;
+  color: #38564d;
+  font-size: 12px;
+}
+.tf-interview-question ul {
+  margin: 0 0 7px;
+  padding-left: 18px;
+  color: #536c66;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.tf-interview-question .cr-text-btn {
+  margin: 0;
+}
+.tf-interview-guide-error,
+.tf-interview-guide-status {
+  margin: 0;
+  padding: 9px 11px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+.tf-interview-guide-error {
+  background: #fff0ed;
+  color: #a83e35;
+}
+.tf-interview-guide-status {
+  background: #eaf6f1;
+  color: #226b53;
+}
+@media (max-width: 600px) {
+  .tf-interview-guide-context {
+    grid-template-columns: 1fr;
+  }
+  .tf-interview-guide-filter {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}

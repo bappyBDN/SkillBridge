@@ -923,6 +923,198 @@ def company_jobs(user=Depends(current_user), limit: int = 500, offset: int = 0):
     total=one("SELECT COUNT(*) AS n FROM jobs WHERE company_id=?",(company["id"],))["n"]
     return {"items":items,"limit":limit,"offset":offset,"total":total}
 
+class InterviewGuideQuestion(BaseModel):
+    question: str = Field(min_length=10, max_length=1000)
+    targetSkill: str = Field(min_length=1, max_length=100)
+    category: Literal["Skill Verification", "Evidence Gap", "Situational"]
+    rationale: str = Field(min_length=1, max_length=500)
+    whatToLookFor: List[str] = Field(min_length=2, max_length=3)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class InterviewGuideInput(BaseModel):
+    job_id: str = Field(min_length=1, max_length=100)
+    application_id: Optional[str] = Field(default=None, max_length=100)
+    regenerate_question: Optional[InterviewGuideQuestion] = None
+
+
+@router.post("/api/company/interview-guide")
+def company_interview_guide(body: InterviewGuideInput, user=Depends(current_user)):
+    company = company_for_access(user)
+    require_company_permission(user, company, "owner", "recruiter", "hiring_manager")
+    job = company_job(company["id"], body.job_id)
+
+    details_row = one("SELECT details_json FROM job_details WHERE job_id=?", (job["id"],))
+    details = {}
+    if details_row and details_row["details_json"]:
+        try:
+            details = json.loads(details_row["details_json"])
+        except (TypeError, ValueError):
+            details = {}
+    required_skills = details.get("required_skills") if isinstance(details, dict) else None
+    if not isinstance(required_skills, list) or not required_skills:
+        try:
+            required_skills = json.loads(job.get("skills") or "[]")
+        except (TypeError, ValueError):
+            required_skills = []
+    skills, seen = [], set()
+    for value in required_skills if isinstance(required_skills, list) else []:
+        skill = str(value).strip()
+        if skill and skill.casefold() not in seen:
+            skills.append(skill)
+            seen.add(skill.casefold())
+    if not skills:
+        raise HTTPException(422, "Add required skills to this job before generating an interview guide")
+    if len(skills) > 20:
+        raise HTTPException(422, "Interview guides support up to 20 required skills per job")
+
+    candidate_context = None
+    assessment_status = "job_only"
+    if body.application_id:
+        require_company_permission(user, company, "owner", "recruiter", "hiring_manager")
+        if not company.get("verified"):
+            raise HTTPException(403, "Company verification is required before accessing applicant records")
+        application = one(
+            """SELECT a.id,a.candidate_id,a.status,a.results_shared
+               FROM applications a JOIN jobs j ON j.id=a.job_id
+               WHERE a.id=? AND a.job_id=? AND j.company_id=?""",
+            (body.application_id, job["id"], company["id"]),
+        )
+        if not application:
+            raise HTTPException(404, "Application not found for this job")
+        if candidate_data_blocked(application["status"]):
+            raise HTTPException(409, "Candidate evidence is unavailable for this application")
+        if not application["results_shared"]:
+            assessment_status = "not_shared"
+            candidate_context = {"assessmentStatus": assessment_status, "candidateSkillScores": {}}
+        else:
+            summary = company_assessment_summary(application["candidate_id"])
+            assessment_status = (
+                "shared" if summary and summary.get("result_status") == "published"
+                else "shared_pending_review"
+            )
+            topics = (summary or {}).get("topics") or {}
+            import graphrag as G
+
+            scores = {}
+            for skill in skills:
+                skill_scores = [
+                    topics[skill_id]["score"]
+                    for skill_id in G.canonical_skill_ids(skill)
+                    if isinstance(topics.get(skill_id), dict)
+                    and isinstance(topics[skill_id].get("score"), (int, float))
+                ]
+                if skill_scores:
+                    scores[skill] = max(skill_scores)
+            candidate_context = {
+                "assessmentStatus": assessment_status,
+                "candidateSkillScores": scores,
+            }
+
+    user_context = {
+        "jobTitle": job["title"],
+        "jobDescription": job["description"],
+        "seniorityLevel": details.get("experience_level") or "",
+        "requiredSkills": skills,
+        "candidateEvidence": candidate_context,
+    }
+    if body.regenerate_question:
+        user_context["regenerateQuestion"] = body.regenerate_question.model_dump()
+
+    system = (
+        "Create evidence-focused interview questions for a human recruiter. "
+        "Return only JSON with exactly one top-level key, questions, containing an array of objects "
+        "with question, targetSkill, category, rationale, and whatToLookFor. "
+        "category must be exactly Skill Verification, Evidence Gap, or Situational. "
+        "targetSkill must exactly match one item from requiredSkills. "
+        "For each required skill, generate a practical open-ended question. If assessmentStatus is "
+        "not_shared, make its question foundational and classify it as Evidence Gap. If a shared "
+        "score is below 75, use Evidence Gap; otherwise use Skill Verification. Include two "
+        "role-specific Situational questions, each tied to a required skill. "
+        "For scores of 75 or higher, ask a follow-up that checks depth and transfer. "
+        "whatToLookFor must contain 2 or 3 concrete observable signals that contrast stronger "
+        "evidence with weaker or unsupported answers, not ratings or pass/fail judgments. "
+        "Avoid trivia, generic brainteasers, invented candidate facts, and opaque scores. "
+        "When regenerating, return exactly one replacement question that preserves the supplied "
+        "question's targetSkill and category. Return no markdown."
+    )
+    import agent_llm
+    try:
+        generated = agent_llm.complete_json(
+            system,
+            user_context,
+            max_tokens=2600,
+            timeout_seconds=30,
+            complexity="complex",
+        ).get("data")
+    except agent_llm.AgentLLMUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+    raw_questions = generated.get("questions") if isinstance(generated, dict) else None
+    if not isinstance(raw_questions, list) or not raw_questions:
+        raise HTTPException(502, "The AI provider returned an invalid interview guide")
+    if body.regenerate_question and len(raw_questions) != 1:
+        raise HTTPException(502, "The AI provider returned an invalid replacement question")
+    if not body.regenerate_question and len(raw_questions) != len(skills) + 2:
+        raise HTTPException(502, "The AI provider returned an invalid number of interview questions")
+
+    questions = []
+    for raw in raw_questions:
+        try:
+            question = InterviewGuideQuestion.model_validate(raw)
+        except ValidationError as exc:
+            raise HTTPException(502, "The AI provider returned an invalid interview question") from exc
+        if question.targetSkill not in skills:
+            raise HTTPException(502, "The AI provider returned a question for an unrequired skill")
+        if (
+            not question.question.strip()
+            or not question.rationale.strip()
+            or any(not signal.strip() for signal in question.whatToLookFor)
+        ):
+            raise HTTPException(502, "The AI provider returned an incomplete interview question")
+        if body.regenerate_question and (
+            question.targetSkill != body.regenerate_question.targetSkill
+            or question.category != body.regenerate_question.category
+        ):
+            raise HTTPException(502, "The replacement question changed its skill or category")
+        if not body.regenerate_question and question.category != "Situational":
+            score = (candidate_context or {}).get("candidateSkillScores", {}).get(question.targetSkill)
+            expected_category = (
+                "Evidence Gap"
+                if assessment_status == "not_shared" or (score is not None and score < 75)
+                else "Skill Verification"
+            )
+            if question.category != expected_category:
+                raise HTTPException(502, "The AI provider returned a question in the wrong evidence category")
+
+        if question.category == "Situational":
+            rationale = f"This scenario reflects responsibilities described for the {job['title']} role."
+        elif assessment_status == "not_shared":
+            rationale = f"Assessment results have not been shared; this foundational prompt gathers live evidence for {question.targetSkill}."
+        elif candidate_context and question.targetSkill in candidate_context.get("candidateSkillScores", {}):
+            score = candidate_context["candidateSkillScores"][question.targetSkill]
+            rationale = f"The shared assessment recorded {score:g}% for {question.targetSkill}; use this prompt to validate that evidence."
+        else:
+            rationale = f"{question.targetSkill} is a required skill for this role; use the answer to gather direct evidence."
+        questions.append({
+            **question.model_dump(),
+            "rationale": rationale,
+        })
+
+    if not body.regenerate_question:
+        situational = [question for question in questions if question["category"] == "Situational"]
+        skill_questions = [question for question in questions if question["category"] != "Situational"]
+        covered_skills = {question["targetSkill"] for question in skill_questions}
+        if len(situational) != 2 or len(skill_questions) != len(skills) or covered_skills != set(skills):
+            raise HTTPException(502, "The AI provider did not cover every required skill and two role scenarios")
+
+    return {
+        "job_title": job["title"],
+        "assessment_status": assessment_status,
+        "questions": questions,
+    }
+
 @router.post("/api/jobs/{job_id}/apply")
 def apply_to_job(job_id:str,user=Depends(current_user)):
     require_role(user,"candidate")
@@ -1008,20 +1200,108 @@ def company_applications(user=Depends(current_user), limit: int = 500, offset: i
     if not company["verified"]:
         raise HTTPException(403, "Company verification is required before accessing applicant records")
     limit, offset = _page(limit, offset, 500, 1000)
-    rows=allr("SELECT a.id AS application_id,a.status,a.results_shared,a.created,a.shortlisted,a.interview_method,j.id AS job_id,j.title AS job_title,u.id AS candidate_id,u.name AS candidate_name FROM applications a JOIN jobs j ON j.id=a.job_id JOIN users u ON u.id=a.candidate_id WHERE j.company_id=? ORDER BY a.created DESC, a.id LIMIT ? OFFSET ?",(company["id"],limit,offset))
+    rows=allr("""SELECT a.id AS application_id,a.status,a.results_shared,a.created,a.shortlisted,a.interview_method,
+                 j.id AS job_id,j.title AS job_title,j.skills AS job_skills,d.details_json AS job_details,
+                 u.id AS candidate_id,u.name AS candidate_name
+                 FROM applications a JOIN jobs j ON j.id=a.job_id JOIN users u ON u.id=a.candidate_id
+                 LEFT JOIN job_details d ON d.job_id=j.id
+                 WHERE j.company_id=? ORDER BY a.created DESC, a.id LIMIT ? OFFSET ?""",
+              (company["id"],limit,offset))
     # NFR-07: the latest finished attempt of every sharing candidate in one
     # query instead of one per application.
     sharing=sorted({row["candidate_id"] for row in rows
                     if row["results_shared"] and not candidate_data_blocked(row["status"])})
     latest=_latest_done_attempts(sharing)
+    visible_candidate_ids=sorted({row["candidate_id"] for row in rows
+                                  if not candidate_data_blocked(row["status"])})
+    candidate_profiles={}
+    resume_profiles={}
+    for start in range(0,len(visible_candidate_ids),500):
+        chunk=visible_candidate_ids[start:start+500]
+        placeholders=",".join("?" for _ in chunk)
+        candidate_profiles.update({
+            row["user_id"]:dict(row) for row in allr(
+                f"SELECT user_id,headline,summary,skills,experience,projects FROM candidate_profiles WHERE user_id IN ({placeholders})",
+                tuple(chunk),
+            )
+        })
+        resume_profiles.update({
+            row["user_id"]:row["redacted"] or "" for row in allr(
+                f"SELECT user_id,redacted FROM profiles WHERE user_id IN ({placeholders})",
+                tuple(chunk),
+            )
+        })
+    import graphrag as G
+
+    def profile_values(value):
+        if isinstance(value, dict):
+            return [text for part in value.values() for text in profile_values(part)]
+        if isinstance(value, list):
+            return [text for part in value for text in profile_values(part)]
+        if isinstance(value, str):
+            return [value]
+        return []
+
+    def decoded_profile_value(value):
+        try:
+            return json.loads(value or "[]")
+        except (TypeError, ValueError):
+            return []
+
     items=[]
     for row in rows:
         item=dict(row); item["results_shared"]=bool(item["results_shared"]); item["latest_assessment"]=None
         item["shortlisted"]=bool(item["shortlisted"]); item["interview_method"]=row["interview_method"] or "none"
         # SEC-11: a withdrawn/closed application exposes no candidate data.
         item["candidate_data_available"]=not candidate_data_blocked(item["status"])
+        details=decoded_profile_value(row["job_details"] or "{}")
+        required=details.get("required_skills") if isinstance(details,dict) else None
+        if not isinstance(required,list):
+            fallback_skills=decoded_profile_value(row["job_skills"])
+            required=fallback_skills if isinstance(fallback_skills,list) else []
+        required_values=required
+        required=[]
+        seen_required=set()
+        for value in required_values:
+            skill=str(value).strip()
+            key=skill.casefold()
+            if skill and key not in seen_required:
+                required.append(skill)
+                seen_required.add(key)
+        item["required_skills"]=required
+        item["verified_skill_scores"]={}
+        item["profile_skill_matches"]=[]
         if item["results_shared"] and item["candidate_data_available"]:
             item["latest_assessment"]=company_assessment_summary(item["candidate_id"], attempt=latest.get(item["candidate_id"]))
+        if item["candidate_data_available"]:
+            profile=candidate_profiles.get(item["candidate_id"],{})
+            skill_values=decoded_profile_value(profile.get("skills"))
+            profile_entries=profile_skill_entries({"skills":skill_values})
+            profile_taxonomy_ids={skill_id for entry in profile_entries
+                                  for skill_id in entry.get("taxonomy_ids",[])}
+            profile_text=" ".join([
+                str(profile.get("headline") or ""),
+                str(profile.get("summary") or ""),
+                *profile_values(decoded_profile_value(profile.get("experience"))),
+                *profile_values(decoded_profile_value(profile.get("projects"))),
+                *[entry["name"] for entry in profile_entries],
+                resume_profiles.get(item["candidate_id"],""),
+            ]).casefold()
+            topics=(item["latest_assessment"] or {}).get("topics") or {}
+            for skill in required:
+                skill_ids=G.canonical_skill_ids(skill)
+                verified_scores=[]
+                for skill_id in skill_ids:
+                    topic=topics.get(skill_id)
+                    if isinstance(topic,dict) and isinstance(topic.get("score"),(int,float)):
+                        verified_scores.append(float(topic["score"]))
+                item["verified_skill_scores"][skill]=max(verified_scores) if verified_scores else None
+                has_profile_evidence=bool(profile_taxonomy_ids.intersection(skill_ids))
+                if not has_profile_evidence:
+                    pattern=r"(?<![a-z0-9])"+re.escape(skill.casefold())+r"(?![a-z0-9])"
+                    has_profile_evidence=bool(re.search(pattern,profile_text))
+                if has_profile_evidence:
+                    item["profile_skill_matches"].append(skill)
         items.append(item)
     total=one("SELECT COUNT(*) AS n FROM applications a JOIN jobs j ON j.id=a.job_id WHERE j.company_id=?",(company["id"],))["n"]
     return {"items":items,"limit":limit,"offset":offset,"total":total}

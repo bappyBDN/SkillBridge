@@ -1,4 +1,5 @@
 """Hiring pipeline, phase-two invitations, recruiter score privacy and notifications."""
+import json
 import time
 import uuid
 
@@ -31,6 +32,212 @@ def test_company_applications_hide_unpublished_scores_and_never_send_trust():
     assert summary["overall"] is None and summary["level"] is None
     assert summary["result_status"] == "awaiting_reviews"
     assert "trust" not in summary and summary["topics"] == {}
+
+
+def test_company_applications_include_verified_and_profile_skill_matches(monkeypatch):
+    import enterprise
+
+    owner, _cid, _recruiter, _viewer, candidate, jid, aid = _setup()
+    required_skills = ["SQL", "React"]
+    main.run(
+        "INSERT INTO job_details(job_id,details_json,revision,updated) VALUES (?,?,?,?)",
+        (jid, json.dumps({"required_skills": required_skills}), 1, time.time()),
+    )
+    main.run(
+        "INSERT INTO candidate_profiles(user_id,summary,skills,updated) VALUES (?,?,?,?)",
+        (candidate, "Experienced in React applications", '[{"name":"SQL"}]', time.time()),
+    )
+    main.run(
+        "INSERT INTO profiles(user_id,redacted) VALUES (?,?)",
+        (candidate, "Resume experience includes React development."),
+    )
+    monkeypatch.setattr(
+        enterprise,
+        "company_assessment_summary",
+        lambda candidate_id, attempt=None: {
+            "overall": 72,
+            "topics": {"sql": {"score": 84}},
+            "result_status": "published",
+        },
+    )
+
+    response = client.get("/api/company/applications", headers=headers(owner))
+    assert response.status_code == 200, response.text
+    item = next(row for row in response.json()["items"] if row["application_id"] == aid)
+    assert item["required_skills"] == required_skills
+    assert item["verified_skill_scores"] == {"SQL": 84.0, "React": None}
+    assert item["profile_skill_matches"] == required_skills
+    assert "Resume experience" not in str(item["profile_skill_matches"])
+
+
+def test_interview_guide_uses_shared_published_skill_scores_and_grounded_rationale(monkeypatch):
+    import enterprise
+
+    owner, cid, _recruiter, _viewer, candidate, jid, aid = _setup(shared=True)
+    main.run(
+        "INSERT INTO job_details(job_id,details_json,revision,updated) VALUES (?,?,?,?)",
+        (jid, json.dumps({"required_skills": ["SQL"], "experience_level": "Junior"}), 1, time.time()),
+    )
+    monkeypatch.setattr(
+        enterprise,
+        "company_assessment_summary",
+        lambda candidate_id: {
+            "overall": 60,
+            "topics": {"sql": {"score": 42}},
+            "result_status": "published",
+        },
+    )
+    captured = {}
+
+    def generate(system, payload, **kwargs):
+        captured.update(payload)
+        return {
+            "data": {
+                "questions": [
+                    {
+                        "question": "How would you validate a report query with unexpected totals?",
+                        "targetSkill": "SQL",
+                        "category": "Evidence Gap",
+                        "rationale": "untrusted model rationale",
+                        "whatToLookFor": ["Checks joins and filters", "Uses a reproducible query"],
+                    },
+                    {
+                        "question": "How would you resolve conflicting dashboard figures?",
+                        "targetSkill": "SQL",
+                        "category": "Situational",
+                        "rationale": "untrusted model rationale",
+                        "whatToLookFor": ["Verifies source data", "Explains findings clearly"],
+                    },
+                    {
+                        "question": "How would you prioritize a request for a time-sensitive data report?",
+                        "targetSkill": "SQL",
+                        "category": "Situational",
+                        "rationale": "untrusted model rationale",
+                        "whatToLookFor": ["Clarifies decision needs", "Communicates trade-offs"],
+                    },
+                ]
+            }
+        }
+
+    monkeypatch.setattr("agent_llm.complete_json", generate)
+    response = client.post(
+        "/api/company/interview-guide",
+        headers=headers(owner),
+        json={"job_id": jid, "application_id": aid},
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["assessment_status"] == "shared"
+    assert result["questions"][0]["rationale"] == (
+        "The shared assessment recorded 42% for SQL; use this prompt to validate that evidence."
+    )
+    assert "candidateSkillScores" in captured["candidateEvidence"]
+    assert captured["candidateEvidence"]["candidateSkillScores"] == {"SQL": 42.0}
+    assert str(candidate) not in json.dumps(captured)
+    assert "untrusted model rationale" not in json.dumps(result)
+
+
+def test_interview_guide_unshared_candidate_gets_foundational_context_only(monkeypatch):
+    import enterprise
+
+    owner, _cid, _recruiter, _viewer, candidate, jid, aid = _setup(shared=False)
+    captured = {}
+
+    def generate(_system, payload, **_kwargs):
+        captured.update(payload)
+        return {
+            "data": {
+                "questions": [
+                    {
+                        "question": "Talk through how you would check a query result for accuracy.",
+                        "targetSkill": "SQL",
+                        "category": "Evidence Gap",
+                        "rationale": "model rationale",
+                        "whatToLookFor": ["Tests a small example", "Checks assumptions"],
+                    },
+                    {
+                        "question": "How would you respond if a dashboard's SQL totals changed unexpectedly?",
+                        "targetSkill": "SQL",
+                        "category": "Situational",
+                        "rationale": "model rationale",
+                        "whatToLookFor": ["Checks source data", "Explains the impact"],
+                    },
+                    {
+                        "question": "How would you handle an urgent SQL report request with unclear requirements?",
+                        "targetSkill": "SQL",
+                        "category": "Situational",
+                        "rationale": "model rationale",
+                        "whatToLookFor": ["Clarifies the request", "Communicates limitations"],
+                    }
+                ]
+            }
+        }
+
+    summary_calls = []
+    def summary_forbidden(*_args, **_kwargs):
+        summary_calls.append(True)
+        return None
+
+    monkeypatch.setattr("agent_llm.complete_json", generate)
+    monkeypatch.setattr(
+        enterprise,
+        "company_assessment_summary",
+        summary_forbidden,
+    )
+    response = client.post(
+        "/api/company/interview-guide",
+        headers=headers(owner),
+        json={"job_id": jid, "application_id": aid},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["assessment_status"] == "not_shared"
+    assert response.json()["questions"][0]["rationale"].startswith("Assessment results have not been shared")
+    assert captured["candidateEvidence"] == {
+        "assessmentStatus": "not_shared",
+        "candidateSkillScores": {},
+    }
+    assert str(candidate) not in json.dumps(captured)
+    assert not summary_calls
+
+
+def test_interview_guide_rejects_unrequired_model_skill(monkeypatch):
+    owner, _cid, _recruiter, _viewer, _candidate, jid, _aid = _setup()
+    monkeypatch.setattr(
+        "agent_llm.complete_json",
+        lambda *_args, **_kwargs: {
+            "data": {
+                "questions": [
+                    {
+                        "question": "How do you build interfaces with React components?",
+                        "targetSkill": "React",
+                        "category": "Skill Verification",
+                        "rationale": "model rationale",
+                        "whatToLookFor": ["Uses reusable components", "Explains state choices"],
+                    }
+                ]
+            }
+        },
+    )
+    response = client.post(
+        "/api/company/interview-guide",
+        headers=headers(owner),
+        json={"job_id": jid},
+    )
+    assert response.status_code == 502
+
+
+def test_interview_guide_requires_company_verification_for_applicant_context():
+    owner = user("company")
+    cid = company(owner, verified=False)
+    jid = job(cid)
+    candidate = user()
+    aid = application(jid, candidate, shared=True)
+    response = client.post(
+        "/api/company/interview-guide",
+        headers=headers(owner),
+        json={"job_id": jid, "application_id": aid},
+    )
+    assert response.status_code == 403
 
 
 def test_new_application_notifies_company_pipeline_roles_only():

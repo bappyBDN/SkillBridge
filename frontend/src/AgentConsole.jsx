@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
 import { useErrorText } from "./i18n.js";
 import { BRAND } from "./brand.jsx";
+import InterviewGuide from "./InterviewGuide.jsx";
 import "./agent-console.css";
 
 /**
@@ -377,6 +378,10 @@ export default function AgentConsole() {
 
       {loading && <p className="copilot-note">Loading your copilot…</p>}
       {statusError && <p className="copilot-error">{statusError}</p>}
+
+      {status?.role === "company" && status.intents?.some((id) => ["job_skills", "shortlist"].includes(id)) && (
+        <InterviewGuide copilot />
+      )}
 
       <div className="copilot-layout">
         <section className="copilot-chat">

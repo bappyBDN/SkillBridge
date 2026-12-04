@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
+import { skillMatchSummary, sortApplicants } from "./applicantRanking.js";
 import { useErrorText, useFormat, useSetLang, useLangValue } from "./i18n.js";
 import { BRAND, BrandMark } from "./brand.jsx";
 import { showDialog } from "./browserSupport.js";
@@ -11,6 +12,7 @@ import { statusTone } from "./status.js";
 import { NotificationBell } from "./NotificationCenter.jsx";
 import CompanyInterviewModal from "./CompanyInterviewModal.jsx";
 import CompanyInterviewResult from "./CompanyInterviewResult.jsx";
+import InterviewGuide from "./InterviewGuide.jsx";
 
 const AdminConsole = lazy(() => import("./AdminConsole.jsx"));
 const AgentConsole = lazy(() => import("./AgentConsole.jsx"));
@@ -40,6 +42,7 @@ export default function HiringWorkspace({ role, onLogout }) {
   const [phaseTwo, setPhaseTwo] = useState([]);
   const [selected, setSelected] = useState(null);
   const [detail, setDetail] = useState(null);
+  const [interviewGuideJobId, setInterviewGuideJobId] = useState("");
   const [interviewTarget, setInterviewTarget] = useState(null);
   const applicationDialog = useRef(null);
   useEffect(() => { if (detail) showDialog(applicationDialog.current); }, [detail]);
@@ -84,14 +87,19 @@ export default function HiringWorkspace({ role, onLogout }) {
     salary_max: "",
     salary_currency: "BDT",
     deadline: "",
-    required_skills: "",
+    required_skills: [],
     preferred_skills: "",
     eligibility: "",
     hard_requirements: "",
   });
   const [jobEditId, setJobEditId] = useState(null);
+  const [jobSkillManualValue, setJobSkillManualValue] = useState("");
+  const [jobErrors, setJobErrors] = useState({});
   const [search, setSearch] = useState("");
   const [filterJob, setFilterJob] = useState("all");
+  const [sortApplicantsBy, setSortApplicantsBy] = useState("overall");
+  const [includeUnassessed, setIncludeUnassessed] = useState(true);
+  const [uncheckedRequiredSkills, setUncheckedRequiredSkills] = useState([]);
   const [note, setNote] = useState("");
   const [stageReason, setStageReason] = useState("");
   const [teamForm, setTeamForm] = useState({ email: "", role: "recruiter" });
@@ -300,9 +308,21 @@ export default function HiringWorkspace({ role, onLogout }) {
       }
     });
   };
-  const setJob = (key, value) => setJobForm((v) => ({ ...v, [key]: value }));
+  const setJob = (key, value) => {
+    setJobForm((v) => ({ ...v, [key]: value }));
+    setJobErrors((v) => ({ ...v, [key]: "" }));
+  };
+  const addManualJobSkill = () => {
+    const skill = jobSkillManualValue.trim();
+    if (!skill) return;
+    if (!jobForm.required_skills.some((item) => item.toLocaleLowerCase() === skill.toLocaleLowerCase())) {
+      setJob("required_skills", [...jobForm.required_skills, skill]);
+    }
+    setJobSkillManualValue("");
+  };
   const editJob = (j) => {
     const d = j.details || {};
+    setJobSkillManualValue("");
     setJobForm({
       title: j.title,
       description: j.description,
@@ -314,7 +334,7 @@ export default function HiringWorkspace({ role, onLogout }) {
       salary_max: d.salary_max ?? "",
       salary_currency: d.salary_currency || "BDT",
       deadline: d.deadline || "",
-      required_skills: (d.required_skills || j.skills || []).join(", "),
+      required_skills: d.required_skills || j.skills || [],
       preferred_skills: (d.preferred_skills || []).join(", "),
       eligibility: d.eligibility || "",
       hard_requirements: (d.hard_requirements || []).join("\n"),
@@ -325,6 +345,20 @@ export default function HiringWorkspace({ role, onLogout }) {
   const submitJob = (e) => {
     e.preventDefault();
     if (pendingRef.current.job) return;
+    const errors = {};
+    if (jobForm.title.trim().length < 3) errors.title = "Enter a job title (at least 3 characters).";
+    if (!jobForm.location.trim()) errors.location = "Enter a job location.";
+    if (!jobForm.employment_type.trim()) errors.employment_type = "Select an employment type.";
+    if (!jobForm.work_mode.trim()) errors.work_mode = "Select a work arrangement.";
+    if (!jobForm.experience_level.trim()) errors.experience_level = "Select an experience level.";
+    if (jobForm.description.trim().length < 20) errors.description = "Enter a job description (at least 20 characters).";
+    if (!jobForm.required_skills.length) errors.required_skills = "Add at least one required skill.";
+    setJobErrors(errors);
+    if (Object.keys(errors).length) {
+      const firstInvalid = Object.keys(errors)[0];
+      document.getElementById(firstInvalid === "required_skills" ? "cr-required-skills" : `cr-job-${firstInvalid}`)?.focus();
+      return;
+    }
     const min = jobForm.salary_min === "" ? null : Number(jobForm.salary_min);
     const max = jobForm.salary_max === "" ? null : Number(jobForm.salary_max);
     if (min != null && max != null && min > max) {
@@ -337,10 +371,7 @@ export default function HiringWorkspace({ role, onLogout }) {
       ...jobForm,
       salary_min: jobForm.salary_min === "" ? null : Number(jobForm.salary_min),
       salary_max: jobForm.salary_max === "" ? null : Number(jobForm.salary_max),
-      required_skills: jobForm.required_skills
-        .split(",")
-        .map((x) => x.trim())
-        .filter(Boolean),
+      required_skills: jobForm.required_skills,
       preferred_skills: jobForm.preferred_skills
         .split(",")
         .map((x) => x.trim())
@@ -370,7 +401,7 @@ export default function HiringWorkspace({ role, onLogout }) {
         salary_max: "",
         salary_currency: "BDT",
         deadline: "",
-        required_skills: "",
+        required_skills: [],
         preferred_skills: "",
         eligibility: "",
         hard_requirements: "",
@@ -600,12 +631,33 @@ export default function HiringWorkspace({ role, onLogout }) {
     rejected: ["closed"],
     withdrawn: ["closed"],
   };
-  const filteredApps = applications.filter(
+  const matchingApps = applications.filter(
     (a) =>
       (filterJob === "all" || a.job_id === filterJob) &&
       ((a.candidate_name || "").toLowerCase().includes(search.toLowerCase()) ||
         (a.job_title || "").toLowerCase().includes(search.toLowerCase())),
   );
+  const selectedJob = jobs.find((job) => job.id === filterJob);
+  const requiredSkillValues = selectedJob
+    ? (Array.isArray(selectedJob.details?.required_skills)
+      ? selectedJob.details.required_skills
+      : selectedJob.skills || [])
+    : [];
+  const requiredSkills = [...new Map(
+    requiredSkillValues
+      .map((skill) => String(skill).trim())
+      .filter(Boolean)
+      .map((skill) => [skill.toLocaleLowerCase(), skill]),
+  ).values()];
+  const checkedRequiredSkills = requiredSkills.filter(
+    (skill) => !uncheckedRequiredSkills.includes(skill),
+  );
+  const filteredApps = sortApplicants(matchingApps, {
+    sortBy: sortApplicantsBy,
+    selectedSkills: checkedRequiredSkills,
+    includeUnassessed,
+    stageOrder: stages.map(([stage]) => stage),
+  });
   const pipelineCounts = analytics?.stages
     ? Object.fromEntries(analytics.stages.map((stage) => [stage.status, stage.n]))
     : workspace?.applications || {};
@@ -1027,6 +1079,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                         setPage("settings");
                         return;
                       }
+                      setJobSkillManualValue("");
                       setJobEditId("new");
                     }}
                     disabled={!canCreateJob}
@@ -1048,7 +1101,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                 </div>
               )}
               {jobEditId !== null && (
-                <form className="cr-panel cr-form-panel" onSubmit={submitJob}>
+                <form className="cr-panel cr-form-panel" onSubmit={submitJob} noValidate>
                   <div className="cr-panel-head">
                     <div>
                       <h2>
@@ -1064,32 +1117,45 @@ export default function HiringWorkspace({ role, onLogout }) {
                     <button
                       type="button"
                       className="cr-text-btn"
-                      onClick={() => setJobEditId(null)}
+                      onClick={() => {
+                        setJobEditId(null);
+                      }}
                     >
                       Cancel
                     </button>
                   </div>
                   <div className="cr-form-grid">
                     <label className="cr-span-2">
-                      Job title
+                      Job title <span className="cr-required-indicator" aria-hidden="true">*</span>
                       <input
+                        id="cr-job-title"
                         required
                         minLength={3}
                         value={jobForm.title}
                         onChange={(e) => setJob("title", e.target.value)}
                         placeholder="e.g. Senior Product Designer"
+                        aria-invalid={jobErrors.title ? true : undefined}
+                        aria-describedby={jobErrors.title ? "cr-job-title-error" : undefined}
                       />
+                      {jobErrors.title && <span id="cr-job-title-error" className="cr-field-error" role="alert">{jobErrors.title}</span>}
                     </label>
                     <label>
-                      Location
+                      Location <span className="cr-required-indicator" aria-hidden="true">*</span>
                       <input
+                        id="cr-job-location"
+                        required
                         value={jobForm.location}
                         onChange={(e) => setJob("location", e.target.value)}
+                        aria-invalid={jobErrors.location ? true : undefined}
+                        aria-describedby={jobErrors.location ? "cr-job-location-error" : undefined}
                       />
+                      {jobErrors.location && <span id="cr-job-location-error" className="cr-field-error" role="alert">{jobErrors.location}</span>}
                     </label>
                     <label>
-                      Employment type
+                      Employment type <span className="cr-required-indicator" aria-hidden="true">*</span>
                       <select
+                        id="cr-job-employment_type"
+                        required
                         value={jobForm.employment_type}
                         onChange={(e) =>
                           setJob("employment_type", e.target.value)
@@ -1102,24 +1168,30 @@ export default function HiringWorkspace({ role, onLogout }) {
                           "Internship",
                           "Temporary",
                         ].map((x) => (
-                          <option key={x}>{x}</option>
+                          <option key={x} value={x}>{x}</option>
                         ))}
                       </select>
+                      {jobErrors.employment_type && <span id="cr-job-employment_type-error" className="cr-field-error" role="alert">{jobErrors.employment_type}</span>}
                     </label>
                     <label>
-                      Work arrangement
+                      Work arrangement <span className="cr-required-indicator" aria-hidden="true">*</span>
                       <select
+                        id="cr-job-work_mode"
+                        required
                         value={jobForm.work_mode}
                         onChange={(e) => setJob("work_mode", e.target.value)}
                       >
                         {["Remote", "Hybrid", "On-site"].map((x) => (
-                          <option key={x}>{x}</option>
+                          <option key={x} value={x}>{x}</option>
                         ))}
                       </select>
+                      {jobErrors.work_mode && <span id="cr-job-work_mode-error" className="cr-field-error" role="alert">{jobErrors.work_mode}</span>}
                     </label>
                     <label>
-                      Experience level
+                      Experience level <span className="cr-required-indicator" aria-hidden="true">*</span>
                       <select
+                        id="cr-job-experience_level"
+                        required
                         value={jobForm.experience_level}
                         onChange={(e) =>
                           setJob("experience_level", e.target.value)
@@ -1133,9 +1205,10 @@ export default function HiringWorkspace({ role, onLogout }) {
                           "Senior",
                           "Lead",
                         ].map((x) => (
-                          <option key={x}>{x}</option>
+                          <option key={x} value={x}>{x}</option>
                         ))}
                       </select>
+                      {jobErrors.experience_level && <span id="cr-job-experience_level-error" className="cr-field-error" role="alert">{jobErrors.experience_level}</span>}
                     </label>
                     <label>
                       {U.salaryMin}
@@ -1187,26 +1260,54 @@ export default function HiringWorkspace({ role, onLogout }) {
                       />
                     </label>
                     <label className="cr-span-2">
-                      {U.jobDescription}
+                      {U.jobDescription} <span className="cr-required-indicator" aria-hidden="true">*</span>
                       <textarea
+                        id="cr-job-description"
                         required
                         minLength={20}
                         rows="6"
                         value={jobForm.description}
                         onChange={(e) => setJob("description", e.target.value)}
                         placeholder={U.jobDescriptionPh}
+                        aria-invalid={jobErrors.description ? true : undefined}
+                        aria-describedby={jobErrors.description ? "cr-job-description-error" : undefined}
                       />
+                      {jobErrors.description && <span id="cr-job-description-error" className="cr-field-error" role="alert">{jobErrors.description}</span>}
                     </label>
-                    <label className="cr-span-2">
-                      {U.requiredSkills} <small>{U.commaSeparated}</small>
-                      <input
-                        value={jobForm.required_skills}
-                        onChange={(e) =>
-                          setJob("required_skills", e.target.value)
-                        }
-                        placeholder="React, TypeScript, UX research"
-                      />
-                    </label>
+                    <div className="cr-span-2 cr-job-skills-field">
+                      <label htmlFor="cr-required-skills">
+                        {U.requiredSkills} <span className="cr-required-indicator" aria-hidden="true">*</span>
+                      </label>
+                      <div className="cr-skill-picker">
+                        <div className="cr-skill-tags">
+                          {jobForm.required_skills.map((skill) => (
+                            <span className="cr-skill-chip" key={skill}>
+                              {skill}
+                              <button type="button" aria-label={`Remove ${skill}`} onClick={() => setJob("required_skills", jobForm.required_skills.filter((item) => item !== skill))}>×</button>
+                            </span>
+                          ))}
+                        </div>
+                        <div className="cr-skill-manual">
+                          <input
+                            id="cr-required-skills"
+                            value={jobSkillManualValue}
+                            onChange={(e) => setJobSkillManualValue(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                addManualJobSkill();
+                              }
+                            }}
+                            placeholder="Add a required skill"
+                            aria-label="Add a required skill"
+                            aria-invalid={jobErrors.required_skills ? true : undefined}
+                            aria-describedby={jobErrors.required_skills ? "cr-required-skills-error" : undefined}
+                          />
+                          <button type="button" className="cr-outline-btn" onClick={addManualJobSkill} disabled={!jobSkillManualValue.trim()}>Add</button>
+                        </div>
+                      </div>
+                      {jobErrors.required_skills && <span id="cr-required-skills-error" className="cr-field-error" role="alert">{jobErrors.required_skills}</span>}
+                    </div>
                     <label className="cr-span-2">
                       {U.preferredSkills} <small>{U.commaSeparated}</small>
                       <input
@@ -1258,7 +1359,8 @@ export default function HiringWorkspace({ role, onLogout }) {
               {moreBar("jobs")}
               <div className="cr-job-list">
                 {jobs.map((j) => (
-                  <article className="cr-job-card" key={j.id}>
+                  <div className="cr-job-entry" key={j.id}>
+                  <article className="cr-job-card">
                     <div className="cr-job-icon" aria-hidden="true"><WorkspaceIcon name="jobs" size={18} /></div>
                     <div className="cr-job-main">
                       <div className="cr-job-title">
@@ -1325,6 +1427,16 @@ export default function HiringWorkspace({ role, onLogout }) {
                           Close
                         </button>
                       ) : null}
+                      {(canManageJobs || canManagePipeline) && (
+                        <button
+                          type="button"
+                          className="cr-outline-btn"
+                          aria-expanded={interviewGuideJobId === j.id}
+                          onClick={() => setInterviewGuideJobId((current) => current === j.id ? "" : j.id)}
+                        >
+                          Interview guide
+                        </button>
+                      )}
                       <button
                         className="cr-text-btn"
                         onClick={async () => {
@@ -1342,6 +1454,17 @@ export default function HiringWorkspace({ role, onLogout }) {
                       </button>
                     </div>
                   </article>
+                  {interviewGuideJobId === j.id && (
+                    <InterviewGuide
+                      jobId={j.id}
+                      jobTitle={j.title}
+                      applicantOptions={applications.filter(
+                        (application) => application.job_id === j.id && application.candidate_data_available !== false,
+                      )}
+                      onClose={() => setInterviewGuideJobId("")}
+                    />
+                  )}
+                  </div>
                 ))}
                 {!jobs.length && (
                   <div className="cr-empty">
@@ -1364,27 +1487,88 @@ export default function HiringWorkspace({ role, onLogout }) {
                   </p>
                 </div>
               </div>
-              <div className="cr-toolbar">
-                <div className="cr-search">
-                  <WorkspaceIcon name="search" size={16} />
-                  <input
-                    placeholder="Search candidates or roles..."
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                  />
+              <div className="cr-applicants-controls">
+                <div className="cr-toolbar cr-applicants-toolbar">
+                  <div className="cr-search">
+                    <WorkspaceIcon name="search" size={16} />
+                    <input
+                      placeholder="Search candidates or roles..."
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                    />
+                  </div>
+                  <select
+                    value={filterJob}
+                    onChange={(e) => {
+                      setFilterJob(e.target.value);
+                      setUncheckedRequiredSkills([]);
+                    }}
+                    aria-label="Filter by job"
+                  >
+                    <option value="all">All jobs</option>
+                    {jobs.map((j) => (
+                      <option key={j.id} value={j.id}>
+                        {j.title}
+                      </option>
+                    ))}
+                  </select>
+                  <label className="cr-sort-control">
+                    <span>Sort by</span>
+                    <select
+                      value={sortApplicantsBy}
+                      onChange={(e) => setSortApplicantsBy(e.target.value)}
+                      aria-label="Sort candidates"
+                    >
+                      <option value="overall">Overall marks (High to Low)</option>
+                      <option value="skills">Required skills match</option>
+                      <option value="latest">Latest applied</option>
+                      <option value="stage">Pipeline stage</option>
+                    </select>
+                  </label>
+                  <label className="cr-include-unassessed">
+                    <input
+                      type="checkbox"
+                      checked={includeUnassessed}
+                      onChange={(e) => setIncludeUnassessed(e.target.checked)}
+                    />
+                    Include unassessed
+                  </label>
+                  <span>{filteredApps.length} applicants</span>
                 </div>
-                <select
-                  value={filterJob}
-                  onChange={(e) => setFilterJob(e.target.value)}
-                >
-                  <option value="all">All jobs</option>
-                  {jobs.map((j) => (
-                    <option key={j.id} value={j.id}>
-                      {j.title}
-                    </option>
-                  ))}
-                </select>
-                <span>{filteredApps.length} applicants</span>
+                {filterJob !== "all" && (
+                  <div className="cr-required-skill-strip">
+                    <strong>Required skills</strong>
+                    {requiredSkills.length ? (
+                      <div className="cr-required-skill-options">
+                        {requiredSkills.map((skill) => (
+                          <label className="cr-required-skill-option" key={skill}>
+                            <input
+                              type="checkbox"
+                              checked={!uncheckedRequiredSkills.includes(skill)}
+                              onChange={(e) => setUncheckedRequiredSkills((current) =>
+                                e.target.checked
+                                  ? current.filter((value) => value !== skill)
+                                  : [...current, skill],
+                              )}
+                            />
+                            {skill}
+                          </label>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="cr-required-skill-empty">No required skills are configured for this job.</span>
+                    )}
+                    {uncheckedRequiredSkills.length > 0 && (
+                      <button
+                        type="button"
+                        className="cr-text-btn"
+                        onClick={() => setUncheckedRequiredSkills([])}
+                      >
+                        Reset skills
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
               {moreBar("applications")}
               <div className="cr-pipeline">
@@ -1414,6 +1598,11 @@ export default function HiringWorkspace({ role, onLogout }) {
                               ? "✓ Assessment shared"
                               : "Assessment not shared"}
                           </span>
+                          {sortApplicantsBy === "skills" && checkedRequiredSkills.length > 0 && (
+                            <span className="cr-evidence-badge">
+                              Matches {skillMatchSummary(a, checkedRequiredSkills).matched}/{checkedRequiredSkills.length} selected skills
+                            </span>
+                          )}
                         </button>
                       ))}
                     {!filteredApps.some((a) => a.status === key) && (
@@ -1462,6 +1651,11 @@ export default function HiringWorkspace({ role, onLogout }) {
                                 {a.latest_assessment.overall == null
                                   ? "Awaiting review"
                                   : `${a.latest_assessment.overall}/100${a.latest_assessment.level ? ` · ${a.latest_assessment.level}` : ""}`}
+                              </small>
+                            )}
+                            {sortApplicantsBy === "skills" && checkedRequiredSkills.length > 0 && (
+                              <small className="cr-evidence-badge">
+                                Matches {skillMatchSummary(a, checkedRequiredSkills).matched}/{checkedRequiredSkills.length} selected skills
                               </small>
                             )}
                           </td>
@@ -2302,6 +2496,16 @@ export default function HiringWorkspace({ role, onLogout }) {
                   interview={detail.interview}
                 />
               </div>
+              {detail.candidate_data_available !== false && (
+                <div className="cr-report-section">
+                  <InterviewGuide
+                    jobId={detail.job_id}
+                    jobTitle={detail.job_title}
+                    applicationId={detail.application_id}
+                    candidateName={detail.candidate_name}
+                  />
+                </div>
+              )}
               <div className="cr-report-section">
                 <h3>{U.candidateCv}</h3>
                 {detail.candidate_data_available !== false && detail.candidate_cv?.available ? (
