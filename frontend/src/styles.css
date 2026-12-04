@@ -225,6 +225,30 @@ summary { cursor: pointer; font-weight: 600; margin: .4rem 0; }
 
 .cr-check-grid{display:flex;gap:8px 15px;flex-wrap:wrap;margin-top:8px}.cr-check-option{display:inline-flex!important;align-items:center;gap:6px;padding:7px 9px;border:1px solid #e7edec;border-radius:7px;background:#fcfcfc;font-size:12px!important;font-weight:600!important;text-transform:capitalize}.cr-check-option input{width:auto!important;min-height:0!important;margin:0!important;accent-color:#70c4af}
 .cr-onboard-divider{display:flex;align-items:center;gap:12px;margin:17px 0;color: var(--ds-text-muted);font-size:12px;font-weight:800;letter-spacing:1px}.cr-onboard-divider:before,.cr-onboard-divider:after{content:"";height:1px;flex:1;background:#ecf0ef}
+.cr-required-indicator{color:#ef4444;font-weight:800}
+.cr-field-error{display:block;margin-top:5px;color:#b04f4b;font-size:12px;font-weight:500}
+.cr-job-skills-field>label{margin-bottom:6px}
+.cr-skill-picker{position:relative}
+.cr-skill-tags{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-height:43px;padding:5px 8px;border:1px solid #e3ebe9;border-radius:8px;background:#fff}
+.cr-skill-chip{display:inline-flex;align-items:center;gap:5px;padding:4px 6px;border:1px solid #dcebe6;border-radius:6px;background:#f3faf7;color:#386b5e;font-size:12px;font-weight:600}
+.cr-skill-chip button{width:18px;height:18px;padding:0;border:0;border-radius:4px;background:transparent;color:#607b73;cursor:pointer;font-size:15px;line-height:1}
+.cr-skill-chip button:hover{background:#e3f1ec}
+.cr-skill-manual{display:flex;align-items:center;gap:8px;margin-top:8px}
+.cr-skill-manual input{flex:1}
+.cr-applicants-controls{display:grid;gap:8px;margin-bottom:14px}
+.cr-applicants-toolbar{margin-bottom:0}
+.cr-applicants-toolbar .cr-search{flex:1;min-width:210px}
+.cr-sort-control{display:flex;align-items:center;gap:6px;margin:0;color:#536c66;font-size:12px;font-weight:700;white-space:nowrap}
+.cr-sort-control select{max-width:230px}
+.cr-include-unassessed{display:inline-flex;align-items:center;gap:6px;margin:0;color:#536c66;font-size:12px;font-weight:600;white-space:nowrap}
+.cr-include-unassessed input,.cr-required-skill-option input{width:auto;min-height:0;margin:0;accent-color:#347f6d}
+.cr-required-skill-strip{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 11px;border:1px solid #e8efed;border-radius:9px;background:#fafcfb}
+.cr-required-skill-strip>strong{color:#536c66;font-size:12px}
+.cr-required-skill-options{display:flex;flex:1;align-items:center;gap:6px;flex-wrap:wrap}
+.cr-required-skill-option{display:inline-flex;align-items:center;gap:5px;margin:0;padding:5px 8px;border:1px solid #e3ebe9;border-radius:99px;background:#fff;color:#48665e;font-size:12px;font-weight:600;cursor:pointer}
+.cr-required-skill-empty{color:var(--ds-text-muted);font-size:12px}
+.cr-evidence-badge{display:inline-flex!important;width:max-content;margin-top:5px;padding:4px 7px;border:1px solid #cfe7dd;border-radius:99px;background:#f0f8f3;color:#22674d!important;font-size:11px!important;font-weight:700}
+@media(max-width:900px){.cr-applicants-toolbar .cr-search{flex-basis:100%}.cr-sort-control{flex:1}.cr-sort-control select{max-width:none;flex:1}}
 
 
 /* ---------- SkillBridge public landing + authentication refresh ---------- */
