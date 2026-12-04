@@ -79,7 +79,7 @@ function manualChunks(id) {
 
 export default defineConfig({
   plugins: [react(), copyMediaPipeWasm(), copyMediaPipeModels(), copyFaceApiModels()],
-  server: { port: 5173, proxy: { "/api": "http://127.0.0.1:8000" } },
+  server: { port: 5173, proxy: { "/api": { target: "http://127.0.0.1:8000", ws: true } } },
   build: {
     // Supported-browser floor (BRW-11): color-mix(), <dialog>, :has() and
     // modern JS. main.jsx shows a notice on anything older.

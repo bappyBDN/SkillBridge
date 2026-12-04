@@ -1152,6 +1152,15 @@ def my_applications(user=Depends(current_user)):
                        "note":row["note"]} if row["meeting_url"] else None)
         item.pop("meeting_url",None); item.pop("scheduled_at",None); item.pop("note",None)
         items.append(item)
+    # Built-in live interview rooms (time, status and the in-app room link).
+    try:
+        import live_interview
+        rooms=live_interview.candidate_summaries(user["id"])
+    except Exception:
+        log.warning("live interview rooms unavailable", exc_info=True)
+        rooms={}
+    for item in items:
+        item["live"]=rooms.get(item["application_id"])
     return {"items":items}
 
 @router.put("/api/applications/{application_id}/share-results")
@@ -2111,7 +2120,7 @@ def company_application_detail(application_id: str, user=Depends(current_user)):
     # (GET .../interview/result returns 403 until an admin approves).
     try:
         import ai_interview as _ai_interview
-        item["interview"] = _ai_interview.company_application_summary(application_id, company["id"])
+        item["interview"] = _ai_interview.company_application_summary(application_id, company["id"], user["id"])
     except Exception:  # the interview module must never break the applicant page
         item["interview"] = None
     return item
