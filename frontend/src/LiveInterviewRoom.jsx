@@ -123,6 +123,8 @@ export default function LiveInterviewRoom({ interviewId }) {
   const pendingAlertsRef = useRef(new Map());
   // Speech clips waiting for (or retrying) upload: id -> clip.
   const uploadsRef = useRef(new Map());
+  // retryUploads is defined further down; handleMessage reaches it through this ref.
+  const retryUploadsRef = useRef(() => {});
   // Browser captions heard since the last clip: Whisper's fallback text.
   const browserTextRef = useRef("");
   const myInterimRef = useRef("");
@@ -362,7 +364,7 @@ export default function LiveInterviewRoom({ interviewId }) {
         if (data.peer_present) createPeer();
         sendMediaState();
         flushPending();
-        retryUploads();
+        retryUploadsRef.current();
         // Catch up on lines/alerts stored while this socket was down.
         api(`/live-interviews/${interviewId}`).then((fresh) => {
           setTranscript((current) => mergeTranscript(current, fresh.transcript));
@@ -418,7 +420,7 @@ export default function LiveInterviewRoom({ interviewId }) {
       default:
         break;
     }
-  }, [closePeer, countUnsent, createPeer, finishLocally, flushPending, interviewId, onSignal, retryUploads, sendMediaState, showToast, stopMedia]);
+  }, [closePeer, countUnsent, createPeer, finishLocally, flushPending, interviewId, onSignal, sendMediaState, showToast, stopMedia]);
 
   const connect = useCallback(async () => {
     setError("");
@@ -619,6 +621,7 @@ export default function LiveInterviewRoom({ interviewId }) {
       uploadClip(id);
     }
   }, [uploadClip]);
+  retryUploadsRef.current = retryUploads;
 
   const onClip = useCallback((recorded) => {
     const id = newEventId();
