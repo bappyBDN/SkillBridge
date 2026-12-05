@@ -369,3 +369,91 @@ def test_every_tab_switch_and_return_is_recorded_with_its_duration():
     # Returns are context, not observations: they do not add to the count or the label.
     assert report["integrity"]["event_count"] == 2
     assert report["integrity"]["counts"] == {"tab_hidden": 2}
+
+
+WEBM = b"\x1aE\xdf\xa3" + b"\x00" * 64
+
+
+def _speech(uid, iid, clip_id, **form):
+    data = {"id": clip_id, "language": "en-US", "ago_ms": "0", "duration_ms": "2000", **form}
+    files = {"audio": ("clip.webm", WEBM, "audio/webm")} if form.pop("_audio", True) else None
+    return client.post(f"/api/live-interviews/{iid}/speech", headers=headers(uid), data=data, files=files)
+
+
+def test_speech_clips_are_transcribed_by_whisper_on_the_server(monkeypatch):
+    import ai_interview
+    calls = []
+
+    def fake_transcribe(audio, filename, content_type, language, audio_ms=0, purpose=""):
+        calls.append((len(audio), content_type, language, purpose))
+        return "I led the payments migration."
+
+    monkeypatch.setattr(ai_interview, "_transcribe", fake_transcribe)
+    monkeypatch.setattr(live_interview, "server_transcription", lambda: True)
+    owner, _cid, candidate, _jid, aid = _setup()
+    iid = _room(owner, aid)
+    info = client.get(f"/api/live-interviews/{iid}", headers=headers(owner)).json()
+    assert info["transcription"] == "server"
+    # The candidate must consent first.
+    assert _speech(candidate, iid, "c" * 32).status_code == 409
+    _consent(candidate, iid)
+    with client.websocket_connect(f"/api/live-interviews/{iid}/ws?ticket={_ticket(owner, iid)}") as rec:
+        rec.receive_json()
+        before = time.time()
+        response = _speech(candidate, iid, "c" * 32, ago_ms="5000", browser_text="i let the payment migration")
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["source"] == "whisper"
+        entry = body["entry"]
+        assert entry["text"] == "I led the payments migration."
+        assert entry["role"] == "CANDIDATE" and entry["kind"] == "ANSWER" and entry["source"] == "whisper"
+        assert before - 6 < entry["created_at"] < before - 4  # dated when spoken
+        # Broadcast live to the interviewer.
+        assert rec.receive_json() == {"event": "transcript:new_entry", "data": entry}
+    assert calls == [(len(WEBM), "audio/webm", "en-US", "live_interview_stt")]
+    # A retry of the same clip is not transcribed (or billed) twice.
+    again = _speech(candidate, iid, "c" * 32)
+    assert again.json()["entry"]["id"] == "c" * 32 and len(calls) == 1
+    report = client.get(f"/api/company/applications/{aid}/live-interview", headers=headers(owner)).json()
+    assert [t["source"] for t in report["transcript"]] == ["whisper"]
+
+
+def test_speech_falls_back_to_browser_text_and_drops_whisper_phantoms(monkeypatch):
+    import ai_interview
+    replies = iter(["", "Thank you.", "Thank you."])
+    monkeypatch.setattr(ai_interview, "_transcribe", lambda *a, **k: next(replies))
+    monkeypatch.setattr(live_interview, "server_transcription", lambda: True)
+    owner, _cid, _candidate, _jid, aid = _setup()
+    iid = _room(owner, aid)
+    # Whisper failed: the browser caption is stored instead.
+    first = _speech(owner, iid, "1" * 32, browser_text="Tell me about yourself").json()
+    assert first["source"] == "browser" and first["entry"]["text"] == "Tell me about yourself"
+    assert first["entry"]["kind"] == "QUESTION"
+    # "Thank you." on a silent clip is a Whisper phantom: nothing is stored.
+    assert _speech(owner, iid, "2" * 32).json() == {"entry": None, "source": ""}
+    # ...unless the browser heard it too.
+    assert _speech(owner, iid, "3" * 32, browser_text="thank you").json()["entry"]["text"] == "Thank you."
+
+
+def test_speech_rejects_non_audio_and_strangers(monkeypatch):
+    monkeypatch.setattr(live_interview, "server_transcription", lambda: True)
+    owner, _cid, _candidate, _jid, aid = _setup()
+    iid = _room(owner, aid)
+    stranger = user()
+    assert _speech(stranger, iid, "4" * 32).status_code == 404
+    bad = client.post(f"/api/live-interviews/{iid}/speech", headers=headers(owner),
+                      data={"id": "5" * 32}, files={"audio": ("x.webm", b"not audio", "audio/webm")})
+    assert bad.status_code == 415
+    assert client.post(f"/api/live-interviews/{iid}/speech", headers=headers(owner),
+                       data={"id": "nope"}).status_code == 422
+
+
+def test_old_consent_must_be_given_again_for_server_transcription():
+    owner, _cid, candidate, _jid, aid = _setup()
+    iid = _room(owner, aid)
+    main.run("UPDATE live_interviews SET candidate_consent_at=?,consent_version='live-interview-v1' WHERE id=?",
+             (time.time(), iid))
+    assert client.get(f"/api/live-interviews/{iid}", headers=headers(candidate)).json()["consent_required"] is True
+    assert client.post(f"/api/live-interviews/{iid}/ticket", headers=headers(candidate)).status_code == 409
+    _consent(candidate, iid)
+    assert client.get(f"/api/live-interviews/{iid}", headers=headers(candidate)).json()["consent_required"] is False

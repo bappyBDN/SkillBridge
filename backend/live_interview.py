@@ -13,9 +13,14 @@ What runs where (zero third-party cost):
   ``/api/live-interviews/{id}/ws``. It relays SDP/ICE messages, persists every
   finalized transcript line and every proctoring alert, and forwards alerts to
   the interviewer only.
-* Speech-to-text runs in each participant's own browser (Web Speech API). The
-  server tags each line with the speaker's role from the authenticated ticket;
-  a client can never claim to be the other participant.
+* Speech-to-text works like the Voice AI interview: each browser records its
+  own microphone (MediaRecorder), cuts it into one clip per spoken phrase and
+  uploads it to ``POST .../speech``; the server transcribes it with Groq
+  Whisper (``ai_interview._transcribe``, ``GROQ_STT_MODEL``, default
+  whisper-large-v3-turbo) and never stores the audio. The browser's Web Speech
+  API only shows live captions and is the fallback text when Whisper is not
+  configured or fails. The server tags each line with the speaker's role from
+  the authenticated user; a client can never claim to be the other participant.
 
 Product rules (AGENTS.md):
 
@@ -44,7 +49,7 @@ import time
 import uuid
 from typing import Dict, List, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -60,13 +65,22 @@ ROLES = (INTERVIEWER, CANDIDATE)
 KIND_FOR_ROLE = {INTERVIEWER: "QUESTION", CANDIDATE: "ANSWER"}
 
 ACTIVE_STATUSES = ("scheduled", "live")
-CONSENT_VERSION = "live-interview-v1"
+# v2: speech is transcribed on the server (Groq Whisper) instead of only in the browser.
+CONSENT_VERSION = "live-interview-v2"
 LANGUAGES = ("en-US", "bn-BD")
 
 TICKET_TTL_SECONDS = 120
 MAX_TEXT_CHARS = 2000
 MAX_INTERIM_CHARS = 600
 MAX_TRANSCRIPT_ENTRIES = 3000
+MAX_SPEECH_BYTES = 3_000_000       # one phrase clip (~30 s of Opus is ~120 KB)
+MAX_SPEECH_MS = 60_000
+SPEECH_RATE_LIMIT = 400            # clips per participant per hour
+# Whisper invents these on near-silent clips; ignored unless the browser heard them too.
+WHISPER_PHANTOMS = {
+    "thank you", "thank you.", "thanks for watching", "thanks for watching!", "thank you for watching",
+    "you", "bye", "bye.", ".", "subtitles by the amara.org community", "so", "okay.",
+}
 MAX_PROCTOR_EVENTS = 400
 MAX_MESSAGE_BYTES = 64 * 1024
 PROCTOR_COOLDOWN_SECONDS = 15
@@ -131,9 +145,20 @@ SCHEMA = [
 ]
 
 
+def _columns(table: str) -> set:
+    if main.DATABASE_URL:
+        rows = main.allr("SELECT column_name FROM information_schema.columns "
+                         "WHERE table_schema=current_schema() AND table_name=?", (table,))
+        return {row["column_name"] for row in rows}
+    return {row["name"] for row in main.allr(f"PRAGMA table_info({table})")}
+
+
 def ensure_schema() -> None:
     for statement in SCHEMA:
         main.run(statement)
+    # Where a line's text came from: 'whisper' (server) or 'browser' (Web Speech API).
+    if "source" not in _columns("live_interview_transcripts"):
+        main.run("ALTER TABLE live_interview_transcripts ADD COLUMN source TEXT NOT NULL DEFAULT 'browser'")
 
 
 ensure_schema()
@@ -156,6 +181,17 @@ def retention_days() -> int:
         return max(1, int(os.getenv("LIVE_INTERVIEW_RETENTION_DAYS", "90")))
     except ValueError:
         return 90
+
+
+def server_transcription() -> bool:
+    """True when speech clips can be transcribed by Groq Whisper on the server."""
+    if os.getenv("LIVE_INTERVIEW_SERVER_STT", "1").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    try:
+        from ai_providers import get_provider_keys
+        return bool(get_provider_keys("groq"))
+    except Exception:
+        return False
 
 
 def ice_servers() -> List[dict]:
@@ -236,7 +272,7 @@ def _message(kind: str, duration_ms=0) -> str:
 
 def _transcript(interview_id: str) -> List[dict]:
     rows = main.allr(
-        "SELECT id,role,kind,text,language,created_at FROM live_interview_transcripts "
+        "SELECT id,role,kind,text,language,source,created_at FROM live_interview_transcripts "
         "WHERE interview_id=? ORDER BY created_at, id", (interview_id,))
     return [dict(r) for r in rows]
 
@@ -402,8 +438,10 @@ def room_info(interview_id: str, user=Depends(main.current_user)):
         **_public(interview), "role": role,
         "job_title": job["title"] if job else "", "company_name": job["company_name"] if job else "",
         "counterpart_name": counterpart["name"] if counterpart else "",
-        "consent_required": role == CANDIDATE and not interview.get("candidate_consent_at"),
+        "consent_required": role == CANDIDATE and not _consented(interview),
         "consent_version": CONSENT_VERSION,
+        # "server": record + upload clips (Groq Whisper); "browser": Web Speech API only.
+        "transcription": "server" if server_transcription() else "browser",
         "ice_servers": ice_servers(),
         "transcript": _transcript(interview["id"]),
     }
@@ -412,6 +450,10 @@ def room_info(interview_id: str, user=Depends(main.current_user)):
         data["alerts"] = events
         data["integrity"] = _json(interview.get("integrity_json"), {}) or integrity_summary(events)
     return data
+
+
+def _consented(interview: dict) -> bool:
+    return bool(interview.get("candidate_consent_at")) and interview.get("consent_version") == CONSENT_VERSION
 
 
 @router.post("/api/live-interviews/{interview_id}/consent")
@@ -435,7 +477,7 @@ def room_ticket(interview_id: str, user=Depends(main.current_user)):
     role = _role_for(user, interview)
     if interview["status"] not in ACTIVE_STATUSES:
         raise HTTPException(409, "interview_closed")
-    if role == CANDIDATE and not interview.get("candidate_consent_at"):
+    if role == CANDIDATE and not _consented(interview):
         raise HTTPException(409, "consent_required")
     main.rate_limit(f"live-ticket:{user['id']}", 30, 300)
     return {"ticket": make_ticket(interview["id"], user["id"], role), "expires_in": TICKET_TTL_SECONDS,
@@ -610,22 +652,106 @@ def _existing(table: str, entry_id: Optional[str], interview_id: str):
     return None, uuid.uuid4().hex
 
 
+TRANSCRIPT_FIELDS = ("id", "role", "kind", "text", "language", "source", "created_at")
+
+
 def _save_transcript(interview_id: str, role: str, text: str, language: str,
-                     entry_id=None, ago_ms=0) -> Optional[dict]:
+                     entry_id=None, ago_ms=0, source: str = "browser") -> Optional[dict]:
     """Store one finalized line. Idempotent on the client id; dated when it was spoken."""
     existing, entry_id = _existing("live_interview_transcripts", _valid_id(entry_id), interview_id)
     if existing:
-        return {k: existing[k] for k in ("id", "role", "kind", "text", "language", "created_at")}
+        return {k: existing.get(k) for k in TRANSCRIPT_FIELDS}
     count = main.one("SELECT COUNT(*) AS n FROM live_interview_transcripts WHERE interview_id=?", (interview_id,))
     if int(count["n"] or 0) >= MAX_TRANSCRIPT_ENTRIES:
         return None
     entry = {"id": entry_id, "role": role, "kind": KIND_FOR_ROLE[role], "text": text,
              "language": language if language in LANGUAGES else "en-US",
+             "source": source if source in ("whisper", "browser") else "browser",
              "created_at": _occurred_at(_now(), ago_ms)}
-    main.run("INSERT INTO live_interview_transcripts(id,interview_id,role,kind,text,language,created_at) "
-             "VALUES (?,?,?,?,?,?,?)",
-             (entry["id"], interview_id, role, entry["kind"], text, entry["language"], entry["created_at"]))
+    main.run("INSERT INTO live_interview_transcripts(id,interview_id,role,kind,text,language,source,created_at) "
+             "VALUES (?,?,?,?,?,?,?,?)",
+             (entry["id"], interview_id, role, entry["kind"], text, entry["language"], entry["source"],
+              entry["created_at"]))
     return entry
+
+
+def _clean_text(value, limit: int = MAX_TEXT_CHARS) -> str:
+    return " ".join(str(value or "").split())[:limit]
+
+
+def _speech_text(whisper_text: str, browser_text: str) -> tuple:
+    """(text, source). Whisper wins; a known silence phantom only counts if the browser heard it."""
+    whisper_text = _clean_text(whisper_text)
+    browser_text = _clean_text(browser_text)
+    if whisper_text and whisper_text.lower().strip() in WHISPER_PHANTOMS \
+            and whisper_text.lower().strip(" .!") not in browser_text.lower():
+        whisper_text = ""
+    if whisper_text:
+        return whisper_text, "whisper"
+    if browser_text:
+        return browser_text, "browser"
+    return "", ""
+
+
+@router.post("/api/live-interviews/{interview_id}/speech")
+async def room_speech(
+    interview_id: str,
+    id: str = Form(""),
+    language: str = Form("en-US"),
+    ago_ms: float = Form(0),
+    duration_ms: float = Form(0),
+    browser_text: str = Form(""),
+    audio: Optional[UploadFile] = File(None),
+    user=Depends(main.current_user),
+):
+    """One spoken phrase from the signed-in participant: transcribe, store, broadcast.
+
+    Same pipeline as the Voice AI interview answers: the audio is validated,
+    sent to Groq Whisper and discarded (never stored). The browser caption
+    text is the fallback. Resending the same clip id stores it once."""
+    import ai_interview
+    interview = await run_in_threadpool(_load, interview_id)
+    role = await run_in_threadpool(_role_for, user, interview)
+    if interview["status"] not in ACTIVE_STATUSES:
+        raise HTTPException(409, "interview_closed")
+    if role == CANDIDATE and not _consented(interview):
+        raise HTTPException(409, "consent_required")
+    clip_id = _valid_id(id)
+    if not clip_id:
+        raise HTTPException(422, "A clip id is required")
+    language = language if language in LANGUAGES else interview.get("language") or "en-US"
+
+    existing, _ = await run_in_threadpool(_existing, "live_interview_transcripts", clip_id, interview["id"])
+    if existing:  # a retry after a lost reply: no second transcription
+        return {"entry": {k: existing.get(k) for k in TRANSCRIPT_FIELDS}, "source": existing.get("source")}
+
+    audio_bytes = b""
+    content_type = ""
+    if audio is not None:
+        content_type = ai_interview._allowed_audio_type(audio.content_type or "", audio.filename or "")
+        if not content_type:
+            raise HTTPException(415, "Only audio uploads are accepted")
+        audio_bytes = await run_in_threadpool(main._read_bounded, audio, MAX_SPEECH_BYTES,
+                                              "A speech clip must be 3 MB or smaller")
+        if not ai_interview._valid_audio_bytes(audio_bytes, content_type):
+            raise HTTPException(415, "The uploaded file is not a supported audio recording")
+    await run_in_threadpool(main.rate_limit, f"live-speech:{user['id']}:{interview['id']}",
+                            int(os.getenv("LIVE_INTERVIEW_SPEECH_RATE_LIMIT", str(SPEECH_RATE_LIMIT))), 3600)
+
+    whisper_text = ""
+    if audio_bytes and server_transcription():
+        clip_ms = max(0.0, min(float(duration_ms or 0), MAX_SPEECH_MS))
+        whisper_text = await run_in_threadpool(
+            ai_interview._transcribe, audio_bytes, audio.filename or "", content_type, language,
+            clip_ms, "live_interview_stt")
+    text, source = _speech_text(whisper_text, browser_text)
+    if not text:
+        return {"entry": None, "source": ""}
+    entry = await run_in_threadpool(_save_transcript, interview["id"], role, text, language,
+                                    clip_id, ago_ms, source)
+    if entry:
+        await HUB.broadcast(interview["id"], {"event": "transcript:new_entry", "data": entry})
+    return {"entry": entry, "source": source}
 
 
 def _event_out(row: dict) -> dict:

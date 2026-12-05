@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  SEGMENT_RULES,
+  segmentDecision,
   eventTime,
   formatDuration,
   mergeAlerts,
@@ -105,4 +107,17 @@ test("openAwayEpisode is the latest leave without a return", () => {
   // An older unclosed leave (page reloaded) is not "still away" once a newer one closed.
   const stale = { id: "0", type: "tab_hidden", created_at: 10, detail: {} };
   assert.equal(openAwayEpisode([stale, closed]), null);
+});
+
+
+test("segmentDecision cuts one clip per phrase", () => {
+  const d = (speechMs, silenceMs, clipMs) => segmentDecision({ speechMs, silenceMs, clipMs });
+  assert.equal(d(0, 0, 3000), "continue");
+  assert.equal(d(0, 0, SEGMENT_RULES.idleRestartMs), "recycle");
+  assert.equal(d(1200, 300, 4000), "continue");          // short pause inside a phrase
+  assert.equal(d(1200, 900, 4000), "cut");                // the phrase ended
+  assert.equal(d(150, 1000, 2000), "recycle");            // a click, not speech
+  assert.equal(d(9000, 260, 21000), "cut");               // long speech: cut at a short pause
+  assert.equal(d(9000, 0, 21000), "continue");
+  assert.equal(d(20000, 0, 30000), "cut");                // hard cap
 });

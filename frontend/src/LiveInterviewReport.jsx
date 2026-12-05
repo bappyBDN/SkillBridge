@@ -106,7 +106,7 @@ export default function LiveInterviewReport({ applicationId, live }) {
                     {!report.transcript.length && <li className="li-empty">No transcript was captured.</li>}
                   </ol>
                   <p className="cr-footnote">
-                    Produced by browser speech recognition; it can mishear words. Check the meaning, not the spelling.
+                    Produced by speech recognition (Groq Whisper on the server, or the browser when Whisper is unavailable); it can mishear words. Check the meaning, not the spelling.
                   </p>
                   <h4>Proctoring integrity log</h4>
                   <p className="cr-footnote">{report.integrity?.note}</p>
