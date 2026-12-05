@@ -1224,8 +1224,18 @@ function AiInterviewerAvatar({ speaking, listening }) {
       <span className="vc-ring r2" />
       <span className="vc-ring r3" />
       <span className="vc-core">
-        <svg viewBox="0 0 48 48" width="56" height="56" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round">
-          <path d="M14 24h2M19 18v12M24 13v22M29 18v12M34 24h-2" />
+        {/* A friendly robot face: clearly an AI. The mouth moves while it asks a question. */}
+        <svg className="vc-face" viewBox="0 0 64 64" width="72" height="72" fill="none">
+          <line x1="32" y1="6" x2="32" y2="13" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" />
+          <circle className="vc-antenna" cx="32" cy="5" r="3" fill="currentColor" />
+          <rect x="12" y="13" width="40" height="38" rx="12" fill="rgba(255,255,255,0.14)" stroke="currentColor" strokeWidth="2.4" />
+          <rect x="8" y="27" width="4" height="10" rx="2" fill="currentColor" />
+          <rect x="52" y="27" width="4" height="10" rx="2" fill="currentColor" />
+          <g className="vc-eyes" fill="currentColor">
+            <ellipse cx="24" cy="28" rx="3.6" ry="4.2" />
+            <ellipse cx="40" cy="28" rx="3.6" ry="4.2" />
+          </g>
+          <rect className="vc-mouth" x="23" y="38" width="18" height="6" rx="3" fill="currentColor" />
         </svg>
       </span>
     </div>
