@@ -5,7 +5,9 @@ import { describeError } from "./errors.js";
 import { formatMeetingTime } from "./interviewMedia.js";
 import { DEFAULT_PROCTOR_RULES } from "./proctorLogic.js";
 import useCameraAnalysis from "./useCameraAnalysis.js";
+import { isMobileBrowser } from "./interviewMedia.js";
 import useLiveTranscriber from "./useLiveTranscriber.js";
+import useSpeechSegments, { segmentsSupported } from "./useSpeechSegments.js";
 import {
   eventTime,
   formatDuration,
@@ -34,6 +36,10 @@ const PING_MS = 25000;
 const MAX_RECONNECTS = 6;
 // A blur followed by "hidden" within this window is one tab switch, dated at the blur.
 const BLUR_SETTLE_MS = 300;
+const MAX_UPLOAD_ATTEMPTS = 8;
+// On phones the browser recognizer fights the recorder for the microphone (as in the Voice AI interview).
+const MOBILE = typeof navigator !== "undefined"
+  && isMobileBrowser(navigator.userAgent, navigator.platform, navigator.maxTouchPoints);
 
 function errText(e, fallback) {
   try {
@@ -93,6 +99,8 @@ export default function LiveInterviewRoom({ interviewId }) {
   const role = info?.role;
   const isInterviewer = role === ROLES.INTERVIEWER;
   const inCall = phase === "in_call";
+  // Same speech pipeline as the Voice AI interview: record clips, Groq Whisper on the server.
+  const serverStt = info?.transcription === "server" && segmentsSupported();
 
   const localVideoRef = useRef(null);
   const remoteVideoRef = useRef(null);
@@ -113,6 +121,11 @@ export default function LiveInterviewRoom({ interviewId }) {
   // id -> { payload, at } until the server acknowledges it.
   const pendingFinalsRef = useRef(new Map());
   const pendingAlertsRef = useRef(new Map());
+  // Speech clips waiting for (or retrying) upload: id -> clip.
+  const uploadsRef = useRef(new Map());
+  // Browser captions heard since the last clip: Whisper's fallback text.
+  const browserTextRef = useRef("");
+  const myInterimRef = useRef("");
   const lastInterimSentRef = useRef(0);
   const suppressFocusUntilRef = useRef(0);
   const toastTimerRef = useRef(0);
@@ -213,7 +226,7 @@ export default function LiveInterviewRoom({ interviewId }) {
   }, []);
 
   const countUnsent = useCallback(() => {
-    setUnsent(pendingFinalsRef.current.size);
+    setUnsent(pendingFinalsRef.current.size + uploadsRef.current.size);
   }, []);
 
   /** (Re)send everything not yet acknowledged, each with its current age. */
@@ -349,6 +362,7 @@ export default function LiveInterviewRoom({ interviewId }) {
         if (data.peer_present) createPeer();
         sendMediaState();
         flushPending();
+        retryUploads();
         // Catch up on lines/alerts stored while this socket was down.
         api(`/live-interviews/${interviewId}`).then((fresh) => {
           setTranscript((current) => mergeTranscript(current, fresh.transcript));
@@ -404,7 +418,7 @@ export default function LiveInterviewRoom({ interviewId }) {
       default:
         break;
     }
-  }, [closePeer, countUnsent, createPeer, finishLocally, flushPending, interviewId, onSignal, sendMediaState, showToast, stopMedia]);
+  }, [closePeer, countUnsent, createPeer, finishLocally, flushPending, interviewId, onSignal, retryUploads, sendMediaState, showToast, stopMedia]);
 
   const connect = useCallback(async () => {
     setError("");
@@ -567,7 +581,69 @@ export default function LiveInterviewRoom({ interviewId }) {
   };
 
   // ------------------------------------------------------------------ transcript
+  /** Upload one speech clip; retried with back-off until stored or clearly refused. */
+  const uploadClip = useCallback(async (id) => {
+    const clip = uploadsRef.current.get(id);
+    if (!clip || clip.inFlight) return;
+    clip.inFlight = true;
+    const form = new FormData();
+    form.append("id", id);
+    form.append("language", clip.language);
+    form.append("ago_ms", String(Math.max(0, Date.now() - clip.at)));
+    form.append("duration_ms", String(clip.durationMs));
+    form.append("browser_text", clip.browserText || "");
+    form.append("audio", clip.blob, `speech.${clip.extension}`);
+    try {
+      const result = await api(`/live-interviews/${interviewId}/speech`, { method: "POST", form });
+      uploadsRef.current.delete(id);
+      if (result?.entry) setTranscript((current) => mergeTranscript(current, [result.entry]));
+    } catch (e) {
+      clip.inFlight = false;
+      clip.attempts += 1;
+      const status = Number(e?.status) || 0;
+      const refused = status >= 400 && status < 500 && status !== 408 && status !== 429;
+      if (refused || clip.attempts >= MAX_UPLOAD_ATTEMPTS) {
+        uploadsRef.current.delete(id);
+      } else {
+        clearTimeout(clip.timer);
+        clip.timer = setTimeout(() => uploadClip(id), Math.min(30000, 1000 * 2 ** clip.attempts));
+      }
+    } finally {
+      countUnsent();
+    }
+  }, [countUnsent, interviewId]);
+
+  const retryUploads = useCallback(() => {
+    for (const [id, clip] of uploadsRef.current) {
+      clearTimeout(clip.timer);
+      uploadClip(id);
+    }
+  }, [uploadClip]);
+
+  const onClip = useCallback((recorded) => {
+    const id = newEventId();
+    const browserText = `${browserTextRef.current} ${myInterimRef.current}`.replace(/\s+/g, " ").trim();
+    browserTextRef.current = "";
+    uploadsRef.current.set(id, {
+      ...recorded,
+      at: recorded.startedAt || Date.now(),
+      language: speechLang,
+      browserText,
+      attempts: 0,
+      inFlight: false,
+      timer: 0,
+    });
+    countUnsent();
+    uploadClip(id);
+  }, [countUnsent, speechLang, uploadClip]);
+
   const onFinal = useCallback((text, meta = {}) => {
+    if (serverStt) {
+      // Whisper produces the stored line; the caption is kept as its fallback.
+      browserTextRef.current = `${browserTextRef.current} ${text}`.trim();
+      setMyInterim("");
+      return;
+    }
     const id = newEventId();
     const at = Number(meta.startedAt) || Date.now();
     const payload = { text, language: speechLang };
@@ -575,9 +651,10 @@ export default function LiveInterviewRoom({ interviewId }) {
     send("transcript:new_entry", { ...payload, id, ago_ms: Date.now() - at });
     countUnsent();
     setMyInterim("");
-  }, [countUnsent, send, speechLang]);
+  }, [countUnsent, send, serverStt, speechLang]);
 
   const onInterim = useCallback((text) => {
+    myInterimRef.current = text;
     setMyInterim(text);
     const now = Date.now();
     if (!text || now - lastInterimSentRef.current > 400) {
@@ -586,12 +663,27 @@ export default function LiveInterviewRoom({ interviewId }) {
     }
   }, [send]);
 
+  const transcribing = inCall && micOn && transcriptOn;
+  // Browser recognition: the transcript itself in "browser" mode, live captions in "server" mode.
   const speech = useLiveTranscriber({
-    enabled: inCall && micOn && transcriptOn,
+    enabled: transcribing && !(serverStt && MOBILE),
     language: speechLang,
     onFinal,
     onInterim,
   });
+  const micTrack = localStream?.getAudioTracks()[0] || null;
+  const clips = useSpeechSegments({ track: micTrack, enabled: serverStt && transcribing, onClip });
+  const speechStatus = serverStt ? clips.status : speech.status;
+  const restartSpeech = useCallback(() => {
+    speech.restart();
+    clips.restart();
+    retryUploads();
+  }, [clips, retryUploads, speech]);
+
+  // Drop pending retries when the room is left for good.
+  useEffect(() => () => {
+    for (const clip of uploadsRef.current.values()) clearTimeout(clip.timer);
+  }, []);
 
   useEffect(() => {
     transcriptEndRef.current?.scrollIntoView?.({ block: "end" });
@@ -766,7 +858,9 @@ export default function LiveInterviewRoom({ interviewId }) {
           </div>
           <ul className="li-consent-list">
             <li><CameraIcon /><span>Your camera and microphone connect directly to the interviewer&apos;s browser. The video is not recorded or stored.</span></li>
-            <li><TranscriptIcon /><span>What both of you say is converted to text by your browser&apos;s speech recognition and saved as an interview transcript the company can review. In Chrome and Edge the browser vendor processes the audio to produce the text.</span></li>
+            <li><TranscriptIcon /><span>What both of you say is saved as an interview transcript the company can review. {info?.transcription === "server"
+              ? "Your browser records each phrase you speak and sends it to our server, which has it converted to text by a speech-recognition service (Groq Whisper). The audio is deleted right after; only the text is kept. Your browser's speech recognition also shows live captions, and in Chrome and Edge the browser vendor processes that audio."
+              : "Your browser's speech recognition converts speech to text; in Chrome and Edge the browser vendor processes the audio to produce the text."}</span></li>
             <li><ShieldIcon /><span>During the call your browser checks, on your device only, whether a face is visible, whether more than one face is visible, whether you look away for a long time, and when you leave and return to this tab. These observations are shown to the interviewer and saved with a timestamp.</span></li>
             <li><CheckIcon size={22} /><span>They are advisory notes for a human. They never score, fail or reject you, and nothing about emotions, personality or appearance is analysed.</span></li>
             <li><RefreshIcon size={22} /><span>The transcript and observations are kept for {info?.retention_days || 90} days at most, are included in your data export and are deleted with your account.</span></li>
@@ -1009,8 +1103,8 @@ export default function LiveInterviewRoom({ interviewId }) {
                   <li ref={transcriptEndRef} aria-hidden="true" />
                 </ol>
                 <div className="li-transcript-tools">
-                  <SpeechStatus status={speech.status} micOn={micOn} transcriptOn={transcriptOn}
-                                unsent={unsent} socketOpen={socketState === "open"} onRestart={speech.restart} />
+                  <SpeechStatus status={speechStatus} micOn={micOn} transcriptOn={transcriptOn} server={serverStt}
+                                unsent={unsent} socketOpen={socketState === "open"} onRestart={restartSpeech} />
                   <div className="li-tool-row">
                     <label className="li-select">
                       <span>I speak</span>
@@ -1047,7 +1141,7 @@ export default function LiveInterviewRoom({ interviewId }) {
 
       <footer className="li-callbar" role="toolbar" aria-label="Call controls">
         <div className="li-callbar-side">
-          <SpeechChip status={speech.status} micOn={micOn} transcriptOn={transcriptOn} />
+          <SpeechChip status={speechStatus} micOn={micOn} transcriptOn={transcriptOn} />
         </div>
         <div className="li-callbar-main">
           <CallButton label={micOn ? "Mute microphone" : "Unmute microphone"} caption={micOn ? "Mute" : "Unmute"}
@@ -1173,18 +1267,28 @@ function SpeechChip({ status, micOn, transcriptOn }) {
   else if (!micOn) { text = "Muted · not transcribing"; }
   else if (status === "listening") { text = "Transcribing"; state = "on"; }
   else if (status === "blocked") { text = "Transcription blocked"; state = "warn"; }
+  else if (status === "error") { text = "Recorder stopped · restart in the panel"; state = "warn"; }
   else { text = "Starting transcription…"; state = "pending"; }
   return <span className="li-speech-chip" data-state={state}><i aria-hidden="true" />{text}</span>;
 }
 
-function SpeechStatus({ status, micOn, transcriptOn, unsent, socketOpen, onRestart }) {
+function SpeechStatus({ status, micOn, transcriptOn, server, unsent, socketOpen, onRestart }) {
   let text = "";
   let tone = "muted";
   let canRestart = false;
   if (status === "unsupported") { text = "Transcription needs Chrome or Edge."; tone = "warn"; }
   else if (!transcriptOn) text = "Transcription paused. Turn on “Transcribe me” to save what you say.";
   else if (!micOn) text = "You are muted, so nothing is transcribed.";
-  else if (status === "listening") { text = "Listening. What you say is saved to the transcript."; tone = "ok"; }
+  else if (status === "listening") {
+    text = server
+      ? "Listening. Each phrase is transcribed on the server (Whisper) and saved."
+      : "Listening. What you say is saved to the transcript.";
+    tone = "ok";
+  } else if (status === "error") {
+    text = "The microphone recorder stopped.";
+    tone = "warn";
+    canRestart = true;
+  }
   else if (status === "blocked") {
     text = "The browser blocked speech recognition. Allow microphone access for this site, then restart.";
     tone = "warn";
@@ -1195,7 +1299,7 @@ function SpeechStatus({ status, micOn, transcriptOn, unsent, socketOpen, onResta
       <i aria-hidden="true" />
       <span>
         {text}
-        {unsent > 0 && <em> {unsent} line{unsent === 1 ? "" : "s"} waiting to {socketOpen ? "be saved" : "send when the connection returns"}.</em>}
+        {unsent > 0 && <em> {unsent} phrase{unsent === 1 ? "" : "s"} {server ? "being transcribed" : socketOpen ? "waiting to be saved" : "will send when the connection returns"}…</em>}
       </span>
       {canRestart && (
         <button type="button" className="li-link" onClick={onRestart}><RefreshIcon size={14} /> Restart</button>

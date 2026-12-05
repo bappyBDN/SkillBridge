@@ -123,3 +123,28 @@ export const SEVERITY_LABELS = Object.freeze({ low: "Low", medium: "Medium", hig
 export function speechRecognitionAvailable(win = globalThis.window) {
   return Boolean(win && (win.SpeechRecognition || win.webkitSpeechRecognition));
 }
+
+/**
+ * Phrase segmentation for server transcription (pure, unit-tested).
+ * A clip is cut after a pause, so every upload is one phrase; very long
+ * speech is cut at the next short pause (or hard at the max) so captions
+ * never lag far behind.
+ */
+export const SEGMENT_RULES = Object.freeze({
+  speechLevel: 0.12,     // same speech threshold as the Voice AI interview recorder
+  silenceCutMs: 900,     // pause that ends a phrase
+  shortPauseMs: 250,     // pause good enough to cut a long phrase
+  softMaxMs: 20000,
+  hardMaxMs: 30000,
+  minSpeechMs: 350,      // less than this is a cough/click, not worth a Whisper call
+  idleRestartMs: 15000,  // recycle a clip that has heard nothing
+});
+
+/** "continue" | "cut" (upload this clip) | "recycle" (drop it, start fresh). */
+export function segmentDecision({ speechMs, silenceMs, clipMs }, rules = SEGMENT_RULES) {
+  if (speechMs <= 0) return clipMs >= rules.idleRestartMs ? "recycle" : "continue";
+  if (clipMs >= rules.hardMaxMs) return speechMs >= rules.minSpeechMs ? "cut" : "recycle";
+  if (silenceMs >= rules.silenceCutMs) return speechMs >= rules.minSpeechMs ? "cut" : "recycle";
+  if (clipMs >= rules.softMaxMs && silenceMs >= rules.shortPauseMs) return "cut";
+  return "continue";
+}

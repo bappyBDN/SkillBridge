@@ -1722,7 +1722,7 @@ def _audio_seconds(audio: bytes, audio_ms: float = 0) -> float:
 
 
 def _transcribe(audio: bytes, filename: str, content_type: str, language: str,
-                audio_ms: float = 0) -> str:
+                audio_ms: float = 0, purpose: str = "ai_interview_stt") -> str:
     """Groq Whisper (server-side). Returns "" when not configured or on failure.
 
     Spend is reserved and settled in the AI usage ledger (NFR-11); when the
@@ -1739,7 +1739,7 @@ def _transcribe(audio: bytes, filename: str, content_type: str, language: str,
     data = {"model": model, "response_format": "json", "temperature": "0"}
     data["language"] = "bn" if language.startswith("bn") else "en"
     seconds = _audio_seconds(audio, audio_ms)
-    reservation = ai_routing.reserve_media("groq", model, "stt", seconds, "ai_interview_stt")
+    reservation = ai_routing.reserve_media("groq", model, "stt", seconds, purpose)
     if not reservation:
         log.warning("Groq transcription skipped: AI budget exhausted or ledger unavailable")
         return ""
