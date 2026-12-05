@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "./api.js";
 import { formatMeetingTime } from "./interviewMedia.js";
-import { formatOffset } from "./liveInterview.js";
+import { eventTime, formatDuration, RETURN_FOR, RETURN_TYPES } from "./liveInterview.js";
 import LiveIntegrityBadge from "./LiveIntegrityBadge.jsx";
 import "./live-interview.css";
 
@@ -92,11 +92,15 @@ export default function LiveInterviewReport({ applicationId, live }) {
                   <ol className="li-transcript">
                     {report.transcript.map((entry) => (
                       <li key={entry.id} className={"li-line " + (entry.role === "INTERVIEWER" ? "question" : "answer")}>
-                        <span className="li-who">
-                          {entry.role === "INTERVIEWER" ? "Interviewer · Question" : "Candidate · Answer"}
-                          {startedAt > 0 && <time>{formatOffset(entry.created_at - startedAt)}</time>}
-                        </span>
-                        <p lang={entry.language === "bn-BD" ? "bn" : "en"}>{entry.text}</p>
+                        <span className="li-avatar sm">{entry.role === "INTERVIEWER" ? "I" : "C"}</span>
+                        <div className="li-bubble">
+                          <span className="li-who">
+                            {entry.role === "INTERVIEWER" ? "Interviewer" : "Candidate"}
+                            <span className="li-kind">{entry.role === "INTERVIEWER" ? "Question" : "Answer"}</span>
+                            <EventTime at={entry.created_at} startedAt={startedAt} />
+                          </span>
+                          <p lang={entry.language === "bn-BD" ? "bn" : "en"}>{entry.text}</p>
+                        </div>
                       </li>
                     ))}
                     {!report.transcript.length && <li className="li-empty">No transcript was captured.</li>}
@@ -106,23 +110,47 @@ export default function LiveInterviewReport({ applicationId, live }) {
                   </p>
                   <h4>Proctoring integrity log</h4>
                   <p className="cr-footnote">{report.integrity?.note}</p>
-                  <ol className="li-alerts">
-                    {report.alerts.map((alert) => (
-                      <li key={alert.id} data-severity={alert.severity} data-review={alert.review_status}>
-                        <strong>{alert.message}</strong>
-                        <small>
-                          {startedAt > 0 ? formatOffset(alert.created_at - startedAt) : new Date(alert.created_at * 1000).toLocaleString()}
-                          {" · "}{alert.severity}
-                          {alert.review_status !== "unreviewed" && ` · ${alert.review_status}`}
-                        </small>
-                        <span className="li-review-actions">
-                          <button type="button" className="cr-outline-btn" onClick={() => review(alert.id, "dismissed")}
-                                  disabled={alert.review_status === "dismissed"}>Dismiss</button>
-                          <button type="button" className="cr-outline-btn" onClick={() => review(alert.id, "confirmed")}
-                                  disabled={alert.review_status === "confirmed"}>Confirm</button>
-                        </span>
-                      </li>
-                    ))}
+                  <ol className="li-timeline">
+                    {report.alerts.map((alert) => {
+                      const isReturn = RETURN_TYPES.includes(alert.type);
+                      const isLeave = Boolean(RETURN_FOR[alert.type]);
+                      const returnedAt = alert.detail?.returned_at;
+                      const { offset, clock } = eventTime(alert.created_at, startedAt);
+                      return (
+                        <li key={alert.id} className="li-tl-item" data-severity={isReturn ? "ok" : alert.severity}
+                            data-review={alert.review_status}>
+                          <span className="li-tl-dot" aria-hidden="true">{isReturn ? "↩" : isLeave ? "↪" : "!"}</span>
+                          <div className="li-tl-body">
+                            <strong>{alert.message}</strong>
+                            <span className="li-tl-time">
+                              {offset && <time>{offset}</time>}
+                              <time>{clock}</time>
+                              {!isReturn && alert.severity !== "info" && <span className="li-sev">{alert.severity}</span>}
+                              {alert.review_status !== "unreviewed" && <span className="li-sev">{alert.review_status}</span>}
+                            </span>
+                            {isLeave && returnedAt && (
+                              <span className="li-tl-note">
+                                Away {formatDuration(alert.duration_ms)} · returned at {eventTime(returnedAt, startedAt).clock}
+                              </span>
+                            )}
+                            {isLeave && !returnedAt && (
+                              <span className="li-tl-note">No return was recorded (the call ended or the page was closed)</span>
+                            )}
+                            {!isLeave && !isReturn && alert.duration_ms > 0 && (
+                              <span className="li-tl-note">Lasted at least {formatDuration(alert.duration_ms)}</span>
+                            )}
+                            {!isReturn && (
+                              <span className="li-review-actions">
+                                <button type="button" className="cr-outline-btn" onClick={() => review(alert.id, "dismissed")}
+                                        disabled={alert.review_status === "dismissed"}>Dismiss</button>
+                                <button type="button" className="cr-outline-btn" onClick={() => review(alert.id, "confirmed")}
+                                        disabled={alert.review_status === "confirmed"}>Confirm</button>
+                              </span>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
                     {!report.alerts.length && <li className="li-empty">No proctoring alerts were raised.</li>}
                   </ol>
                 </div>
@@ -133,4 +161,9 @@ export default function LiveInterviewReport({ applicationId, live }) {
       )}
     </section>
   );
+}
+
+function EventTime({ at, startedAt }) {
+  const { offset, clock } = eventTime(at, startedAt);
+  return <time title={clock}>{offset ? `${offset} · ${clock}` : clock}</time>;
 }

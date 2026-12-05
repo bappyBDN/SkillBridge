@@ -11,9 +11,75 @@ export const SPEECH_LANGUAGES = Object.freeze([
 
 /** Only these observations may be sent; the server re-validates and rates them. */
 export const PROCTOR_TYPES = Object.freeze([
-  "tab_hidden", "window_blur", "face_absent", "multiple_faces",
+  "tab_hidden", "window_blur", "tab_visible", "window_blur_end",
+  "face_absent", "multiple_faces",
   "head_turned", "gaze_away", "camera_lost", "camera_analysis_unavailable",
 ]);
+
+/** Leave event -> the event that closes it when the candidate comes back. */
+export const RETURN_FOR = Object.freeze({ tab_hidden: "tab_visible", window_blur: "window_blur_end" });
+export const RETURN_TYPES = Object.freeze(Object.values(RETURN_FOR));
+
+/** 32-hex id, generated in the browser so a resend after a reconnect is stored once. */
+export function newEventId(cryptoImpl = globalThis.crypto) {
+  if (cryptoImpl?.getRandomValues) {
+    const bytes = cryptoImpl.getRandomValues(new Uint8Array(16));
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  let out = "";
+  while (out.length < 32) out += Math.floor(Math.random() * 16).toString(16);
+  return out;
+}
+
+/** "18 s", "2 min 5 s". */
+export function formatDuration(ms) {
+  const total = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  if (total < 60) return `${total} s`;
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return s ? `${m} min ${s} s` : `${m} min`;
+}
+
+/** Wall-clock time of a stored (epoch seconds) timestamp, e.g. "3:04:12 PM". */
+export function formatClockTime(epochSeconds, locale) {
+  const value = Number(epochSeconds);
+  if (!value) return "";
+  return new Date(value * 1000).toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit", second: "2-digit" });
+}
+
+/**
+ * "12:03 into the call · 3:04:12 PM" pieces for an event. ``offset`` is empty
+ * when the call start is unknown (or the event happened before it).
+ */
+export function eventTime(epochSeconds, startedAt, locale) {
+  const at = Number(epochSeconds) || 0;
+  const start = Number(startedAt) || 0;
+  return {
+    offset: start && at >= start - 1 ? formatOffset(at - start) : "",
+    clock: formatClockTime(at, locale),
+  };
+}
+
+/** Alerts newest first, de-duplicated by id (updates replace the old copy). */
+export function mergeAlerts(current, incoming) {
+  const byId = new Map();
+  for (const alert of [...(current || []), ...(incoming || [])]) {
+    if (alert && alert.id) byId.set(alert.id, { ...(byId.get(alert.id) || {}), ...alert });
+  }
+  return [...byId.values()].sort((a, b) => Number(b.created_at) - Number(a.created_at));
+}
+
+/**
+ * The leave event the candidate has not come back from yet, or null.
+ * Only the most recent leave counts: an older unclosed one was interrupted
+ * by a reload or disconnect.
+ */
+export function openAwayEpisode(alerts) {
+  const leaves = (alerts || []).filter((a) => RETURN_FOR[a.type]);
+  if (!leaves.length) return null;
+  const latest = leaves.reduce((a, b) => (Number(b.created_at) > Number(a.created_at) ? b : a));
+  return latest.detail?.returned_at ? null : latest;
+}
 
 /** Hash route of a room: #/interview/room/<32-hex id>. */
 export function roomIdFromHash(hash) {

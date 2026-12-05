@@ -136,10 +136,18 @@ def test_live_session_relays_signals_transcript_and_alerts():
     _consent(candidate, iid)
     with client.websocket_connect(f"/api/live-interviews/{iid}/ws?ticket={_ticket(owner, iid)}") as rec:
         joined = rec.receive_json()
-        assert joined == {"event": "room:joined", "data": {"role": "INTERVIEWER", "peer_present": False}}
+        assert joined["event"] == "room:joined"
+        assert joined["data"]["role"] == "INTERVIEWER" and joined["data"]["peer_present"] is False
+        assert joined["data"]["started_at"] is None
+        assert abs(joined["data"]["server_time"] - time.time()) < 5
         with client.websocket_connect(f"/api/live-interviews/{iid}/ws?ticket={_ticket(candidate, iid)}") as cand:
-            assert cand.receive_json()["data"] == {"role": "CANDIDATE", "peer_present": True}
-            assert rec.receive_json() == {"event": "peer:joined", "data": {"role": "CANDIDATE"}}
+            cand_joined = cand.receive_json()["data"]
+            assert cand_joined["role"] == "CANDIDATE" and cand_joined["peer_present"] is True
+            started_at = cand_joined["started_at"]
+            assert started_at and abs(started_at - time.time()) < 5
+            # The first participant learns the shared start time too (call clock + offsets).
+            assert rec.receive_json() == {"event": "peer:joined",
+                                          "data": {"role": "CANDIDATE", "started_at": started_at}}
             assert main.one("SELECT status FROM live_interviews WHERE id=?", (iid,))["status"] == "live"
 
             # WebRTC signaling is relayed to the other peer untouched.
@@ -166,12 +174,12 @@ def test_live_session_relays_signals_transcript_and_alerts():
             alert = rec.receive_json()
             assert alert["event"] == "proctor:alert"
             assert alert["data"]["type"] == "tab_hidden"
-            assert alert["data"]["message"] == "Candidate switched tabs or minimised the window"
-            # Cooldown: a repeat inside the window is dropped; below-threshold faces too.
-            cand.send_json({"event": "proctor:alert", "data": {"type": "tab_hidden"}})
+            assert alert["data"]["message"] == "Candidate left the interview tab (switched tabs or minimised the browser)"
+            # Camera cooldown: a repeat inside the window is dropped; below-threshold faces too.
             cand.send_json({"event": "proctor:alert", "data": {"type": "face_absent", "duration_ms": 500}})
             cand.send_json({"event": "proctor:alert", "data": {"type": "multiple_faces", "duration_ms": 3000}})
             assert rec.receive_json()["data"]["type"] == "multiple_faces"
+            cand.send_json({"event": "proctor:alert", "data": {"type": "multiple_faces", "duration_ms": 3000}})
             # An interviewer cannot inject alerts, unknown types are ignored.
             rec.send_json({"event": "proctor:alert", "data": {"type": "tab_hidden"}})
             cand.send_json({"event": "proctor:alert", "data": {"type": "emotion_sad"}})
@@ -202,7 +210,7 @@ def test_interviewer_can_end_over_rest_and_review_alerts():
     owner, _cid, candidate, _jid, aid = _setup()
     iid = _room(owner, aid)
     assert client.post(f"/api/live-interviews/{iid}/end", headers=headers(candidate)).status_code == 403
-    alert = live_interview._save_alert(iid, "multiple_faces", 5000, {})
+    alert, _new = live_interview._save_alert(iid, "multiple_faces", 5000, {})
     ended = client.post(f"/api/live-interviews/{iid}/end", headers=headers(owner))
     assert ended.status_code == 200 and ended.json()["status"] == "completed"
     assert client.post(f"/api/live-interviews/{iid}/end", headers=headers(owner)).json()["status"] == "completed"
@@ -244,7 +252,7 @@ def test_export_and_account_deletion_cover_live_interviews():
     owner, _cid, candidate, _jid, aid = _setup()
     iid = _room(owner, aid)
     live_interview._save_transcript(iid, "CANDIDATE", "My answer", "en-US")
-    live_interview._save_alert(iid, "tab_hidden", 0, {})
+    live_interview._save_alert(iid, "tab_hidden", 0, {})[0]
     export = client.get("/api/me/export", headers=headers(candidate)).json()
     room = next(r for r in export["live_interviews"] if r["id"] == iid)
     assert room["transcript"][0]["text"] == "My answer"
@@ -265,3 +273,99 @@ def test_retention_purges_content_of_finished_rooms():
     assert main.one("SELECT 1 AS n FROM live_interview_transcripts WHERE interview_id=?", (iid,)) is None
     row = main.one("SELECT status,content_purged_at FROM live_interviews WHERE id=?", (iid,))
     assert row["status"] == "completed" and row["content_purged_at"]
+
+
+def test_events_are_dated_when_they_happened_not_when_they_arrived():
+    owner, _cid, candidate, _jid, aid = _setup()
+    iid = _room(owner, aid)
+    _consent(candidate, iid)
+    with client.websocket_connect(f"/api/live-interviews/{iid}/ws?ticket={_ticket(owner, iid)}") as rec:
+        rec.receive_json()
+        with client.websocket_connect(f"/api/live-interviews/{iid}/ws?ticket={_ticket(candidate, iid)}") as cand:
+            cand.receive_json()
+            rec.receive_json()
+            # A line queued for 20 s during a reconnect keeps the time it was spoken.
+            before = time.time()
+            cand.send_json({"event": "transcript:new_entry",
+                            "data": {"text": "I built it in React.", "ago_ms": 20000}})
+            entry = rec.receive_json()["data"]
+            cand.receive_json()
+            assert before - 21 < entry["created_at"] < before - 19
+            # A face_absent that fired after 6 s is dated at the start of the 6 s.
+            before = time.time()
+            cand.send_json({"event": "proctor:alert",
+                            "data": {"type": "face_absent", "duration_ms": 6000, "ago_ms": 1000}})
+            alert = rec.receive_json()["data"]
+            assert before - 7.5 < alert["created_at"] < before - 6.5
+            # Absurd delays are clamped to 30 minutes, negative ones to zero.
+            cand.send_json({"event": "transcript:new_entry", "data": {"text": "x", "ago_ms": -5000}})
+            assert rec.receive_json()["data"]["created_at"] <= time.time()
+            cand.receive_json()
+
+
+def test_resent_lines_and_alerts_are_stored_once():
+    owner, _cid, candidate, _jid, aid = _setup()
+    iid = _room(owner, aid)
+    _consent(candidate, iid)
+    line_id, alert_id = "a" * 32, "b" * 32
+    with client.websocket_connect(f"/api/live-interviews/{iid}/ws?ticket={_ticket(owner, iid)}") as rec:
+        rec.receive_json()
+        with client.websocket_connect(f"/api/live-interviews/{iid}/ws?ticket={_ticket(candidate, iid)}") as cand:
+            cand.receive_json()
+            rec.receive_json()
+            for _ in range(2):
+                cand.send_json({"event": "transcript:new_entry", "data": {"id": line_id, "text": "Hello"}})
+                assert cand.receive_json()["data"]["id"] == line_id  # echo = acknowledgement
+                assert rec.receive_json()["data"]["id"] == line_id
+            cand.send_json({"event": "proctor:alert", "data": {"id": alert_id, "type": "tab_hidden"}})
+            assert cand.receive_json() == {"event": "proctor:ack", "data": {"id": alert_id}}
+            assert rec.receive_json()["data"]["id"] == alert_id
+            cand.send_json({"event": "proctor:alert", "data": {"id": alert_id, "type": "tab_hidden"}})
+            assert cand.receive_json() == {"event": "proctor:ack", "data": {"id": alert_id}}
+            # The interviewer is not notified twice.
+            cand.send_json({"event": "ping", "data": {}})
+            assert cand.receive_json()["event"] == "pong"
+    assert main.one("SELECT COUNT(*) AS n FROM live_interview_transcripts WHERE interview_id=?", (iid,))["n"] == 1
+    assert main.one("SELECT COUNT(*) AS n FROM live_interview_proctor_events WHERE interview_id=?", (iid,))["n"] == 1
+
+
+def test_every_tab_switch_and_return_is_recorded_with_its_duration():
+    owner, _cid, candidate, _jid, aid = _setup()
+    iid = _room(owner, aid)
+    _consent(candidate, iid)
+    with client.websocket_connect(f"/api/live-interviews/{iid}/ws?ticket={_ticket(owner, iid)}") as rec:
+        rec.receive_json()
+        with client.websocket_connect(f"/api/live-interviews/{iid}/ws?ticket={_ticket(candidate, iid)}") as cand:
+            cand.receive_json()
+            rec.receive_json()
+            for n in range(2):  # two quick switches: neither is lost to a cooldown
+                leave_id, back_id = f"{n}" * 32, f"{n + 5}" * 32
+                cand.send_json({"event": "proctor:alert",
+                                "data": {"id": leave_id, "type": "tab_hidden", "ago_ms": 8000}})
+                cand.receive_json()
+                left = rec.receive_json()["data"]
+                assert left["type"] == "tab_hidden" and left["severity"] == "low"
+                cand.send_json({"event": "proctor:alert",
+                                "data": {"id": back_id, "type": "tab_visible", "start_id": leave_id,
+                                         "duration_ms": 8000}})
+                cand.receive_json()
+                back = rec.receive_json()
+                assert back["event"] == "proctor:alert"
+                assert back["data"]["type"] == "tab_visible" and back["data"]["severity"] == "info"
+                assert back["data"]["message"] == "Candidate returned to the interview tab after 8 s away"
+                update = rec.receive_json()
+                assert update["event"] == "proctor:update" and update["data"]["id"] == leave_id
+                assert 7000 < update["data"]["duration_ms"] < 9500
+                assert update["data"]["detail"]["returned_at"] == back["data"]["created_at"]
+            # A return cannot close an event of another kind or another room.
+            cand.send_json({"event": "proctor:alert",
+                            "data": {"type": "window_blur_end", "start_id": "0" * 32, "duration_ms": 1000}})
+            assert rec.receive_json()["data"]["type"] == "window_blur_end"
+            cand.send_json({"event": "ping", "data": {}})
+            cand.receive_json()
+    report = client.get(f"/api/company/applications/{aid}/live-interview", headers=headers(owner)).json()
+    types = [a["type"] for a in report["alerts"]]
+    assert types.count("tab_hidden") == 2 and types.count("tab_visible") == 2
+    # Returns are context, not observations: they do not add to the count or the label.
+    assert report["integrity"]["event_count"] == 2
+    assert report["integrity"]["counts"] == {"tab_hidden": 2}

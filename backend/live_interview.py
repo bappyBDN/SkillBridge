@@ -67,19 +67,31 @@ TICKET_TTL_SECONDS = 120
 MAX_TEXT_CHARS = 2000
 MAX_INTERIM_CHARS = 600
 MAX_TRANSCRIPT_ENTRIES = 3000
-MAX_PROCTOR_EVENTS = 200
+MAX_PROCTOR_EVENTS = 400
 MAX_MESSAGE_BYTES = 64 * 1024
 PROCTOR_COOLDOWN_SECONDS = 15
+# How far back a client may date an event (it measures the delay itself, on
+# its own monotonic clock, so client/server clock skew never matters).
+MAX_EVENT_AGE_MS = 30 * 60 * 1000
 
 # Browser-reported observations the candidate client may send. Severity is
 # always recomputed on the server (interview_integrity.evaluate_event).
 PROCTOR_TYPES = (
-    "tab_hidden", "window_blur", "face_absent", "multiple_faces",
+    "tab_hidden", "window_blur", "tab_visible", "window_blur_end",
+    "face_absent", "multiple_faces",
     "head_turned", "gaze_away", "camera_lost", "camera_analysis_unavailable",
 )
+# "Away" episodes: the candidate left the interview tab / window, then came back.
+# Every leave is recorded (no cooldown) and its return is recorded too, so the
+# interviewer sees when the candidate left, when they returned and for how long.
+RETURN_FOR = {"tab_hidden": "tab_visible", "window_blur": "window_blur_end"}
+RETURN_TYPES = tuple(RETURN_FOR.values())
+EPISODE_TYPES = tuple(RETURN_FOR) + RETURN_TYPES
 ALERT_MESSAGES = {
-    "tab_hidden": "Candidate switched tabs or minimised the window",
-    "window_blur": "Candidate's interview window lost focus",
+    "tab_hidden": "Candidate left the interview tab (switched tabs or minimised the browser)",
+    "window_blur": "Candidate left the interview window (another app or window was focused)",
+    "tab_visible": "Candidate returned to the interview tab",
+    "window_blur_end": "Candidate returned to the interview window",
     "face_absent": "No face detected on the candidate's camera",
     "multiple_faces": "Multiple faces detected on the candidate's camera",
     "head_turned": "Candidate looking away from the screen",
@@ -190,6 +202,38 @@ def _role_for(user: dict, interview: dict) -> str:
     raise HTTPException(404, "Interview room not found")
 
 
+def _valid_id(value) -> Optional[str]:
+    """A client-generated 32-hex id (makes resends after a reconnect idempotent)."""
+    text = str(value or "").strip().lower()
+    return text if len(text) == 32 and all(c in "0123456789abcdef" for c in text) else None
+
+
+def _occurred_at(now: float, ago_ms) -> float:
+    """When the event happened: server receive time minus the client-measured delay."""
+    try:
+        ago = float(ago_ms or 0)
+    except (TypeError, ValueError):
+        ago = 0.0
+    if ago != ago:  # NaN
+        ago = 0.0
+    return now - max(0.0, min(ago, MAX_EVENT_AGE_MS)) / 1000.0
+
+
+def _duration_text(duration_ms) -> str:
+    seconds = max(0, int(round(float(duration_ms or 0) / 1000.0)))
+    if seconds < 60:
+        return f"{seconds} s"
+    minutes, seconds = divmod(seconds, 60)
+    return f"{minutes} min {seconds} s" if seconds else f"{minutes} min"
+
+
+def _message(kind: str, duration_ms=0) -> str:
+    text = ALERT_MESSAGES.get(kind, kind.replace("_", " "))
+    if kind in RETURN_TYPES and duration_ms:
+        text += f" after {_duration_text(duration_ms)} away"
+    return text
+
+
 def _transcript(interview_id: str) -> List[dict]:
     rows = main.allr(
         "SELECT id,role,kind,text,language,created_at FROM live_interview_transcripts "
@@ -206,18 +250,22 @@ def _events(interview_id: str) -> List[dict]:
     for r in rows:
         item = dict(r)
         item["detail"] = _json(item.get("detail"), {})
-        item["message"] = ALERT_MESSAGES.get(item["type"], item["type"].replace("_", " "))
+        item["message"] = _message(item["type"], item.get("duration_ms"))
         events.append(item)
     return events
 
 
 def integrity_summary(events: List[dict]) -> dict:
-    """Advisory label from stored events (never a score or a decision)."""
-    label = INTEGRITY.trust_label(events)
+    """Advisory label from stored events (never a score or a decision).
+
+    "Returned" events are informational context for a leave event, not
+    observations of their own, so they are not counted."""
+    observations = [e for e in events if e.get("type") not in RETURN_TYPES]
+    label = INTEGRITY.trust_label(observations)
     after = label["after_review"]
     return {
         "label": after["label"], "points": after["points"], "counts": after["counts"],
-        "reasons": after["reasons"], "event_count": len(events),
+        "reasons": after["reasons"], "event_count": len(observations),
         "rule_version": label["rule_version"], "advisory": True, "note": ADVISORY_NOTE,
     }
 
@@ -545,34 +593,94 @@ def _mark_live(interview_id: str) -> None:
              "WHERE id=? AND status='scheduled'", (now, now, interview_id))
 
 
-def _save_transcript(interview_id: str, role: str, text: str, language: str) -> Optional[dict]:
+def _started_at(interview_id: str) -> Optional[float]:
+    row = main.one("SELECT started_at FROM live_interviews WHERE id=?", (interview_id,))
+    return float(row["started_at"]) if row and row["started_at"] is not None else None
+
+
+def _existing(table: str, entry_id: Optional[str], interview_id: str):
+    """(row or None, usable id). A client id already used by another room is replaced."""
+    if not entry_id:
+        return None, uuid.uuid4().hex
+    row = main.one(f"SELECT * FROM {table} WHERE id=?", (entry_id,))
+    if row is None:
+        return None, entry_id
+    if row["interview_id"] == interview_id:
+        return dict(row), entry_id
+    return None, uuid.uuid4().hex
+
+
+def _save_transcript(interview_id: str, role: str, text: str, language: str,
+                     entry_id=None, ago_ms=0) -> Optional[dict]:
+    """Store one finalized line. Idempotent on the client id; dated when it was spoken."""
+    existing, entry_id = _existing("live_interview_transcripts", _valid_id(entry_id), interview_id)
+    if existing:
+        return {k: existing[k] for k in ("id", "role", "kind", "text", "language", "created_at")}
     count = main.one("SELECT COUNT(*) AS n FROM live_interview_transcripts WHERE interview_id=?", (interview_id,))
     if int(count["n"] or 0) >= MAX_TRANSCRIPT_ENTRIES:
         return None
-    entry = {"id": uuid.uuid4().hex, "role": role, "kind": KIND_FOR_ROLE[role], "text": text,
-             "language": language if language in LANGUAGES else "en-US", "created_at": _now()}
+    entry = {"id": entry_id, "role": role, "kind": KIND_FOR_ROLE[role], "text": text,
+             "language": language if language in LANGUAGES else "en-US",
+             "created_at": _occurred_at(_now(), ago_ms)}
     main.run("INSERT INTO live_interview_transcripts(id,interview_id,role,kind,text,language,created_at) "
              "VALUES (?,?,?,?,?,?,?)",
              (entry["id"], interview_id, role, entry["kind"], text, entry["language"], entry["created_at"]))
     return entry
 
 
-def _save_alert(interview_id: str, kind: str, duration_ms, detail) -> Optional[dict]:
+def _event_out(row: dict) -> dict:
+    item = {k: row[k] for k in ("id", "type", "severity", "duration_ms", "review_status", "created_at")}
+    item["detail"] = row["detail"] if isinstance(row["detail"], dict) else _json(row["detail"], {})
+    item["message"] = _message(item["type"], item["duration_ms"])
+    return item
+
+
+def _save_alert(interview_id: str, kind: str, duration_ms, detail, event_id=None, ago_ms=0):
+    """Store one observation, dated when it happened (not when it arrived).
+
+    Camera events report how long the condition had lasted when they fired, so
+    they are dated at its start: ``ago_ms`` (send delay) + ``duration_ms``.
+    Returns ``(event, is_new)``; ``(None, False)`` when dropped."""
+    existing, event_id = _existing("live_interview_proctor_events", _valid_id(event_id), interview_id)
+    if existing:
+        return _event_out(existing), False
     evaluated = INTEGRITY.evaluate_event(kind, duration_ms, detail if isinstance(detail, dict) else {})
     if not evaluated:
-        return None
+        return None, False
     count = main.one("SELECT COUNT(*) AS n FROM live_interview_proctor_events WHERE interview_id=?", (interview_id,))
     if int(count["n"] or 0) >= MAX_PROCTOR_EVENTS:
-        return None
-    event = {"id": uuid.uuid4().hex, "type": kind, "severity": evaluated["severity"],
+        return None, False
+    occurred = _occurred_at(_now(), ago_ms)
+    if kind not in EPISODE_TYPES:
+        occurred -= float(evaluated["duration_ms"] or 0) / 1000.0
+    event = {"id": event_id, "type": kind, "severity": evaluated["severity"],
              "duration_ms": evaluated["duration_ms"], "detail": evaluated["detail"],
-             "review_status": "unreviewed", "created_at": _now(),
-             "message": ALERT_MESSAGES.get(kind, kind)}
+             "review_status": "unreviewed", "created_at": occurred,
+             "message": _message(kind, evaluated["duration_ms"])}
     main.run("INSERT INTO live_interview_proctor_events(id,interview_id,type,severity,duration_ms,detail,"
              "review_status,created_at) VALUES (?,?,?,?,?,?,'unreviewed',?)",
              (event["id"], interview_id, kind, event["severity"], event["duration_ms"],
               json.dumps(event["detail"]), event["created_at"]))
-    return event
+    return event, True
+
+
+def _close_episode(interview_id: str, start_id, returned: dict) -> Optional[dict]:
+    """Copy a return onto its leave event: how long the candidate was away and when they came back."""
+    start_id = _valid_id(start_id)
+    if not start_id:
+        return None
+    row = main.one("SELECT * FROM live_interview_proctor_events WHERE id=? AND interview_id=?",
+                   (start_id, interview_id))
+    if not row or RETURN_FOR.get(row["type"]) != returned["type"]:
+        return None
+    start = dict(row)
+    detail = _json(start.get("detail"), {})
+    duration = max(0.0, (float(returned["created_at"]) - float(start["created_at"])) * 1000.0)
+    detail.update({"returned_at": returned["created_at"], "return_id": returned["id"]})
+    main.run("UPDATE live_interview_proctor_events SET duration_ms=?,detail=? WHERE id=?",
+             (duration, json.dumps(detail), start_id))
+    start.update({"duration_ms": duration, "detail": detail})
+    return _event_out(start)
 
 
 def _still_active(interview_id: str) -> bool:
@@ -598,8 +706,11 @@ async def room_socket(websocket: WebSocket, interview_id: str, ticket: str = "")
     peer_present = HUB.peer(interview_id, other) is not None
     if peer_present:
         await run_in_threadpool(_mark_live, interview_id)
-    await websocket.send_json({"event": "room:joined", "data": {"role": role, "peer_present": peer_present}})
-    await HUB.send(interview_id, other, {"event": "peer:joined", "data": {"role": role}})
+    started_at = await run_in_threadpool(_started_at, interview_id)
+    # server_time lets the browser line its call clock up with stored timestamps.
+    await websocket.send_json({"event": "room:joined", "data": {
+        "role": role, "peer_present": peer_present, "started_at": started_at, "server_time": _now()}})
+    await HUB.send(interview_id, other, {"event": "peer:joined", "data": {"role": role, "started_at": started_at}})
     try:
         while True:
             raw = await websocket.receive_text()
@@ -626,20 +737,36 @@ async def room_socket(websocket: WebSocket, interview_id: str, ticket: str = "")
                 if not text:
                     continue
                 entry = await run_in_threadpool(_save_transcript, interview_id, role, text,
-                                                str(data.get("language") or ""))
+                                                str(data.get("language") or ""), data.get("id"),
+                                                data.get("ago_ms"))
                 if entry:
+                    # The echo to the speaker doubles as the delivery acknowledgement.
                     await HUB.broadcast(interview_id, {"event": "transcript:new_entry", "data": entry})
             elif event == "proctor:alert":
                 kind = str(data.get("type") or "")
                 if role != CANDIDATE or kind not in PROCTOR_TYPES:
                     continue
-                if not HUB.cooled_down(interview_id, kind, _now()):
+                client_id = _valid_id(data.get("id"))
+                ack = {"event": "proctor:ack", "data": {"id": client_id}} if client_id else None
+                # Leave/return episodes are never dropped; camera events keep a cooldown.
+                if kind not in EPISODE_TYPES and not HUB.cooled_down(interview_id, kind, _now()):
+                    if ack:
+                        await websocket.send_json(ack)
                     continue
-                alert = await run_in_threadpool(_save_alert, interview_id, kind,
-                                                data.get("duration_ms"), data.get("detail"))
-                if alert:
+                alert, is_new = await run_in_threadpool(_save_alert, interview_id, kind,
+                                                        data.get("duration_ms"), data.get("detail"),
+                                                        client_id, data.get("ago_ms"))
+                if ack:
+                    # Only the id: the candidate never sees alert content.
+                    await websocket.send_json(ack)
+                if alert and is_new:
                     # Visible only to the interviewer.
                     await HUB.send(interview_id, INTERVIEWER, {"event": "proctor:alert", "data": alert})
+                    if kind in RETURN_TYPES:
+                        updated = await run_in_threadpool(_close_episode, interview_id,
+                                                          data.get("start_id"), alert)
+                        if updated:
+                            await HUB.send(interview_id, INTERVIEWER, {"event": "proctor:update", "data": updated})
             elif event == "room:end":
                 if role != INTERVIEWER:
                     continue

@@ -1,14 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, getToken } from "./api.js";
+import { BRAND, BrandMark } from "./brand.jsx";
 import { describeError } from "./errors.js";
 import { formatMeetingTime } from "./interviewMedia.js";
 import { DEFAULT_PROCTOR_RULES } from "./proctorLogic.js";
 import useCameraAnalysis from "./useCameraAnalysis.js";
 import useLiveTranscriber from "./useLiveTranscriber.js";
 import {
+  eventTime,
+  formatDuration,
   formatOffset,
+  mergeAlerts,
   mergeTranscript,
+  newEventId,
+  openAwayEpisode,
   PROCTOR_TYPES,
+  RETURN_FOR,
+  RETURN_TYPES,
   ROLES,
   roomSocketUrl,
   SPEECH_LANGUAGES,
@@ -16,14 +24,16 @@ import {
 } from "./liveInterview.js";
 import LiveIntegrityBadge from "./LiveIntegrityBadge.jsx";
 import {
-  CameraIcon, CameraOffIcon, EndCallIcon, MicIcon, MicOffIcon,
-  ScreenShareIcon, ShieldIcon, StopShareIcon, TranscriptIcon,
+  AlertIcon, CameraIcon, CameraOffIcon, CheckIcon, EndCallIcon, LeaveIcon, MicIcon, MicOffIcon,
+  RefreshIcon, ReturnIcon, ScreenShareIcon, ShieldIcon, StopShareIcon, TranscriptIcon,
 } from "./LiveRoomIcons.jsx";
 import "./live-interview.css";
 
 const API_BASE = import.meta.env?.VITE_API_BASE_URL || "";
 const PING_MS = 25000;
 const MAX_RECONNECTS = 6;
+// A blur followed by "hidden" within this window is one tab switch, dated at the blur.
+const BLUR_SETTLE_MS = 300;
 
 function errText(e, fallback) {
   try {
@@ -33,6 +43,12 @@ function errText(e, fallback) {
   }
 }
 
+function initials(name, fallback = "?") {
+  const parts = String(name || "").trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return fallback;
+  return (parts[0][0] + (parts.length > 1 ? parts[parts.length - 1][0] : "")).toUpperCase();
+}
+
 /**
  * Built-in 1-on-1 interview room: #/interview/room/:id
  *
@@ -40,6 +56,12 @@ function errText(e, fallback) {
  * server only relays signaling, stores finalized transcript lines (tagged with
  * the speaker's authenticated role) and stores advisory proctoring alerts that
  * are shown to the interviewer only.
+ *
+ * Timing: every transcript line and alert carries ``ago_ms`` (how long ago it
+ * happened, measured on this browser's clock), so the server dates it when it
+ * happened even if it was queued during a reconnect. Lines and alerts carry a
+ * browser-made id and are re-sent until acknowledged; the server stores each
+ * once.
  */
 export default function LiveInterviewRoom({ interviewId }) {
   const [info, setInfo] = useState(null);
@@ -65,6 +87,8 @@ export default function LiveInterviewRoom({ interviewId }) {
   const [drawerOpen, setDrawerOpen] = useState(true);
   const [summary, setSummary] = useState(null);
   const [calibration, setCalibration] = useState(null);
+  const [startedAt, setStartedAt] = useState(null);
+  const [unsent, setUnsent] = useState(0);
 
   const role = info?.role;
   const isInterviewer = role === ROLES.INTERVIEWER;
@@ -86,12 +110,19 @@ export default function LiveInterviewRoom({ interviewId }) {
   const phaseRef = useRef(phase);
   const endedRef = useRef(false);
   const reconnectsRef = useRef(0);
-  const pendingFinalsRef = useRef([]);
+  // id -> { payload, at } until the server acknowledges it.
+  const pendingFinalsRef = useRef(new Map());
+  const pendingAlertsRef = useRef(new Map());
   const lastInterimSentRef = useRef(0);
   const suppressFocusUntilRef = useRef(0);
   const toastTimerRef = useRef(0);
+  // server clock - browser clock, in ms (from room:joined).
+  const clockOffsetRef = useRef(0);
+  const awayRef = useRef(null);
   infoRef.current = info;
   phaseRef.current = phase;
+
+  const serverNow = useCallback(() => (Date.now() + clockOffsetRef.current) / 1000, []);
 
   // ------------------------------------------------------------------ load
   const load = useCallback(async () => {
@@ -99,8 +130,9 @@ export default function LiveInterviewRoom({ interviewId }) {
       const data = await api(`/live-interviews/${interviewId}`);
       setInfo(data);
       setSpeechLang(data.language || "en-US");
+      setStartedAt(Number(data.started_at) || null);
       setTranscript(mergeTranscript([], data.transcript));
-      if (data.alerts) setAlerts([...data.alerts].reverse());
+      if (data.alerts) setAlerts(mergeAlerts([], data.alerts));
       if (data.status === "completed" || data.status === "cancelled") {
         setSummary(data.integrity || null);
         setPhase("closed");
@@ -179,6 +211,21 @@ export default function LiveInterviewRoom({ interviewId }) {
     }
     return false;
   }, []);
+
+  const countUnsent = useCallback(() => {
+    setUnsent(pendingFinalsRef.current.size);
+  }, []);
+
+  /** (Re)send everything not yet acknowledged, each with its current age. */
+  const flushPending = useCallback(() => {
+    const now = Date.now();
+    for (const [id, item] of pendingFinalsRef.current) {
+      if (!send("transcript:new_entry", { ...item.payload, id, ago_ms: now - item.at })) break;
+    }
+    for (const [id, item] of pendingAlertsRef.current) {
+      if (!send("proctor:alert", { ...item.payload, id, ago_ms: now - item.at })) break;
+    }
+  }, [send]);
 
   const sendMediaState = useCallback((next = {}) => {
     const stream = localStreamRef.current;
@@ -278,7 +325,7 @@ export default function LiveInterviewRoom({ interviewId }) {
   const showToast = useCallback((alert) => {
     setToast(alert);
     clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToast(null), 6000);
+    toastTimerRef.current = setTimeout(() => setToast(null), 7000);
   }, []);
 
   const finishLocally = useCallback((integrity) => {
@@ -295,13 +342,22 @@ export default function LiveInterviewRoom({ interviewId }) {
     switch (event) {
       case "room:joined":
         reconnectsRef.current = 0;
+        if (Number(data.server_time)) clockOffsetRef.current = Number(data.server_time) * 1000 - Date.now();
+        if (Number(data.started_at)) setStartedAt(Number(data.started_at));
         setPhase("in_call");
         setPeerPresent(Boolean(data.peer_present));
         if (data.peer_present) createPeer();
         sendMediaState();
-        for (const final of pendingFinalsRef.current.splice(0)) send("transcript:new_entry", final);
+        flushPending();
+        // Catch up on lines/alerts stored while this socket was down.
+        api(`/live-interviews/${interviewId}`).then((fresh) => {
+          setTranscript((current) => mergeTranscript(current, fresh.transcript));
+          if (fresh.alerts) setAlerts((current) => mergeAlerts(current, fresh.alerts));
+          if (Number(fresh.started_at)) setStartedAt(Number(fresh.started_at));
+        }).catch(() => {});
         break;
       case "peer:joined":
+        if (Number(data.started_at)) setStartedAt(Number(data.started_at));
         setPeerPresent(true);
         setPeerInterim("");
         createPeer();
@@ -319,15 +375,22 @@ export default function LiveInterviewRoom({ interviewId }) {
         setPeerMedia(data);
         break;
       case "transcript:new_entry":
+        if (pendingFinalsRef.current.delete(data.id)) countUnsent();
         setTranscript((current) => mergeTranscript(current, [data]));
         if (data.role !== infoRef.current?.role) setPeerInterim("");
         break;
       case "transcript:interim":
         setPeerInterim(data.text || "");
         break;
+      case "proctor:ack":
+        pendingAlertsRef.current.delete(data.id);
+        break;
       case "proctor:alert":
-        setAlerts((current) => [data, ...current]);
+        setAlerts((current) => mergeAlerts(current, [data]));
         showToast(data);
+        break;
+      case "proctor:update":
+        setAlerts((current) => mergeAlerts(current, [data]));
         break;
       case "room:ended":
         finishLocally(data.integrity || null);
@@ -341,7 +404,7 @@ export default function LiveInterviewRoom({ interviewId }) {
       default:
         break;
     }
-  }, [closePeer, createPeer, finishLocally, onSignal, send, sendMediaState, showToast, stopMedia]);
+  }, [closePeer, countUnsent, createPeer, finishLocally, flushPending, interviewId, onSignal, sendMediaState, showToast, stopMedia]);
 
   const connect = useCallback(async () => {
     setError("");
@@ -504,11 +567,15 @@ export default function LiveInterviewRoom({ interviewId }) {
   };
 
   // ------------------------------------------------------------------ transcript
-  const onFinal = useCallback((text) => {
+  const onFinal = useCallback((text, meta = {}) => {
+    const id = newEventId();
+    const at = Number(meta.startedAt) || Date.now();
     const payload = { text, language: speechLang };
-    if (!send("transcript:new_entry", payload)) pendingFinalsRef.current.push(payload);
+    pendingFinalsRef.current.set(id, { payload, at });
+    send("transcript:new_entry", { ...payload, id, ago_ms: Date.now() - at });
+    countUnsent();
     setMyInterim("");
-  }, [send, speechLang]);
+  }, [countUnsent, send, speechLang]);
 
   const onInterim = useCallback((text) => {
     setMyInterim(text);
@@ -519,7 +586,7 @@ export default function LiveInterviewRoom({ interviewId }) {
     }
   }, [send]);
 
-  const speechStatus = useLiveTranscriber({
+  const speech = useLiveTranscriber({
     enabled: inCall && micOn && transcriptOn,
     language: speechLang,
     onFinal,
@@ -528,30 +595,76 @@ export default function LiveInterviewRoom({ interviewId }) {
 
   useEffect(() => {
     transcriptEndRef.current?.scrollIntoView?.({ block: "end" });
-  }, [transcript, myInterim, peerInterim]);
+  }, [transcript, myInterim, peerInterim, drawerTab, drawerOpen]);
 
   // ------------------------------------------------------------------ proctoring (candidate only)
-  const sendAlert = useCallback((type, durationMs = 0, detail = {}) => {
-    if (!PROCTOR_TYPES.includes(type)) return;
-    send("proctor:alert", { type, duration_ms: durationMs || 0, detail: detail || {} });
+  /**
+   * Queue one observation and send it. ``at`` is when it happened (browser
+   * clock); the server dates it from the age sent along with it.
+   */
+  const sendAlert = useCallback((type, { durationMs = 0, detail = {}, at = Date.now(), id = newEventId(), startId } = {}) => {
+    if (!PROCTOR_TYPES.includes(type)) return id;
+    const payload = { type, duration_ms: durationMs || 0, detail: detail || {} };
+    if (startId) payload.start_id = startId;
+    pendingAlertsRef.current.set(id, { payload, at });
+    send("proctor:alert", { ...payload, id, ago_ms: Date.now() - at });
+    return id;
   }, [send]);
 
+  // Leaving and returning to the interview tab/window, as one timed episode.
   useEffect(() => {
     if (!inCall || role !== ROLES.CANDIDATE) return undefined;
+    let blurAt = 0;
+    let blurTimer = 0;
+
+    const startAway = (type, at) => {
+      if (awayRef.current) return;
+      const id = newEventId();
+      awayRef.current = { id, type, at };
+      sendAlert(type, { id, at, detail: { source: type === "tab_hidden" ? "visibility" : "focus" } });
+    };
+    const endAway = () => {
+      const episode = awayRef.current;
+      if (!episode) return;
+      awayRef.current = null;
+      const now = Date.now();
+      sendAlert(RETURN_FOR[episode.type], { at: now, durationMs: now - episode.at, startId: episode.id });
+    };
+
     const onVisibility = () => {
-      if (document.visibilityState === "hidden") sendAlert("tab_hidden");
+      if (document.visibilityState === "hidden") {
+        clearTimeout(blurTimer);
+        const now = Date.now();
+        startAway("tab_hidden", blurAt && now - blurAt < 1500 ? blurAt : now);
+      } else if (awayRef.current?.type === "tab_hidden" || document.hasFocus()) {
+        endAway();
+      }
     };
     const onBlur = () => {
-      if (Date.now() > suppressFocusUntilRef.current && document.visibilityState === "visible") sendAlert("window_blur");
+      if (Date.now() < suppressFocusUntilRef.current) return;
+      blurAt = Date.now();
+      clearTimeout(blurTimer);
+      blurTimer = setTimeout(() => {
+        if (document.visibilityState === "visible" && !document.hasFocus()) startAway("window_blur", blurAt);
+      }, BLUR_SETTLE_MS);
     };
+    const onFocus = () => {
+      clearTimeout(blurTimer);
+      blurAt = 0;
+      if (document.visibilityState === "visible") endAway();
+    };
+
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
     const camera = localStreamRef.current?.getVideoTracks()[0];
     const onEnded = () => sendAlert("camera_lost");
     camera?.addEventListener("ended", onEnded);
     return () => {
+      clearTimeout(blurTimer);
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", onFocus);
       camera?.removeEventListener("ended", onEnded);
     };
   }, [inCall, role, sendAlert]);
@@ -569,7 +682,8 @@ export default function LiveInterviewRoom({ interviewId }) {
     calibration,
     questionShownAt: null,
     turnNo: 0,
-    onFlag: ({ type, duration_ms: durationMs, detail }) => sendAlert(type, durationMs, detail),
+    // Fired when the condition has lasted duration_ms; the server dates it at its start.
+    onFlag: ({ type, duration_ms: durationMs, detail }) => sendAlert(type, { durationMs, detail }),
     onUnavailable: () => sendAlert("camera_analysis_unavailable"),
   });
   const { sampleBaseline } = analysis;
@@ -590,67 +704,77 @@ export default function LiveInterviewRoom({ interviewId }) {
     };
   }, [inCall, role, calibration, sampleBaseline]);
 
+  const micLevel = useAudioLevel(localStream, phase === "lobby" && micOn);
+  const awayEpisode = isInterviewer && peerPresent ? openAwayEpisode(alerts) : null;
+  const alertCount = alerts.filter((a) => !RETURN_TYPES.includes(a.type)).length;
+
   // ------------------------------------------------------------------ render
-  const startedAt = Number(info?.started_at) || Number(transcript[0]?.created_at) || 0;
+  const timeBase = startedAt || Number(transcript[0]?.created_at) || 0;
   const counterpartLabel = isInterviewer ? "Candidate" : "Interviewer";
+  const counterpartName = info?.counterpart_name || counterpartLabel;
 
   if (phase === "signin") {
     return (
       <RoomShell>
-        <div className="li-card">
+        <div className="li-card li-card-narrow">
           <h1>Sign in to join</h1>
-          <p>Sign in with the account that was invited to this interview, then open the link again.</p>
-          <a className="btn" href="#/" onClick={() => sessionStorage.setItem("sb_after_login", `#/interview/room/${interviewId}`)}>Go to sign in</a>
+          <p className="li-muted">Sign in with the account that was invited to this interview, then open the link again.</p>
+          <div className="li-actions">
+            <a className="li-btn primary" href="#/" onClick={() => sessionStorage.setItem("sb_after_login", `#/interview/room/${interviewId}`)}>Go to sign in</a>
+          </div>
         </div>
       </RoomShell>
     );
   }
   if (phase === "loading") {
-    return <RoomShell><p className="li-status" role="status">Opening the interview room…</p></RoomShell>;
+    return (
+      <RoomShell>
+        <div className="li-status" role="status"><span className="li-spinner" aria-hidden="true" />Opening the interview room…</div>
+      </RoomShell>
+    );
   }
   if (phase === "error") {
     return (
       <RoomShell>
-        <div className="li-card">
+        <div className="li-card li-card-narrow">
           <h1>Interview room unavailable</h1>
-          <p className="li-error" role="alert">{error}</p>
-          <a className="btn ghost" href="#/">Back to TalentForge</a>
+          <p className="li-error" role="alert"><AlertIcon />{error}</p>
+          <div className="li-actions">
+            <a className="li-btn" href="#/">Back to {BRAND.name}</a>
+          </div>
         </div>
       </RoomShell>
     );
   }
 
-  const header = (
-    <div className="li-head">
-      <div>
-        <span className="eyebrow">{isInterviewer ? "Live interview · you are the interviewer" : "Live interview"}</span>
-        <h1>{info?.job_title || "Interview"}</h1>
-        <p>
-          {info?.company_name}
-          {info?.counterpart_name ? ` · ${counterpartLabel}: ${info.counterpart_name}` : ""}
-          {info?.scheduled_at ? ` · ${formatMeetingTime(info.scheduled_at)}` : ""}
-        </p>
-      </div>
-    </div>
+  const meta = (
+    <dl className="li-meta">
+      {info?.company_name && <div><dt>Company</dt><dd>{info.company_name}</dd></div>}
+      {info?.counterpart_name && <div><dt>{counterpartLabel}</dt><dd>{info.counterpart_name}</dd></div>}
+      {info?.scheduled_at && <div><dt>Scheduled</dt><dd>{formatMeetingTime(info.scheduled_at)}</dd></div>}
+    </dl>
   );
 
   if (phase === "consent") {
     return (
-      <RoomShell>
+      <RoomShell info={info}>
         <div className="li-card li-consent">
-          {header}
-          <h2>Before you join</h2>
-          <ul>
-            <li>Your camera and microphone connect directly to the interviewer&apos;s browser. The video is not recorded or stored.</li>
-            <li>What both of you say is converted to text by your browser&apos;s speech recognition and saved as an interview transcript the company can review. In Chrome and Edge the browser vendor processes the audio to produce the text.</li>
-            <li>During the call your browser checks, on your device only, whether a face is visible, whether more than one face is visible, whether you look away for a long time, and whether you leave this tab. These observations are shown to the interviewer and saved with a timestamp.</li>
-            <li>They are advisory notes for a human. They never score, fail or reject you, and nothing about emotions, personality or appearance is analysed.</li>
-            <li>The transcript and observations are kept for {info?.retention_days || 90} days at most, are included in your data export and are deleted with your account.</li>
+          <div className="li-card-head">
+            <span className="li-eyebrow">Live interview · before you join</span>
+            <h1>{info?.job_title || "Interview"}</h1>
+            {meta}
+          </div>
+          <ul className="li-consent-list">
+            <li><CameraIcon /><span>Your camera and microphone connect directly to the interviewer&apos;s browser. The video is not recorded or stored.</span></li>
+            <li><TranscriptIcon /><span>What both of you say is converted to text by your browser&apos;s speech recognition and saved as an interview transcript the company can review. In Chrome and Edge the browser vendor processes the audio to produce the text.</span></li>
+            <li><ShieldIcon /><span>During the call your browser checks, on your device only, whether a face is visible, whether more than one face is visible, whether you look away for a long time, and when you leave and return to this tab. These observations are shown to the interviewer and saved with a timestamp.</span></li>
+            <li><CheckIcon size={22} /><span>They are advisory notes for a human. They never score, fail or reject you, and nothing about emotions, personality or appearance is analysed.</span></li>
+            <li><RefreshIcon size={22} /><span>The transcript and observations are kept for {info?.retention_days || 90} days at most, are included in your data export and are deleted with your account.</span></li>
           </ul>
-          {error && <p className="li-error" role="alert">{error}</p>}
+          {error && <p className="li-error" role="alert"><AlertIcon />{error}</p>}
           <div className="li-actions">
-            <a className="btn ghost" href="#/">Not now</a>
-            <button type="button" className="btn" onClick={giveConsent} disabled={busy}>
+            <a className="li-btn" href="#/">Not now</a>
+            <button type="button" className="li-btn primary" onClick={giveConsent} disabled={busy}>
               {busy ? "Saving…" : "I understand, continue"}
             </button>
           </div>
@@ -660,11 +784,13 @@ export default function LiveInterviewRoom({ interviewId }) {
   }
 
   if (phase === "closed" || phase === "ended") {
+    const cancelled = info?.status === "cancelled";
     return (
-      <RoomShell>
-        <div className="li-card">
-          {header}
-          <h2>{info?.status === "cancelled" ? "This interview was cancelled" : "The interview has ended"}</h2>
+      <RoomShell info={info}>
+        <div className="li-card li-card-narrow li-done">
+          <span className={"li-done-icon" + (cancelled ? " muted" : "")} aria-hidden="true">{cancelled ? <AlertIcon size={26} /> : <CheckIcon size={26} />}</span>
+          <h1>{cancelled ? "This interview was cancelled" : "The interview has ended"}</h1>
+          <p className="li-muted">{info?.job_title}{info?.company_name ? ` · ${info.company_name}` : ""}</p>
           {isInterviewer ? (
             <>
               <p>The transcript and the proctoring log are saved in the candidate&apos;s application report.</p>
@@ -673,7 +799,9 @@ export default function LiveInterviewRoom({ interviewId }) {
           ) : (
             <p>Thank you for attending. The company will contact you about the next step.</p>
           )}
-          <a className="btn" href="#/">Back to TalentForge</a>
+          <div className="li-actions center">
+            <a className="li-btn primary" href="#/">Back to {BRAND.name}</a>
+          </div>
         </div>
       </RoomShell>
     );
@@ -681,14 +809,15 @@ export default function LiveInterviewRoom({ interviewId }) {
 
   if (phase === "replaced" || phase === "left") {
     return (
-      <RoomShell>
-        <div className="li-card">
-          {header}
-          <h2>{phase === "replaced" ? "You joined from another tab or device" : "You left the interview"}</h2>
-          {error && <p className="li-error" role="alert">{error}</p>}
-          <div className="li-actions">
-            <a className="btn ghost" href="#/">Back to TalentForge</a>
-            <button type="button" className="btn" onClick={() => { setError(""); setPhase("loading"); }}>
+      <RoomShell info={info}>
+        <div className="li-card li-card-narrow li-done">
+          <span className="li-done-icon muted" aria-hidden="true"><LeaveIcon size={26} /></span>
+          <h1>{phase === "replaced" ? "You joined from another tab or device" : "You left the interview"}</h1>
+          <p className="li-muted">{info?.job_title}{info?.company_name ? ` · ${info.company_name}` : ""}</p>
+          {error && <p className="li-error" role="alert"><AlertIcon />{error}</p>}
+          <div className="li-actions center">
+            <a className="li-btn" href="#/">Back to {BRAND.name}</a>
+            <button type="button" className="li-btn primary" onClick={() => { setError(""); setPhase("loading"); }}>
               Rejoin
             </button>
           </div>
@@ -697,179 +826,301 @@ export default function LiveInterviewRoom({ interviewId }) {
     );
   }
 
-  const lobby = phase === "lobby";
-  const statusText = !peerPresent
-    ? `Waiting for the ${counterpartLabel.toLowerCase()} to join…`
-    : connState === "connected" ? "Connected"
-      : connState === "failed" ? "Connection failed. Your networks may block peer-to-peer video; try another network."
-        : "Connecting video…";
-
-  return (
-    <RoomShell wide>
-      {header}
-      {error && <p className="li-error" role="alert">{error}</p>}
-      <div className={"li-layout" + (drawerOpen && !lobby ? " with-drawer" : "")}>
-        <div className="li-stage">
-          {!lobby && (
-            <div className="li-remote">
-              <video ref={remoteVideoRef} autoPlay playsInline />
-              {(!peerPresent || connState !== "connected") && <div className="li-remote-overlay">{statusText}</div>}
-              {peerPresent && connState === "connected" && (
-                <div className="li-peer-badges">
-                  {!peerMedia.microphone && <span className="muted"><MicOffIcon /> Muted</span>}
-                  {!peerMedia.camera && !peerMedia.screen && <span><CameraOffIcon /> Camera off</span>}
-                  {peerMedia.screen && <span><ScreenShareIcon /> Presenting</span>}
+  // ------------------------------------------------------------------ lobby
+  if (phase === "lobby") {
+    const hasCamera = Boolean(localStream?.getVideoTracks().length);
+    const hasMic = Boolean(localStream?.getAudioTracks().length);
+    return (
+      <RoomShell info={info}>
+        <div className="li-lobby">
+          <div className="li-lobby-preview">
+            <div className="li-preview">
+              <video ref={localVideoRef} autoPlay playsInline muted className="mirrored" />
+              {(!camOn || !hasCamera) && (
+                <div className="li-tile-off">
+                  <span className="li-avatar lg">{initials(isInterviewer ? "Interviewer" : "You", "Y")}</span>
+                  <span>{localStream ? "Camera is off" : "Waiting for camera access…"}</span>
                 </div>
               )}
-            </div>
-          )}
-          <div className={lobby ? "li-preview" : "li-self"}>
-            <video ref={localVideoRef} autoPlay playsInline muted className={sharing ? "" : "mirrored"} />
-            {!camOn && <div className="li-self-off">Camera off</div>}
-            <span className="li-self-label">{sharing ? "Your screen" : "You"}</span>
-          </div>
-          {role === ROLES.CANDIDATE && <video ref={analysisVideoRef} className="li-hidden" muted playsInline aria-hidden="true" />}
-
-          {lobby ? (
-            <div className="li-lobby">
-              <p>Check your camera and microphone, then join. {info?.note ? `Note from the company: ${info.note}` : ""}</p>
-              {!speechRecognitionAvailable() && (
-                <p className="cr-footnote">Live transcription needs Chrome or Edge. In this browser the call works, but no transcript is produced.</p>
-              )}
-              <div className="li-actions">
-                {!localStream && <button type="button" className="btn ghost" onClick={startMedia}>Allow camera and microphone</button>}
-                <button type="button" className="btn" onClick={join} disabled={busy || !localStream}>
-                  {busy ? "Joining…" : "Join interview"}
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="li-callbar" role="toolbar" aria-label="Call controls">
-              <div className="li-callbar-side">
-                <CallClock running={inCall} />
-                <span className="li-net" data-state={socketState}>
-                  <i aria-hidden="true" />{socketState === "open" ? "Online" : "Reconnecting…"}
-                </span>
-              </div>
-              <div className="li-callbar-main">
-                <CallButton label={micOn ? "Mute microphone" : "Unmute microphone"} caption={micOn ? "Mute" : "Unmute"}
-                            tone={micOn ? "" : "off"} pressed={!micOn} onClick={toggleMic}>
+              <div className="li-preview-controls">
+                <CallButton label={micOn ? "Mute microphone" : "Unmute microphone"} tone={micOn ? "" : "off"}
+                            pressed={!micOn} onClick={toggleMic} disabled={!hasMic}>
                   {micOn ? <MicIcon /> : <MicOffIcon />}
                 </CallButton>
-                <CallButton label={camOn ? "Turn camera off" : "Turn camera on"} caption={camOn ? "Camera" : "Camera off"}
-                            tone={camOn ? "" : "off"} pressed={!camOn} onClick={toggleCamera}
-                            disabled={!localStream?.getVideoTracks().length}>
+                <CallButton label={camOn ? "Turn camera off" : "Turn camera on"} tone={camOn ? "" : "off"}
+                            pressed={!camOn} onClick={toggleCamera} disabled={!hasCamera}>
                   {camOn ? <CameraIcon /> : <CameraOffIcon />}
                 </CallButton>
-                <CallButton label={sharing ? "Stop presenting" : "Present your screen"} caption={sharing ? "Stop" : "Present"}
-                            tone={sharing ? "active" : ""} pressed={sharing} onClick={shareScreen}>
-                  {sharing ? <StopShareIcon /> : <ScreenShareIcon />}
-                </CallButton>
-                {isInterviewer ? (
-                  <CallButton label="End interview for everyone" caption="End" tone="end" onClick={endInterview} disabled={busy}>
-                    <EndCallIcon />
-                  </CallButton>
-                ) : (
-                  <CallButton label="Leave the interview" caption="Leave" tone="end" onClick={leave}>
-                    <EndCallIcon />
-                  </CallButton>
-                )}
               </div>
-              <div className="li-callbar-side end">
-                <CallButton label={drawerOpen && drawerTab === "transcript" ? "Hide transcript" : "Show transcript"}
-                            caption="Transcript" small tone={drawerOpen && drawerTab === "transcript" ? "selected" : ""}
-                            pressed={drawerOpen && drawerTab === "transcript"}
-                            onClick={() => togglePanel("transcript")}>
-                  <TranscriptIcon />
-                </CallButton>
-                {isInterviewer && (
-                  <CallButton label={drawerOpen && drawerTab === "alerts" ? "Hide proctoring alerts" : "Show proctoring alerts"}
-                              caption="Alerts" small badge={alerts.length}
-                              tone={drawerOpen && drawerTab === "alerts" ? "selected" : ""}
-                              pressed={drawerOpen && drawerTab === "alerts"}
-                              onClick={() => togglePanel("alerts")}>
-                    <ShieldIcon />
-                  </CallButton>
-                )}
-              </div>
+              {hasMic && micOn && <MicMeter level={micLevel} />}
             </div>
-          )}
-        </div>
-
-        {!lobby && drawerOpen && (
-          <aside className="li-drawer" aria-label="Interview panel">
-            <div className="li-tabs" role="tablist">
-              <button type="button" role="tab" aria-selected={drawerTab === "transcript"} onClick={() => setDrawerTab("transcript")}>
-                Live transcript
+          </div>
+          <div className="li-card li-lobby-card">
+            <div className="li-card-head">
+              <span className="li-eyebrow">{isInterviewer ? "Live interview · you are the interviewer" : "Live interview"}</span>
+              <h1>Ready to join?</h1>
+              <p className="li-lede">{info?.job_title || "Interview"}</p>
+              {meta}
+            </div>
+            <ul className="li-checks">
+              <CheckRow ok={hasCamera} label="Camera" detail={hasCamera ? (camOn ? "Working" : "Turned off") : "Not available"} />
+              <CheckRow ok={hasMic} label="Microphone" detail={hasMic ? (micOn ? "Working" : "Muted") : "Not available"} />
+              <CheckRow ok={speechRecognitionAvailable()} warn label="Live transcription"
+                        detail={speechRecognitionAvailable() ? "Supported in this browser" : "Needs Chrome or Edge (the call still works)"} />
+            </ul>
+            {info?.note && (
+              <div className="li-note">
+                <strong>Note from {info?.company_name || "the company"}</strong>
+                <p>{info.note}</p>
+              </div>
+            )}
+            {error && <p className="li-error" role="alert"><AlertIcon />{error}</p>}
+            <div className="li-actions">
+              {!localStream && <button type="button" className="li-btn" onClick={startMedia}>Allow camera and microphone</button>}
+              <button type="button" className="li-btn primary lg" onClick={join} disabled={busy || !localStream}>
+                {busy ? "Joining…" : "Join interview"}
               </button>
-              {isInterviewer && (
-                <button type="button" role="tab" aria-selected={drawerTab === "alerts"} onClick={() => setDrawerTab("alerts")}>
-                  Proctoring alerts {alerts.length > 0 && <span className="li-count">{alerts.length}</span>}
+            </div>
+          </div>
+        </div>
+      </RoomShell>
+    );
+  }
+
+  // ------------------------------------------------------------------ in call
+  const connected = peerPresent && connState === "connected";
+  const statusText = !peerPresent
+    ? `Waiting for ${info?.counterpart_name || `the ${counterpartLabel.toLowerCase()}`} to join…`
+    : connState === "failed" ? "Connection failed. Your networks may block peer-to-peer video; try another network."
+      : "Connecting video…";
+  const panelOpen = drawerOpen;
+
+  return (
+    <main className="li-room in-call">
+      <header className="li-topbar">
+        <div className="li-topbar-brand">
+          <a href="#/" className="li-home" aria-label={`${BRAND.name} home`}>
+            <BrandMark className="li-mark" />
+          </a>
+          <div className="li-topbar-title">
+            <strong>{info?.job_title || "Interview"}</strong>
+            <small>{info?.company_name}{info?.counterpart_name ? ` · with ${info.counterpart_name}` : ""}</small>
+          </div>
+        </div>
+        <div className="li-topbar-center">
+          <span className="li-live-pill" data-live={peerPresent ? "true" : "false"}>
+            <i aria-hidden="true" />{peerPresent ? "Live" : "Waiting"}
+          </span>
+          <CallClock startedAt={startedAt} serverNow={serverNow} />
+        </div>
+        <div className="li-topbar-end">
+          <span className="li-net" data-state={socketState}>
+            <i aria-hidden="true" />{socketState === "open" ? "Connected" : "Reconnecting…"}
+          </span>
+          <span className="li-role-chip">{isInterviewer ? "Interviewer" : "Candidate"}</span>
+        </div>
+      </header>
+
+      {error && <p className="li-error floating" role="alert"><AlertIcon />{error}<button type="button" onClick={() => setError("")} aria-label="Dismiss">✕</button></p>}
+
+      <div className={"li-body" + (panelOpen ? " with-panel" : "")}>
+        <section className="li-stage" aria-label="Video">
+          <div className="li-remote">
+            <video ref={remoteVideoRef} autoPlay playsInline />
+            {!connected && (
+              <div className="li-remote-overlay">
+                <span className={"li-avatar xl" + (peerPresent ? "" : " pulse")}>{initials(info?.counterpart_name, counterpartLabel[0])}</span>
+                <p>{statusText}</p>
+              </div>
+            )}
+            {connected && !peerMedia.camera && !peerMedia.screen && (
+              <div className="li-remote-overlay soft">
+                <span className="li-avatar xl">{initials(info?.counterpart_name, counterpartLabel[0])}</span>
+              </div>
+            )}
+            {awayEpisode && <AwayBanner episode={awayEpisode} serverNow={serverNow} />}
+            {connected && (
+              <div className="li-peer-badges">
+                {peerMedia.screen && <span><ScreenShareIcon /> Presenting</span>}
+                {!peerMedia.camera && !peerMedia.screen && <span><CameraOffIcon /> Camera off</span>}
+              </div>
+            )}
+            {peerPresent && (
+              <span className="li-nametag">
+                {!peerMedia.microphone && <span className="li-nametag-muted" aria-label="Muted"><MicOffIcon /></span>}
+                {counterpartName}
+                <small>{counterpartLabel}</small>
+              </span>
+            )}
+            {peerInterim && !panelOpen && <p className="li-caption">{peerInterim}</p>}
+          </div>
+          <div className="li-self">
+            <video ref={localVideoRef} autoPlay playsInline muted className={sharing ? "" : "mirrored"} />
+            {!camOn && !sharing && <div className="li-tile-off"><span className="li-avatar">You</span></div>}
+            <span className="li-self-label">
+              {!micOn && <MicOffIcon />}
+              {sharing ? "Your screen" : "You"}
+            </span>
+          </div>
+          {role === ROLES.CANDIDATE && <video ref={analysisVideoRef} className="li-hidden" muted playsInline aria-hidden="true" />}
+        </section>
+
+        {panelOpen && (
+          <aside className="li-panel" aria-label="Interview panel">
+            <div className="li-panel-head">
+              <div className="li-seg" role="tablist">
+                <button type="button" role="tab" aria-selected={drawerTab === "transcript" || !isInterviewer}
+                        onClick={() => setDrawerTab("transcript")}>
+                  <TranscriptIcon /> Transcript
                 </button>
-              )}
+                {isInterviewer && (
+                  <button type="button" role="tab" aria-selected={drawerTab === "alerts"} onClick={() => setDrawerTab("alerts")}>
+                    <ShieldIcon /> Integrity {alertCount > 0 && <span className="li-count">{alertCount}</span>}
+                  </button>
+                )}
+              </div>
+              <button type="button" className="li-icon-btn" onClick={() => setDrawerOpen(false)} aria-label="Close panel">✕</button>
             </div>
             {drawerTab === "transcript" || !isInterviewer ? (
               <div className="li-transcript-panel">
-                <div className="li-transcript-tools">
-                  <label>
-                    I speak
-                    <select value={speechLang} onChange={(e) => setSpeechLang(e.target.value)}>
-                      {SPEECH_LANGUAGES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
-                    </select>
-                  </label>
-                  <label className="li-check">
-                    <input type="checkbox" checked={transcriptOn} onChange={(e) => setTranscriptOn(e.target.checked)} />
-                    Transcribe me
-                  </label>
-                  <SpeechStatus status={speechStatus} micOn={micOn} transcriptOn={transcriptOn} />
-                </div>
                 <ol className="li-transcript" aria-live="polite">
                   {transcript.map((entry) => (
-                    <TranscriptLine key={entry.id} entry={entry} startedAt={startedAt} mine={entry.role === role} />
+                    <TranscriptLine key={entry.id} entry={entry} timeBase={timeBase} mine={entry.role === role}
+                                    counterpartName={counterpartName} />
                   ))}
-                  {peerInterim && <li className="li-line interim"><span className="li-who">{counterpartLabel}</span><p>{peerInterim}…</p></li>}
-                  {myInterim && <li className="li-line interim mine"><span className="li-who">You</span><p>{myInterim}…</p></li>}
+                  {peerInterim && (
+                    <li className={"li-line interim " + (isInterviewer ? "answer" : "question")}>
+                      <span className="li-avatar sm">{initials(info?.counterpart_name, counterpartLabel[0])}</span>
+                      <div className="li-bubble"><span className="li-who">{counterpartName}<em>speaking…</em></span><p>{peerInterim}</p></div>
+                    </li>
+                  )}
+                  {myInterim && (
+                    <li className={"li-line interim mine " + (isInterviewer ? "question" : "answer")}>
+                      <span className="li-avatar sm">You</span>
+                      <div className="li-bubble"><span className="li-who">You<em>speaking…</em></span><p>{myInterim}</p></div>
+                    </li>
+                  )}
                   {!transcript.length && !peerInterim && !myInterim && (
-                    <li className="li-empty">The conversation appears here as you speak. Interviewer lines are tagged as questions, candidate lines as answers.</li>
+                    <li className="li-empty">
+                      <TranscriptIcon />
+                      <span>The conversation appears here as you speak. Interviewer lines are saved as questions, candidate lines as answers.</span>
+                    </li>
                   )}
                   <li ref={transcriptEndRef} aria-hidden="true" />
                 </ol>
+                <div className="li-transcript-tools">
+                  <SpeechStatus status={speech.status} micOn={micOn} transcriptOn={transcriptOn}
+                                unsent={unsent} socketOpen={socketState === "open"} onRestart={speech.restart} />
+                  <div className="li-tool-row">
+                    <label className="li-select">
+                      <span>I speak</span>
+                      <select value={speechLang} onChange={(e) => setSpeechLang(e.target.value)}>
+                        {SPEECH_LANGUAGES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
+                      </select>
+                    </label>
+                    <label className="li-switch">
+                      <input type="checkbox" role="switch" checked={transcriptOn} onChange={(e) => setTranscriptOn(e.target.checked)} />
+                      <span aria-hidden="true" />
+                      Transcribe me
+                    </label>
+                  </div>
+                </div>
               </div>
             ) : (
               <div className="li-alerts-panel">
-                <p className="cr-footnote">
-                  Advisory, on-device observations of the candidate. Lighting, notes, a second monitor or
-                  accessibility tools can cause them. They never score or reject the candidate.
+                <p className="li-advisory">
+                  <ShieldIcon />
+                  <span>Advisory, on-device observations. Lighting, notes, a second monitor or accessibility tools can cause them. They never score or reject the candidate.</span>
                 </p>
-                <ol className="li-alerts">
+                <ol className="li-timeline">
                   {alerts.map((alert) => (
-                    <li key={alert.id} data-severity={alert.severity}>
-                      <strong>{alert.message}</strong>
-                      <small>{startedAt ? formatOffset(alert.created_at - startedAt) : new Date(alert.created_at * 1000).toLocaleTimeString()} · {alert.severity}</small>
-                    </li>
+                    <AlertItem key={alert.id} alert={alert} timeBase={timeBase}
+                               open={awayEpisode?.id === alert.id} serverNow={serverNow} />
                   ))}
-                  {!alerts.length && <li className="li-empty">No alerts so far.</li>}
+                  {!alerts.length && <li className="li-empty"><CheckIcon /><span>No observations so far.</span></li>}
                 </ol>
               </div>
             )}
           </aside>
         )}
       </div>
+
+      <footer className="li-callbar" role="toolbar" aria-label="Call controls">
+        <div className="li-callbar-side">
+          <SpeechChip status={speech.status} micOn={micOn} transcriptOn={transcriptOn} />
+        </div>
+        <div className="li-callbar-main">
+          <CallButton label={micOn ? "Mute microphone" : "Unmute microphone"} caption={micOn ? "Mute" : "Unmute"}
+                      tone={micOn ? "" : "off"} pressed={!micOn} onClick={toggleMic}>
+            {micOn ? <MicIcon /> : <MicOffIcon />}
+          </CallButton>
+          <CallButton label={camOn ? "Turn camera off" : "Turn camera on"} caption={camOn ? "Camera" : "Camera off"}
+                      tone={camOn ? "" : "off"} pressed={!camOn} onClick={toggleCamera}
+                      disabled={!localStream?.getVideoTracks().length}>
+            {camOn ? <CameraIcon /> : <CameraOffIcon />}
+          </CallButton>
+          <CallButton label={sharing ? "Stop presenting" : "Present your screen"} caption={sharing ? "Stop" : "Present"}
+                      tone={sharing ? "active" : ""} pressed={sharing} onClick={shareScreen}>
+            {sharing ? <StopShareIcon /> : <ScreenShareIcon />}
+          </CallButton>
+          {isInterviewer ? (
+            <CallButton label="End interview for everyone" caption="End" tone="end" onClick={endInterview} disabled={busy}>
+              <EndCallIcon />
+            </CallButton>
+          ) : (
+            <CallButton label="Leave the interview" caption="Leave" tone="end" onClick={leave}>
+              <EndCallIcon />
+            </CallButton>
+          )}
+        </div>
+        <div className="li-callbar-side end">
+          <CallButton label={drawerOpen && drawerTab === "transcript" ? "Hide transcript" : "Show transcript"}
+                      caption="Transcript" small tone={drawerOpen && drawerTab === "transcript" ? "selected" : ""}
+                      pressed={drawerOpen && drawerTab === "transcript"}
+                      onClick={() => togglePanel("transcript")}>
+            <TranscriptIcon />
+          </CallButton>
+          {isInterviewer && (
+            <CallButton label={drawerOpen && drawerTab === "alerts" ? "Hide integrity log" : "Show integrity log"}
+                        caption="Integrity" small badge={alertCount}
+                        tone={drawerOpen && drawerTab === "alerts" ? "selected" : ""}
+                        pressed={drawerOpen && drawerTab === "alerts"}
+                        onClick={() => togglePanel("alerts")}>
+              <ShieldIcon />
+            </CallButton>
+          )}
+        </div>
+      </footer>
+
       {isInterviewer && toast && (
-        <div className="li-toast" role="status" data-severity={toast.severity}>
-          <strong>{toast.message}</strong>
+        <div className="li-toast" role="status" data-severity={RETURN_TYPES.includes(toast.type) ? "ok" : toast.severity}>
+          <span className="li-toast-icon" aria-hidden="true">{RETURN_TYPES.includes(toast.type) ? <ReturnIcon /> : <AlertIcon />}</span>
+          <div>
+            <strong>{toast.message}</strong>
+            <small>{eventTime(toast.created_at, timeBase).clock}</small>
+          </div>
           <button type="button" onClick={() => setToast(null)} aria-label="Dismiss alert">✕</button>
         </div>
       )}
-    </RoomShell>
+    </main>
   );
 }
 
-function RoomShell({ children, wide = false }) {
+// ---------------------------------------------------------------------- pieces
+function RoomShell({ children, info }) {
   return (
-    <main className={"li-room" + (wide ? " wide" : "")}>
-      <div className="li-brand"><a href="#/">TalentForge</a></div>
-      {children}
+    <main className="li-room">
+      <header className="li-topbar">
+        <div className="li-topbar-brand">
+          <a href="#/" className="li-home">
+            <BrandMark className="li-mark" />
+            <span className="li-brand-name">{BRAND.name}</span>
+          </a>
+          {info?.company_name && <span className="li-topbar-sep" aria-hidden="true" />}
+          {info?.company_name && <small className="li-topbar-sub">{info.company_name} · Live interview</small>}
+        </div>
+      </header>
+      <div className="li-page">{children}</div>
     </main>
   );
 }
@@ -880,46 +1131,189 @@ function CallButton({ label, caption, tone = "", pressed, onClick, disabled, sma
       <button type="button" className={"li-cb-btn " + tone} onClick={onClick} disabled={disabled}
               aria-label={label} title={label} aria-pressed={pressed === undefined ? undefined : Boolean(pressed)}>
         {children}
-        {badge > 0 && <span className="li-cb-badge" aria-label={`${badge} alerts`}>{badge > 99 ? "99+" : badge}</span>}
+        {badge > 0 && <span className="li-cb-badge" aria-label={`${badge} observations`}>{badge > 99 ? "99+" : badge}</span>}
       </button>
-      <span className="li-cb-caption" aria-hidden="true">{caption}</span>
+      {caption && <span className="li-cb-caption" aria-hidden="true">{caption}</span>}
     </div>
   );
 }
 
-function CallClock({ running }) {
-  const [start] = useState(() => Date.now());
-  const [now, setNow] = useState(() => Date.now());
+/** Time since both participants were in the room, on the server's clock (same for both). */
+function CallClock({ startedAt, serverNow }) {
+  const [now, setNow] = useState(() => serverNow());
   useEffect(() => {
-    if (!running) return undefined;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
+    const timer = setInterval(() => setNow(serverNow()), 1000);
     return () => clearInterval(timer);
-  }, [running]);
-  return <time className="li-clock" aria-label="Time in call">{formatOffset((now - start) / 1000)}</time>;
+  }, [serverNow]);
+  if (!startedAt) return <time className="li-clock" aria-label="Call has not started">--:--</time>;
+  return <time className="li-clock" aria-label="Time in call">{formatOffset(now - startedAt)}</time>;
 }
 
-function SpeechStatus({ status, micOn, transcriptOn }) {
+function AwayBanner({ episode, serverNow }) {
+  const [now, setNow] = useState(() => serverNow());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(serverNow()), 1000);
+    return () => clearInterval(timer);
+  }, [serverNow]);
+  const where = episode.type === "tab_hidden" ? "left the interview tab" : "is in another window";
+  return (
+    <div className="li-away" role="status">
+      <LeaveIcon />
+      <span>Candidate {where}</span>
+      <strong>{formatOffset(Math.max(0, now - Number(episode.created_at)))}</strong>
+    </div>
+  );
+}
+
+function SpeechChip({ status, micOn, transcriptOn }) {
+  let text = "Transcription off";
+  let state = "off";
+  if (status === "unsupported") { text = "No transcription in this browser"; state = "warn"; }
+  else if (!transcriptOn) { text = "Transcription paused"; }
+  else if (!micOn) { text = "Muted · not transcribing"; }
+  else if (status === "listening") { text = "Transcribing"; state = "on"; }
+  else if (status === "blocked") { text = "Transcription blocked"; state = "warn"; }
+  else { text = "Starting transcription…"; state = "pending"; }
+  return <span className="li-speech-chip" data-state={state}><i aria-hidden="true" />{text}</span>;
+}
+
+function SpeechStatus({ status, micOn, transcriptOn, unsent, socketOpen, onRestart }) {
   let text = "";
-  if (!transcriptOn) text = "Transcription paused";
-  else if (!micOn) text = "Muted: not transcribing";
-  else if (status === "listening") text = "Listening";
-  else if (status === "unsupported") text = "Transcription needs Chrome or Edge";
-  else if (status === "blocked") text = "Speech recognition was blocked by the browser";
-  else if (status === "error") text = "Speech recognition stopped";
-  else text = "Starting…";
-  return <span className="li-speech" data-status={status}>{text}</span>;
+  let tone = "muted";
+  let canRestart = false;
+  if (status === "unsupported") { text = "Transcription needs Chrome or Edge."; tone = "warn"; }
+  else if (!transcriptOn) text = "Transcription paused. Turn on “Transcribe me” to save what you say.";
+  else if (!micOn) text = "You are muted, so nothing is transcribed.";
+  else if (status === "listening") { text = "Listening. What you say is saved to the transcript."; tone = "ok"; }
+  else if (status === "blocked") {
+    text = "The browser blocked speech recognition. Allow microphone access for this site, then restart.";
+    tone = "warn";
+    canRestart = true;
+  } else { text = "Reconnecting speech recognition…"; canRestart = status === "restarting"; }
+  return (
+    <div className="li-speech" data-tone={tone}>
+      <i aria-hidden="true" />
+      <span>
+        {text}
+        {unsent > 0 && <em> {unsent} line{unsent === 1 ? "" : "s"} waiting to {socketOpen ? "be saved" : "send when the connection returns"}.</em>}
+      </span>
+      {canRestart && (
+        <button type="button" className="li-link" onClick={onRestart}><RefreshIcon size={14} /> Restart</button>
+      )}
+    </div>
+  );
 }
 
-function TranscriptLine({ entry, startedAt, mine }) {
-  const offset = startedAt ? formatOffset(Number(entry.created_at) - startedAt) : "";
+function TranscriptLine({ entry, timeBase, mine, counterpartName }) {
+  const { offset, clock } = eventTime(entry.created_at, timeBase);
   const interviewer = entry.role === ROLES.INTERVIEWER;
+  const name = mine ? "You" : counterpartName;
   return (
     <li className={"li-line" + (mine ? " mine" : "") + (interviewer ? " question" : " answer")}>
-      <span className="li-who">
-        {interviewer ? "Interviewer · Q" : "Candidate · A"}
-        {offset && <time>{offset}</time>}
-      </span>
-      <p lang={entry.language === "bn-BD" ? "bn" : "en"}>{entry.text}</p>
+      <span className="li-avatar sm">{mine ? "You" : initials(counterpartName, interviewer ? "I" : "C")}</span>
+      <div className="li-bubble">
+        <span className="li-who">
+          {name}
+          <span className="li-kind">{interviewer ? "Question" : "Answer"}</span>
+          <time title={clock}>{offset || clock}</time>
+        </span>
+        <p lang={entry.language === "bn-BD" ? "bn" : "en"}>{entry.text}</p>
+      </div>
     </li>
   );
+}
+
+function AlertItem({ alert, timeBase, open, serverNow }) {
+  const { offset, clock } = eventTime(alert.created_at, timeBase);
+  const isReturn = RETURN_TYPES.includes(alert.type);
+  const isLeave = Boolean(RETURN_FOR[alert.type]);
+  const returnedAt = alert.detail?.returned_at;
+  return (
+    <li className="li-tl-item" data-severity={isReturn ? "ok" : alert.severity} data-review={alert.review_status}>
+      <span className="li-tl-dot" aria-hidden="true">{isReturn ? <ReturnIcon size={14} /> : isLeave ? <LeaveIcon size={14} /> : <AlertIcon size={14} />}</span>
+      <div className="li-tl-body">
+        <strong>{alert.message}</strong>
+        <span className="li-tl-time">
+          {offset && <time>{offset}</time>}
+          <time>{clock}</time>
+          {!isReturn && alert.severity !== "info" && <span className="li-sev">{alert.severity}</span>}
+        </span>
+        {isLeave && returnedAt && (
+          <span className="li-tl-note">Away {formatDuration(alert.duration_ms)} · returned at {eventTime(returnedAt, timeBase).clock}</span>
+        )}
+        {isLeave && !returnedAt && open && <span className="li-tl-note live">Still away · <LiveSince since={alert.created_at} serverNow={serverNow} /></span>}
+        {!isLeave && !isReturn && alert.duration_ms > 0 && <span className="li-tl-note">Lasted at least {formatDuration(alert.duration_ms)}</span>}
+      </div>
+    </li>
+  );
+}
+
+function LiveSince({ since, serverNow }) {
+  const [now, setNow] = useState(() => serverNow());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(serverNow()), 1000);
+    return () => clearInterval(timer);
+  }, [serverNow]);
+  return <span>{formatOffset(Math.max(0, now - Number(since)))}</span>;
+}
+
+function CheckRow({ ok, warn = false, label, detail }) {
+  return (
+    <li data-state={ok ? "ok" : warn ? "warn" : "bad"}>
+      <span className="li-check-icon" aria-hidden="true">{ok ? <CheckIcon size={14} /> : <AlertIcon size={14} />}</span>
+      <strong>{label}</strong>
+      <small>{detail}</small>
+    </li>
+  );
+}
+
+function MicMeter({ level }) {
+  const bars = 8;
+  const lit = Math.round(Math.min(1, level * 1.6) * bars);
+  return (
+    <div className="li-meter" aria-hidden="true">
+      {Array.from({ length: bars }, (_, i) => <i key={i} data-on={i < lit ? "true" : "false"} />)}
+    </div>
+  );
+}
+
+/** 0..1 microphone level for the lobby meter (Web Audio, local only). */
+function useAudioLevel(stream, enabled) {
+  const [level, setLevel] = useState(0);
+  useEffect(() => {
+    const track = stream?.getAudioTracks()[0];
+    const AudioCtx = typeof window !== "undefined" ? window.AudioContext || window.webkitAudioContext : null;
+    if (!enabled || !track || !AudioCtx) {
+      setLevel(0);
+      return undefined;
+    }
+    let ctx;
+    let frame = 0;
+    let last = 0;
+    try {
+      ctx = new AudioCtx();
+      const source = ctx.createMediaStreamSource(new MediaStream([track]));
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      source.connect(analyser);
+      const data = new Uint8Array(analyser.fftSize);
+      const tick = (t) => {
+        frame = requestAnimationFrame(tick);
+        if (t - last < 80) return;
+        last = t;
+        analyser.getByteTimeDomainData(data);
+        let sum = 0;
+        for (const v of data) sum += ((v - 128) / 128) ** 2;
+        setLevel(Math.sqrt(sum / data.length) * 3);
+      };
+      frame = requestAnimationFrame(tick);
+    } catch {
+      return undefined;
+    }
+    return () => {
+      cancelAnimationFrame(frame);
+      ctx?.close?.().catch?.(() => {});
+    };
+  }, [stream, enabled]);
+  return level;
 }
