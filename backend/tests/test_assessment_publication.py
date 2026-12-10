@@ -233,3 +233,15 @@ def test_legacy_anonymous_passport_is_renamed_and_resigned_once():
     again = main.one("SELECT payload,signature FROM passports WHERE id=?", ("legacy-anon",))
     assert json.loads(again["payload"]) == updated
     assert again["signature"] == row["signature"]
+
+
+def test_already_approved_academic_marks_cannot_be_approved_twice():
+    uid, headers, admin, aid, questions = assessment()
+    academic(admin, aid, questions)
+    honesty(admin, aid)
+    again = client.post(f"/api/admin/attempts/{aid}/review", headers=admin,
+                        json={"decision": "approved", "reason": "Clicked approve a second time."})
+    assert again.status_code == 409
+    assert "already approved" in again.json()["detail"]
+    assert main.one("SELECT COUNT(*) AS n FROM audit WHERE action='assessment_result_reviewed' AND target LIKE ?",
+                    (aid + ":approved:%",))["n"] == 1

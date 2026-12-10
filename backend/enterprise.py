@@ -866,10 +866,128 @@ def enterprise_me(user=Depends(current_user)):
     from main import avatar_metadata
     return {"user":{"id":user["id"],"name":user["name"],"email":user["email"]},"role":role_of(user), **avatar_metadata(user["id"])}
 
+# ------------------------------------------------------------------ job deadlines
+# A job's application deadline is a calendar date ("YYYY-MM-DD", from the job
+# form). Applications stay open for the whole deadline day in the platform's
+# time zone and close at its end. Expired jobs disappear from Find jobs, their
+# links answer "no longer available" and applying is refused (IS-10, IS-11).
+JOB_UNAVAILABLE = "This job is no longer available"
+
+
+def _deadline_timezone():
+    name = os.getenv("JOB_DEADLINE_TIMEZONE", "Asia/Dhaka").strip() or "Asia/Dhaka"
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(name)
+    except Exception:  # tzdata missing on a slim image: Dhaka has no DST
+        from datetime import timedelta, timezone
+        return timezone(timedelta(hours=6)) if name == "Asia/Dhaka" else timezone.utc
+
+
+def job_deadline_ts(deadline) -> Optional[float]:
+    """Epoch seconds when applications close, or None for no or unreadable deadline."""
+    from datetime import date, datetime, time as dtime
+    text = str(deadline or "").strip()
+    if not text:
+        return None
+    tz = _deadline_timezone()
+    try:
+        if len(text) == 10:
+            closes = datetime.combine(date.fromisoformat(text), dtime(23, 59, 59), tz)
+        else:
+            closes = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if closes.tzinfo is None:
+                closes = closes.replace(tzinfo=tz)
+    except ValueError:
+        return None
+    return closes.timestamp()
+
+
+def job_is_expired(details, now: Optional[float] = None) -> bool:
+    closes = job_deadline_ts((details or {}).get("deadline") if isinstance(details, dict) else None)
+    return closes is not None and closes < (time.time() if now is None else now)
+
+
+def validate_job_deadline(deadline: str) -> None:
+    if not str(deadline or "").strip():
+        return
+    closes = job_deadline_ts(deadline)
+    if closes is None:
+        raise HTTPException(422, "Enter the application deadline as a date (YYYY-MM-DD)")
+    if closes < time.time():
+        raise HTTPException(422, "The application deadline has already passed. Choose a future date.")
+
+
+def _job_details_of(raw) -> dict:
+    try:
+        details = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        details = {}
+    return details if isinstance(details, dict) else {}
+
+
+def _job_summary(description: str, limit: int = 220) -> str:
+    text = " ".join(str(description or "").split())
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:.-")
+    return cut + "…"
+
+
+def _public_job(row, details: dict, full: bool = False) -> dict:
+    item = {
+        "id": row["id"], "title": row["title"], "company_name": row["company_name"],
+        "location": row["location"], "employment_type": row["employment_type"],
+        "skills": json.loads(row["skills"] or "[]"), "is_mock": bool(row["is_mock"]),
+        "created": row["created"], "status": row["status"],
+        "summary": _job_summary(row["description"]),
+        "work_mode": details.get("work_mode") or "",
+        "experience_level": details.get("experience_level") or "",
+        "salary_min": details.get("salary_min"), "salary_max": details.get("salary_max"),
+        "salary_currency": details.get("salary_currency") or "",
+        "deadline": details.get("deadline") or "",
+        "closes_at": job_deadline_ts(details.get("deadline")),
+        "required_skills": details.get("required_skills") or [],
+    }
+    if full:
+        item.update({
+            "description": row["description"],
+            "preferred_skills": details.get("preferred_skills") or [],
+            "eligibility": details.get("eligibility") or "",
+            "hard_requirements": details.get("hard_requirements") or [],
+        })
+    return item
+
+
+PUBLIC_JOB_SQL = """SELECT j.id,j.title,j.description,j.location,j.employment_type,j.skills,j.status,j.is_mock,
+                          j.created,c.name AS company_name,d.details_json
+                   FROM jobs j JOIN companies c ON c.id=j.company_id
+                   LEFT JOIN job_details d ON d.job_id=j.id"""
+
+
 @router.get("/api/jobs")
 def public_jobs():
-    rows=allr("SELECT j.id,j.title,j.description,j.location,j.employment_type,j.skills,j.status,j.is_mock,j.created,c.name AS company_name FROM jobs j JOIN companies c ON c.id=j.company_id WHERE j.status='published' ORDER BY j.created DESC")
-    return {"items":[{**dict(r),"skills":json.loads(r["skills"]),"is_mock":bool(r["is_mock"])} for r in rows]}
+    rows = allr(PUBLIC_JOB_SQL + " WHERE j.status='published' ORDER BY j.created DESC")
+    now = time.time()
+    items = []
+    for row in rows:
+        details = _job_details_of(row["details_json"])
+        if job_is_expired(details, now):
+            continue
+        items.append(_public_job(row, details))
+    return {"items": items}
+
+
+@router.get("/api/jobs/{job_id}")
+def public_job(job_id: str):
+    """One job's full details. Expired, closed or paused jobs answer 410 for everyone."""
+    row = one(PUBLIC_JOB_SQL + " WHERE j.id=?", (str(job_id)[:100],))
+    if not row or row["status"] in ("draft", "pending_review", "needs_changes", "rejected"):
+        raise HTTPException(404, "Job not found")
+    details = _job_details_of(row["details_json"])
+    if row["status"] != "published" or job_is_expired(details):
+        raise HTTPException(410, JOB_UNAVAILABLE)
+    return _public_job(row, details, full=True)
 
 @router.post("/api/company/profile")
 def create_company_profile(body:CompanyProfile,user=Depends(current_user)):
@@ -919,6 +1037,8 @@ def company_jobs(user=Depends(current_user), limit: int = 500, offset: int = 0):
         details_json=item.pop("sb_details_json",None); revision=item.pop("sb_details_revision",None)
         item["details"]=json.loads(details_json) if details_json else {}
         item["revision"]=revision if details_json is not None else 1
+        item["closes_at"]=job_deadline_ts(item["details"].get("deadline")) if isinstance(item["details"],dict) else None
+        item["expired"]=job_is_expired(item["details"])
         items.append(item)
     total=one("SELECT COUNT(*) AS n FROM jobs WHERE company_id=?",(company["id"],))["n"]
     return {"items":items,"limit":limit,"offset":offset,"total":total}
@@ -1022,98 +1142,242 @@ def company_interview_guide(body: InterviewGuideInput, user=Depends(current_user
     if body.regenerate_question:
         user_context["regenerateQuestion"] = body.regenerate_question.model_dump()
 
-    system = (
-        "Create evidence-focused interview questions for a human recruiter. "
-        "Return only JSON with exactly one top-level key, questions, containing an array of objects "
-        "with question, targetSkill, category, rationale, and whatToLookFor. "
-        "category must be exactly Skill Verification, Evidence Gap, or Situational. "
-        "targetSkill must exactly match one item from requiredSkills. "
-        "For each required skill, generate a practical open-ended question. If assessmentStatus is "
-        "not_shared, make its question foundational and classify it as Evidence Gap. If a shared "
-        "score is below 75, use Evidence Gap; otherwise use Skill Verification. Include two "
-        "role-specific Situational questions, each tied to a required skill. "
-        "For scores of 75 or higher, ask a follow-up that checks depth and transfer. "
-        "whatToLookFor must contain 2 or 3 concrete observable signals that contrast stronger "
-        "evidence with weaker or unsupported answers, not ratings or pass/fail judgments. "
-        "Avoid trivia, generic brainteasers, invented candidate facts, and opaque scores. "
-        "When regenerating, return exactly one replacement question that preserves the supplied "
-        "question's targetSkill and category. Return no markdown."
-    )
-    import agent_llm
-    try:
-        generated = agent_llm.complete_json(
-            system,
-            user_context,
-            max_tokens=2600,
-            timeout_seconds=30,
-            complexity="complex",
-        ).get("data")
-    except agent_llm.AgentLLMUnavailable as exc:
-        raise HTTPException(503, str(exc)) from exc
+    def expected_category(skill: str) -> str:
+        score = (candidate_context or {}).get("candidateSkillScores", {}).get(skill)
+        if assessment_status == "not_shared" or (score is not None and score < 75):
+            return "Evidence Gap"
+        return "Skill Verification"
 
-    raw_questions = generated.get("questions") if isinstance(generated, dict) else None
-    if not isinstance(raw_questions, list) or not raw_questions:
-        raise HTTPException(502, "The AI provider returned an invalid interview guide")
-    if body.regenerate_question and len(raw_questions) != 1:
-        raise HTTPException(502, "The AI provider returned an invalid replacement question")
-    if not body.regenerate_question and len(raw_questions) != len(skills) + 2:
-        raise HTTPException(502, "The AI provider returned an invalid number of interview questions")
+    def rationale_for(question: dict) -> str:
+        skill = question["targetSkill"]
+        if question["category"] == "Situational":
+            return f"This scenario reflects responsibilities described for the {job['title']} role."
+        if assessment_status == "not_shared":
+            return f"Assessment results have not been shared; this foundational prompt gathers live evidence for {skill}."
+        scores = (candidate_context or {}).get("candidateSkillScores", {})
+        if skill in scores:
+            return f"The shared assessment recorded {scores[skill]:g}% for {skill}; use this prompt to validate that evidence."
+        return f"{skill} is a required skill for this role; use the answer to gather direct evidence."
+
+    def finish(question: dict) -> dict:
+        return {**question, "rationale": rationale_for(question)}
+
+    import agent_llm
+    ai_available = True
+
+    def ask_model(context: dict, timeout_seconds: int) -> list:
+        """Raw candidate questions from the model; [] when the call fails."""
+        nonlocal ai_available
+        if not ai_available:
+            return []
+        try:
+            generated = agent_llm.complete_json(
+                INTERVIEW_GUIDE_SYSTEM, context, max_tokens=2600,
+                timeout_seconds=timeout_seconds, complexity="complex",
+            ).get("data")
+        except agent_llm.AgentLLMUnavailable:
+            ai_available = False
+            return []
+        except Exception:  # malformed JSON or transport error: retry, then standard questions
+            log.warning("interview guide: model call failed", exc_info=True)
+            return []
+        raw = generated.get("questions") if isinstance(generated, dict) else generated
+        if isinstance(raw, dict):
+            raw = [raw]
+        return raw if isinstance(raw, list) else []
+
+    skills_by_fold = {skill.casefold(): skill for skill in skills}
+
+    if body.regenerate_question:
+        wanted = body.regenerate_question
+        if wanted.targetSkill.casefold() not in skills_by_fold:
+            raise HTTPException(422, "This question's skill is no longer required for the job. Generate a new guide.")
+        target_skill = skills_by_fold[wanted.targetSkill.casefold()]
+        replacement = None
+        for attempt, timeout in enumerate((30, 20)):
+            context = dict(user_context)
+            if attempt:
+                context["previousAttemptWasInvalid"] = True
+            for raw in ask_model(context, timeout):
+                candidate = _coerce_guide_question(raw, skills_by_fold)
+                if (candidate and candidate["targetSkill"] == target_skill
+                        and candidate["question"].casefold() != wanted.question.strip().casefold()):
+                    replacement = {**candidate, "category": wanted.category, "source": "ai"}
+                    break
+            if replacement or not ai_available:
+                break
+        if not replacement:
+            replacement = _standard_guide_question(target_skill, wanted.category, job["title"],
+                                                   avoid=wanted.question)
+        return {"job_title": job["title"], "assessment_status": assessment_status,
+                "questions": [finish(replacement)],
+                "standard_questions_used": replacement["source"] == "standard"}
+
+    per_skill: dict = {}
+    situational: list = []
+    seen_text: set = set()
+
+    def collect(raw_questions: list) -> None:
+        for raw in raw_questions:
+            candidate = _coerce_guide_question(raw, skills_by_fold)
+            if not candidate or candidate["question"].casefold() in seen_text:
+                continue
+            if candidate["category"] == "Situational":
+                if len(situational) >= 2:
+                    continue
+                situational.append({**candidate, "source": "ai"})
+            elif candidate["targetSkill"] not in per_skill:
+                # The evidence category follows the shared scores, never the model.
+                per_skill[candidate["targetSkill"]] = {**candidate, "category": expected_category(candidate["targetSkill"]),
+                                                       "source": "ai"}
+            else:
+                continue
+            seen_text.add(candidate["question"].casefold())
+
+    collect(ask_model(user_context, 30))
+    missing = [skill for skill in skills if skill not in per_skill]
+    if (missing or len(situational) < 2) and ai_available:
+        # One focused retry for whatever is still missing.
+        retry_context = {**user_context, "onlyGenerate": {
+            "skillQuestionsFor": missing, "situationalQuestionsNeeded": 2 - len(situational)}}
+        collect(ask_model(retry_context, 20))
 
     questions = []
-    for raw in raw_questions:
-        try:
-            question = InterviewGuideQuestion.model_validate(raw)
-        except ValidationError as exc:
-            raise HTTPException(502, "The AI provider returned an invalid interview question") from exc
-        if question.targetSkill not in skills:
-            raise HTTPException(502, "The AI provider returned a question for an unrequired skill")
-        if (
-            not question.question.strip()
-            or not question.rationale.strip()
-            or any(not signal.strip() for signal in question.whatToLookFor)
-        ):
-            raise HTTPException(502, "The AI provider returned an incomplete interview question")
-        if body.regenerate_question and (
-            question.targetSkill != body.regenerate_question.targetSkill
-            or question.category != body.regenerate_question.category
-        ):
-            raise HTTPException(502, "The replacement question changed its skill or category")
-        if not body.regenerate_question and question.category != "Situational":
-            score = (candidate_context or {}).get("candidateSkillScores", {}).get(question.targetSkill)
-            expected_category = (
-                "Evidence Gap"
-                if assessment_status == "not_shared" or (score is not None and score < 75)
-                else "Skill Verification"
-            )
-            if question.category != expected_category:
-                raise HTTPException(502, "The AI provider returned a question in the wrong evidence category")
-
-        if question.category == "Situational":
-            rationale = f"This scenario reflects responsibilities described for the {job['title']} role."
-        elif assessment_status == "not_shared":
-            rationale = f"Assessment results have not been shared; this foundational prompt gathers live evidence for {question.targetSkill}."
-        elif candidate_context and question.targetSkill in candidate_context.get("candidateSkillScores", {}):
-            score = candidate_context["candidateSkillScores"][question.targetSkill]
-            rationale = f"The shared assessment recorded {score:g}% for {question.targetSkill}; use this prompt to validate that evidence."
+    for skill in skills:
+        question = per_skill.get(skill) or _standard_guide_question(skill, expected_category(skill), job["title"])
+        questions.append(finish(question))
+    for index in range(2):
+        if index < len(situational):
+            questions.append(finish(situational[index]))
         else:
-            rationale = f"{question.targetSkill} is a required skill for this role; use the answer to gather direct evidence."
-        questions.append({
-            **question.model_dump(),
-            "rationale": rationale,
-        })
-
-    if not body.regenerate_question:
-        situational = [question for question in questions if question["category"] == "Situational"]
-        skill_questions = [question for question in questions if question["category"] != "Situational"]
-        covered_skills = {question["targetSkill"] for question in skill_questions}
-        if len(situational) != 2 or len(skill_questions) != len(skills) or covered_skills != set(skills):
-            raise HTTPException(502, "The AI provider did not cover every required skill and two role scenarios")
-
+            skill = skills[index % len(skills)]
+            questions.append(finish(_standard_guide_question(skill, "Situational", job["title"], variant=index)))
+    standard_used = any(q["source"] == "standard" for q in questions)
     return {
         "job_title": job["title"],
         "assessment_status": assessment_status,
         "questions": questions,
+        "standard_questions_used": standard_used,
+        "notice": (("AI suggestions were unavailable, so this guide uses standard evidence-focused questions."
+                    if not ai_available else
+                    "Some questions are standard evidence-focused prompts because the AI suggestion was incomplete.")
+                   if standard_used else ""),
     }
+
+
+INTERVIEW_GUIDE_SYSTEM = (
+    "Create evidence-focused interview questions for a human recruiter. "
+    "Return only JSON with exactly one top-level key, questions, containing an array of objects "
+    "with question, targetSkill, category, rationale, and whatToLookFor. "
+    "category must be exactly Skill Verification, Evidence Gap, or Situational. "
+    "targetSkill must exactly match one item from requiredSkills. "
+    "For each required skill, generate a practical open-ended question. If assessmentStatus is "
+    "not_shared, make its question foundational and classify it as Evidence Gap. If a shared "
+    "score is below 75, use Evidence Gap; otherwise use Skill Verification. Include two "
+    "role-specific Situational questions, each tied to a required skill. "
+    "For scores of 75 or higher, ask a follow-up that checks depth and transfer. "
+    "whatToLookFor must contain 2 or 3 concrete observable signals that contrast stronger "
+    "evidence with weaker or unsupported answers, not ratings or pass/fail judgments. "
+    "Avoid trivia, generic brainteasers, invented candidate facts, and opaque scores. "
+    "When onlyGenerate is present, return only the questions it lists: one for each skill in "
+    "skillQuestionsFor and situationalQuestionsNeeded Situational questions. "
+    "When regenerating, return exactly one replacement question that preserves the supplied "
+    "question's targetSkill and category and asks something different. Return no markdown."
+)
+
+GUIDE_CATEGORIES = {
+    "skill verification": "Skill Verification", "verification": "Skill Verification",
+    "evidence gap": "Evidence Gap", "gap": "Evidence Gap",
+    "situational": "Situational", "scenario": "Situational", "situation": "Situational",
+}
+
+
+def _guide_text(value, limit: int) -> str:
+    if not isinstance(value, (str, int, float)):
+        return ""
+    return " ".join(str(value).split())[:limit].strip()
+
+
+def _coerce_guide_question(raw, skills_by_fold: dict) -> Optional[dict]:
+    """Repair one model question into the guide shape, or None when unusable.
+
+    Models often vary key names, category casing or the number of signals; those
+    are fixed here instead of failing the whole guide (IS-12). A question for a
+    skill the job does not require is always dropped."""
+    if not isinstance(raw, dict):
+        return None
+    question = _guide_text(raw.get("question") or raw.get("prompt") or raw.get("text"), 1000)
+    skill_raw = raw.get("targetSkill") or raw.get("target_skill") or raw.get("skill") or ""
+    skill = skills_by_fold.get(_guide_text(skill_raw, 100).casefold())
+    category_key = _guide_text(raw.get("category"), 60).casefold().replace("_", " ").replace("-", " ")
+    category = GUIDE_CATEGORIES.get(category_key, "Skill Verification")
+    signals = raw.get("whatToLookFor") or raw.get("what_to_look_for") or raw.get("signals") or []
+    if isinstance(signals, str):
+        signals = re.split(r"[\n;•]+", signals)
+    if not isinstance(signals, list):
+        signals = []
+    cleaned = []
+    for signal in signals:
+        text = _guide_text(signal, 300).lstrip("-*• ").strip()
+        if text and text.casefold() not in {s.casefold() for s in cleaned}:
+            cleaned.append(text)
+    if len(question) < 10 or not skill or len(cleaned) < 2:
+        return None
+    return {"question": question, "targetSkill": skill, "category": category, "whatToLookFor": cleaned[:3]}
+
+
+STANDARD_GUIDE_QUESTIONS = {
+    "Evidence Gap": [
+        ("Walk me through a recent piece of work where you used {skill}. What was the goal, what did "
+         "you do yourself, and how did you check that the result was correct?",
+         ["Gives a specific, real example and separates their own work from the team's",
+          "Explains how they verified or tested the outcome",
+          "A vague or purely theoretical answer leaves the evidence gap open"]),
+        ("If you had to teach a new colleague the basics of {skill} in an hour, what would you cover "
+         "first, and which mistake would you warn them about?",
+         ["Prioritises the fundamentals that matter in practice",
+          "Names a concrete, common mistake and why it happens",
+          "Generic definitions without examples suggest limited hands-on use"]),
+    ],
+    "Skill Verification": [
+        ("Tell me about the most complex problem you solved with {skill}. Which trade-offs did you "
+         "weigh, and what would you do differently today?",
+         ["Describes the constraints and alternatives they actually considered",
+          "Reflects on the outcome and what they learned",
+          "Can go one level deeper when asked a follow-up question"]),
+        ("How would you apply {skill} to a situation you have not met before, for example a much "
+         "larger or messier version of a task you know well?",
+         ["Transfers principles to the new situation instead of repeating a recipe",
+          "Identifies risks and how they would check their approach early",
+          "Asks clarifying questions about requirements"]),
+    ],
+    "Situational": [
+        ("Imagine you have just joined as {title}. A task that depends on {skill} is due this week, "
+         "but the requirements are unclear. What do you do in your first two days?",
+         ["Clarifies goals and constraints with the right people early",
+          "Breaks the work into steps and flags risks to the deadline",
+          "Communicates progress instead of waiting until the end"]),
+        ("Work you delivered as {title} using {skill} produced a result a stakeholder believes is "
+         "wrong. How do you investigate and communicate?",
+         ["Checks the facts and reproduces the issue before defending or changing anything",
+          "Explains the cause and the fix in terms the stakeholder understands",
+          "Takes ownership and suggests how to prevent a repeat"]),
+    ],
+}
+
+
+def _standard_guide_question(skill: str, category: str, title: str, variant: int = 0,
+                             avoid: str = "") -> dict:
+    """A fixed, evidence-focused question used when the AI suggestion is missing."""
+    options = STANDARD_GUIDE_QUESTIONS.get(category) or STANDARD_GUIDE_QUESTIONS["Skill Verification"]
+    ordered = options[variant % len(options):] + options[:variant % len(options)]
+    for template, signals in ordered:
+        text = template.format(skill=skill, title=title or "a member of this team")
+        if text.casefold() != (avoid or "").strip().casefold():
+            break
+    return {"question": text, "targetSkill": skill, "category": category,
+            "whatToLookFor": list(signals), "source": "standard"}
+
 
 @router.post("/api/jobs/{job_id}/apply")
 def apply_to_job(job_id:str,user=Depends(current_user)):
@@ -1122,6 +1386,9 @@ def apply_to_job(job_id:str,user=Depends(current_user)):
     if not one("SELECT id FROM jobs WHERE id=? AND status='published'",(job_id,)): raise HTTPException(404,"Published job not found")
     existing=one("SELECT id FROM applications WHERE job_id=? AND candidate_id=?",(job_id,user["id"]))
     if existing: return {"application_id":existing["id"],"status":"already_applied"}
+    details_row=one("SELECT details_json FROM job_details WHERE job_id=?",(job_id,))
+    if job_is_expired(_job_details_of(details_row["details_json"] if details_row else None)):
+        raise HTTPException(410, JOB_UNAVAILABLE + ": the application deadline has passed")
     aid=uuid.uuid4().hex
     run("INSERT INTO applications(id,job_id,candidate_id,status,results_shared,created) VALUES (?,?,?,?,?,?)",(aid,job_id,user["id"],"submitted",0,time.time()))
     audit(user["id"],"job_applied",job_id)
@@ -1725,6 +1992,7 @@ def create_company_job(body: CompanyJobInput, user=Depends(current_user)):
     eligibility = require_job_creation_eligibility(company)
     if body.salary_min is not None and body.salary_max is not None and body.salary_max < body.salary_min:
         raise HTTPException(422, "Salary maximum must be greater than salary minimum")
+    validate_job_deadline(body.deadline)
     jid, now = uuid.uuid4().hex, time.time()
     skills = list(dict.fromkeys([s.strip() for s in body.required_skills + body.preferred_skills if s.strip()]))
     details = body.model_dump()
@@ -1749,6 +2017,7 @@ def update_company_job(job_id: str, body: CompanyJobInput, user=Depends(current_
         raise HTTPException(409, "Only draft, needs-changes or paused jobs can be edited")
     if body.salary_min is not None and body.salary_max is not None and body.salary_max < body.salary_min:
         raise HTTPException(422, "Salary maximum must be greater than salary minimum")
+    validate_job_deadline(body.deadline)
     now = time.time()
     old = one("SELECT revision FROM job_details WHERE job_id=?", (job_id,))
     revision = (old["revision"] if old else 1) + 1
@@ -1776,6 +2045,9 @@ def publish_company_job(job_id: str, user=Depends(current_user)):
         raise HTTPException(403, eligibility["reason"] or "Company verification is required before a job can be published")
     if job["status"] not in ("draft", "needs_changes", "paused"):
         raise HTTPException(409, "This job cannot be submitted from its current state")
+    details_row = one("SELECT details_json FROM job_details WHERE job_id=?", (job_id,))
+    if job_is_expired(_job_details_of(details_row["details_json"] if details_row else None)):
+        raise HTTPException(409, "The application deadline has passed. Edit the job and choose a future deadline first.")
     direct = os.getenv("ALLOW_DIRECT_JOB_PUBLISH", "false").lower() == "true"
     status = "published" if direct else "pending_review"
     run("UPDATE jobs SET status=? WHERE id=? AND company_id=?", (status, job_id, company["id"]))
@@ -2300,8 +2572,20 @@ def update_company_member(member_id: str, body: TeamRoleUpdate, user=Depends(cur
     return {"id": member_id, "role": body.role}
 
 
+def require_company_phase_two():
+    """Company-authored second-phase assessments are switched off (IS-15).
+
+    The page was removed from the company workspace; the API answers 404 so
+    it cannot be reached directly either. Set COMPANY_PHASE_TWO_ASSESSMENTS=true
+    to bring the feature back. Invitations already approved keep working for
+    candidates and administrators."""
+    if os.getenv("COMPANY_PHASE_TWO_ASSESSMENTS", "false").strip().lower() not in ("1", "true", "yes", "on"):
+        raise HTTPException(404, "Not found")
+
+
 @router.get("/api/company/phase-two")
 def list_phase_two(user=Depends(current_user)):
+    require_company_phase_two()
     company = company_for_access(user)
     require_company_permission(user, company, "owner", "recruiter", "hiring_manager", "viewer")
     rows = allr("""SELECT p.*,j.title AS job_title,a.status AS application_status,u.name AS candidate_name
@@ -2313,6 +2597,7 @@ def list_phase_two(user=Depends(current_user)):
 
 @router.post("/api/company/applications/{application_id}/phase-two-invitations")
 def create_phase_two_invitation(application_id: str, body: PhaseTwoInviteInput, user=Depends(current_user)):
+    require_company_phase_two()
     company = company_for_access(user)
     require_company_permission(user, company, "owner", "recruiter")
     if not company["verified"]:
@@ -2353,6 +2638,7 @@ def _validate_phase_two(body):
 
 @router.put("/api/company/phase-two/{invite_id}")
 def update_phase_two_invitation(invite_id: str, body: PhaseTwoInviteInput, user=Depends(current_user)):
+    require_company_phase_two()
     """Edit a second-phase setup the platform sent back (needs_changes) or that is
     still awaiting review, and resubmit it as a new version."""
     company = company_for_access(user)
@@ -2429,10 +2715,93 @@ def candidate_respond_phase_two(invite_id: str, body: PhaseTwoResponse, user=Dep
 def company_job_revisions(job_id: str, user=Depends(current_user)):
     company = company_for_access(user)
     require_company_permission(user, company, "owner", "recruiter", "hiring_manager", "viewer")
-    company_job(company["id"], job_id)
-    rows = allr("SELECT revision,snapshot_json,actor_id,created FROM job_revisions WHERE job_id=? ORDER BY revision DESC",
-                (job_id,))
-    return {"items": [{**dict(r), "snapshot": json.loads(r["snapshot_json"])} for r in rows]}
+    job = company_job(company["id"], job_id)
+    rows = allr("""SELECT r.revision,r.snapshot_json,r.actor_id,r.created,u.name AS actor_name
+                   FROM job_revisions r LEFT JOIN users u ON u.id=r.actor_id
+                   WHERE r.job_id=? ORDER BY r.revision DESC""", (job_id,))
+    items = []
+    for row in rows:
+        snapshot = _job_details_of(row["snapshot_json"])
+        items.append({"revision": row["revision"], "created": row["created"],
+                      "actor_name": row["actor_name"] or "A former team member", "snapshot": snapshot})
+    # Each revision lists what changed compared with the one before it.
+    for index, item in enumerate(items):
+        previous = items[index + 1]["snapshot"] if index + 1 < len(items) else None
+        item["changes"] = _job_changes(previous, item["snapshot"])
+    if not items:
+        # Jobs created before revisions were recorded still show their creation.
+        items.append({"revision": 1, "created": job["created"], "actor_name": "", "snapshot": {},
+                      "changes": [], "legacy": True})
+    return {"job_id": job_id, "title": job["title"], "status": job["status"],
+            "items": items, "events": _job_status_events(job_id)}
+
+
+JOB_FIELD_LABELS = {
+    "title": "Title", "description": "Description", "location": "Location",
+    "employment_type": "Employment type", "work_mode": "Work arrangement",
+    "experience_level": "Experience level", "salary_min": "Minimum salary",
+    "salary_max": "Maximum salary", "salary_currency": "Salary currency",
+    "deadline": "Application deadline", "required_skills": "Required skills",
+    "preferred_skills": "Preferred skills", "eligibility": "Eligibility",
+    "hard_requirements": "Hard requirements",
+}
+
+
+def _job_value_text(value) -> str:
+    if value is None or value == "" or value == []:
+        return "—"
+    if isinstance(value, list):
+        return ", ".join(str(v) for v in value)
+    text = " ".join(str(value).split())
+    return text if len(text) <= 160 else text[:157] + "…"
+
+
+def _job_changes(before: Optional[dict], after: dict) -> list:
+    if before is None:
+        return []
+    changes = []
+    for field, label in JOB_FIELD_LABELS.items():
+        old, new = before.get(field), after.get(field)
+        if isinstance(old, str):
+            old = old.strip()
+        if isinstance(new, str):
+            new = new.strip()
+        if (old or None) != (new or None):
+            changes.append({"field": field, "label": label,
+                            "before": _job_value_text(old), "after": _job_value_text(new)})
+    return changes
+
+
+JOB_EVENT_LABELS = {
+    "company_job_submitted": "Submitted for platform review",
+    "job_moderation_decision": "Platform review decision",
+    "company_job_status_changed": "Status changed",
+}
+
+
+def _job_status_events(job_id: str) -> list:
+    """Submissions, review decisions and status changes from the audit log."""
+    try:
+        rows = allr("""SELECT a.ts,a.action,a.target,a.actor,u.name AS actor_name,r.role AS actor_role
+                       FROM audit a LEFT JOIN users u ON u.id=a.actor LEFT JOIN user_roles r ON r.user_id=a.actor
+                       WHERE a.action IN ('company_job_submitted','job_moderation_decision','company_job_status_changed')
+                         AND (a.target=? OR a.target LIKE ?)
+                       ORDER BY a.ts DESC LIMIT 100""", (job_id, job_id + ":%"))
+    except Exception:  # the audit log is an aid here, never a reason to fail
+        log.warning("job history: audit log unavailable", exc_info=True)
+        return []
+    events = []
+    for row in rows:
+        parts = str(row["target"] or "").split(":", 2)
+        detail = parts[1].replace("_", " ") if len(parts) > 1 else ""
+        reason = parts[2].strip() if len(parts) > 2 else ""
+        platform = row["action"] == "job_moderation_decision" or row["actor_role"] == "admin"
+        events.append({"created": row["ts"], "action": row["action"],
+                       "label": JOB_EVENT_LABELS.get(row["action"], row["action"]),
+                       "detail": detail, "reason": reason,
+                       # Platform reviewers stay anonymous to the company.
+                       "actor_name": "TalentForge review team" if platform else (row["actor_name"] or "")})
+    return events
 
 
 # Platform review endpoints required to complete the company verification/job moderation loop.
@@ -3341,6 +3710,12 @@ def admin_review_attempt(attempt_id: str, body: AdminReviewInput, user=Depends(c
         raise HTTPException(404, "Assessment attempt not found")
     if attempt["status"] != "done" or not attempt["result"]:
         raise HTTPException(409, "Assessment must be submitted before review")
+    if body.decision == "approved" and not body.evaluations:
+        previous = one("SELECT decision FROM admin_attempt_reviews WHERE attempt_id=?", (attempt_id,))
+        if previous and previous["decision"] == "approved":
+            # A repeated click must not record a second approval (IS-14). Mark
+            # adjustments still go through with their evaluations attached.
+            raise HTTPException(409, "These academic marks are already approved.")
     # Validate every submitted override BEFORE writing any decision or mark.
     evaluations = attempt_evaluations(attempt_id)
     validation_map = {e["question_id"]: e for e in evaluations}

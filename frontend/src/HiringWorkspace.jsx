@@ -14,11 +14,17 @@ import CompanyInterviewModal from "./CompanyInterviewModal.jsx";
 import CompanyInterviewResult from "./CompanyInterviewResult.jsx";
 import LiveInterviewReport from "./LiveInterviewReport.jsx";
 import InterviewGuide from "./InterviewGuide.jsx";
+import JobHistory from "./JobHistory.jsx";
+import { focusMainContent, useWorkspaceRoute } from "./workspaceRoute.js";
 
 const AdminConsole = lazy(() => import("./AdminConsole.jsx"));
 const AgentConsole = lazy(() => import("./AgentConsole.jsx"));
 
 const COMPANY_PAGE_SIZE = 200;
+// Company-authored second-phase assessments were removed from the company
+// workspace (IS-15). The server refuses them unless
+// COMPANY_PHASE_TWO_ASSESSMENTS=true; this build flag brings the page back.
+const COMPANY_PHASE_TWO = import.meta.env.VITE_COMPANY_PHASE_TWO_ASSESSMENTS === "true";
 
 export default function HiringWorkspace({ role, onLogout }) {
   const C = useConsoleT();
@@ -28,7 +34,8 @@ export default function HiringWorkspace({ role, onLogout }) {
   const errText = useErrorText();
   const lang = useLangValue();
   const setLang = useSetLang();
-  const [page, setPage] = useState("overview");
+  // The page lives in the URL (#/company/<section>) for Back/Forward and links (IS-05).
+  const { section: page, navigate: setPage } = useWorkspaceRoute("company", "overview");
   const [companyEmail, setCompanyEmail] = useState("");
   const [workspace, setWorkspace] = useState(null);
   const [needsOrganisation, setNeedsOrganisation] = useState(false);
@@ -44,6 +51,7 @@ export default function HiringWorkspace({ role, onLogout }) {
   const [selected, setSelected] = useState(null);
   const [detail, setDetail] = useState(null);
   const [interviewGuideJobId, setInterviewGuideJobId] = useState("");
+  const [historyJobId, setHistoryJobId] = useState("");
   const [interviewTarget, setInterviewTarget] = useState(null);
   const applicationDialog = useRef(null);
   useEffect(() => { if (detail) showDialog(applicationDialog.current); }, [detail]);
@@ -196,7 +204,7 @@ export default function HiringWorkspace({ role, onLogout }) {
             .then((x) => setAnalytics(x))
             .catch((e) => { failures.push(U.failedAnalytics + ": " + errText(e)); }),
         );
-        optional.push(
+        if (COMPANY_PHASE_TWO) optional.push(
           api("/company/phase-two")
             .then((p) => setPhaseTwo(p.items || []))
             .catch((e) => { failures.push(U.failedRequests + ": " + errText(e)); }),
@@ -591,13 +599,19 @@ export default function HiringWorkspace({ role, onLogout }) {
     ["overview", CO.nav.overview, "overview"],
     ["jobs", CO.nav.jobs, "jobs"],
     ...(canManagePipeline ? [["applicants", CO.nav.applicants, "team"]] : []),
-    ["assessments", CO.nav.assessments, "exams"],
+    ...(COMPANY_PHASE_TWO ? [["assessments", CO.nav.assessments, "exams"]] : []),
     ["analytics", CO.nav.analytics, "analytics"],
     ["agent", "AI Copilot", "agent"],
     ...(canManageTeam ? [["team", CO.nav.team, "team"]] : []),
     ["settings", CO.nav.settings, "settings"],
     ["security", CO.nav.security, "security"],
   ];
+  // A link to a page this account cannot use (or a removed page such as the
+  // old Assessments page) falls back to the overview once permissions load.
+  const navIds = nav.map(([id]) => id).join("|");
+  useEffect(() => {
+    if (workspace && !navIds.split("|").includes(page)) setPage("overview", "", { replace: true });
+  }, [workspace, navIds, page, setPage]);
   const stages = [
     ["submitted"],
     ["preliminary_assessment"],
@@ -730,7 +744,7 @@ export default function HiringWorkspace({ role, onLogout }) {
     );
   return (
     <div className="cr-app">
-      <a className="ws-skip-link" href="#company-content">{U.skipToContent}</a>
+      <a className="ws-skip-link" href="#company-content" onClick={(event) => focusMainContent(event, "company-content")}>{U.skipToContent}</a>
       <aside className="cr-sidebar">
         <div className="cr-brand">
           <BrandMark className="cr-brand-mark" />
@@ -1439,22 +1453,18 @@ export default function HiringWorkspace({ role, onLogout }) {
                         </button>
                       )}
                       <button
+                        type="button"
                         className="cr-text-btn"
-                        onClick={async () => {
-                          try {
-                            const r = await api(
-                              "/company/jobs/" + j.id + "/revisions",
-                            );
-                            flash(r.items.length + " saved revisions");
-                          } catch (e) {
-                            fail(e);
-                          }
-                        }}
+                        aria-expanded={historyJobId === j.id}
+                        onClick={() => setHistoryJobId((current) => current === j.id ? "" : j.id)}
                       >
                         History
                       </button>
                     </div>
                   </article>
+                  {historyJobId === j.id && (
+                    <JobHistory jobId={j.id} jobTitle={j.title} onClose={() => setHistoryJobId("")} />
+                  )}
                   {interviewGuideJobId === j.id && (
                     <InterviewGuide
                       jobId={j.id}
@@ -1697,7 +1707,7 @@ export default function HiringWorkspace({ role, onLogout }) {
               </div>
             </section>
           )}
-          {page === "assessments" && (
+          {COMPANY_PHASE_TWO && page === "assessments" && (
             <section>
               <div className="cr-page-heading">
                 <div>
@@ -2647,16 +2657,18 @@ export default function HiringWorkspace({ role, onLogout }) {
                   >
                     {U.updateStage}
                   </button>
-                  <button
-                    className="cr-outline-btn"
-                    onClick={() => {
-                      setSelectedApp(selected);
-                      setPage("assessments");
-                      setDetail(null);
-                    }}
-                  >
-                    {U.configurePhaseTwo}
-                  </button>
+                  {COMPANY_PHASE_TWO && (
+                    <button
+                      className="cr-outline-btn"
+                      onClick={() => {
+                        setSelectedApp(selected);
+                        setPage("assessments");
+                        setDetail(null);
+                      }}
+                    >
+                      {U.configurePhaseTwo}
+                    </button>
+                  )}
                 </div>
               )}{" "}
               {canManagePipeline && (

@@ -51,6 +51,8 @@ const ICONS = {
   edit: "M4 20h4L19 9l-4-4L4 16Z M13.5 6.5l4 4",
   code: "M8 8l-4 4 4 4 M16 8l4 4-4 4 M14 5l-4 14",
   list: "M9 6h11 M9 12h11 M9 18h11 M4.5 6v.01 M4.5 12v.01 M4.5 18v.01",
+  location: "M12 21s-7-6.2-7-11.5a7 7 0 0 1 14 0C19 14.8 12 21 12 21Z M12 12a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5",
+  history: "M3.5 12a8.5 8.5 0 1 0 2.5-6 M3 4v4h4 M12 8v4l3 2",
 };
 const ALIASES = { applicants: "team", users: "team", candidates: "profile", companies: "building", assessments: "exams", appeals: "appeals", resources: "learning", reports: "analytics", trash: "close" };
 

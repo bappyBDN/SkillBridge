@@ -457,3 +457,66 @@ def test_old_consent_must_be_given_again_for_server_transcription():
     assert client.post(f"/api/live-interviews/{iid}/ticket", headers=headers(candidate)).status_code == 409
     _consent(candidate, iid)
     assert client.get(f"/api/live-interviews/{iid}", headers=headers(candidate)).json()["consent_required"] is False
+
+
+# --------------------------------------------------------------------------- IS-16: interviewer-only transcription
+def test_only_the_interviewer_controls_room_transcription(monkeypatch):
+    import ai_interview
+    monkeypatch.setattr(ai_interview, "_transcribe", lambda *a, **k: "")
+    monkeypatch.setattr(live_interview, "server_transcription", lambda: True)
+    owner, _cid, candidate, _jid, aid = _setup()
+    iid = _room(owner, aid)
+    _consent(candidate, iid)
+    assert client.get(f"/api/live-interviews/{iid}", headers=headers(candidate)).json()["transcription_enabled"] is True
+    # The candidate can neither switch it off over REST...
+    assert client.post(f"/api/live-interviews/{iid}/transcription", headers=headers(candidate),
+                       json={"enabled": False}).status_code == 403
+    with client.websocket_connect(f"/api/live-interviews/{iid}/ws?ticket={_ticket(owner, iid)}") as rec, \
+            client.websocket_connect(f"/api/live-interviews/{iid}/ws?ticket={_ticket(candidate, iid)}") as cand:
+        assert rec.receive_json()["data"]["transcription_enabled"] is True
+        joined = cand.receive_json()
+        assert joined["event"] == "room:joined" and joined["data"]["transcription_enabled"] is True
+        rec.receive_json()  # peer:joined
+        # ...nor over the socket: the message is ignored.
+        cand.send_json({"event": "transcript:control", "data": {"enabled": False}})
+        cand.send_json({"event": "ping", "data": {}})
+        assert cand.receive_json()["event"] == "pong"
+        assert live_interview._room_transcription_on(iid) is True
+        # The interviewer pauses it for both participants.
+        rec.send_json({"event": "transcript:control", "data": {"enabled": False}})
+        assert rec.receive_json() == {"event": "transcript:control", "data": {"enabled": False}}
+        assert cand.receive_json() == {"event": "transcript:control", "data": {"enabled": False}}
+        # While paused nothing is stored, from the socket or from speech clips.
+        cand.send_json({"event": "transcript:new_entry", "data": {"text": "hello", "id": "d" * 32}})
+        assert _speech(candidate, iid, "e" * 32, browser_text="hello").json()["entry"] is None
+        cand.send_json({"event": "ping", "data": {}})
+        assert cand.receive_json()["event"] == "pong"
+    assert client.get(f"/api/live-interviews/{iid}", headers=headers(owner)).json()["transcript"] == []
+    resumed = client.post(f"/api/live-interviews/{iid}/transcription", headers=headers(owner), json={"enabled": True})
+    assert resumed.status_code == 200 and resumed.json() == {"transcription_enabled": True}
+
+
+# --------------------------------------------------------------------------- IS-17: Bangla transcript text
+BN = "আমি একজন ডেভেলপার"  # "I am a developer"
+
+
+def test_bangla_whisper_text_is_normalised_to_nfc():
+    import unicodedata
+    decomposed = unicodedata.normalize("NFD", "কো")  # KO: vowel sign stored as two marks
+    text, source = live_interview._speech_text(decomposed, "", "bn-BD")
+    assert source == "whisper" and text == "কো" and len(text) == 2
+
+
+@pytest.mark.parametrize("broken", [
+    "আমি ��",            # broken UTF-8 from a split token
+    "োআমি",                     # vowel sign with no letter before it
+    "मैं डेवलपर",  # Devanagari for a Bangla speaker
+])
+def test_broken_bangla_whisper_text_falls_back_to_the_browser_caption(broken):
+    assert live_interview._speech_text(broken, BN, "bn-BD") == (BN, "browser")
+
+
+def test_broken_bangla_without_caption_is_repaired_not_stored_broken():
+    text, source = live_interview._speech_text("োআমি �", "", "bn-BD")
+    assert (text, source) == ("আমি", "whisper")
+    assert live_interview._speech_text("Café naı̈ve", "", "en-US")[1] == "whisper"

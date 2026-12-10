@@ -5,6 +5,7 @@ import CvUpdatePanel from "./CvUpdatePanel.jsx";
 import { DICT, useErrorText, useFormat, useLangValue, useT } from "./i18n.js";
 import { normalizeProject, PROJECT_DEFAULTS, projectsForSave, splitTechnologies } from "./profileFields.js";
 import { setUnsavedChanges } from "./unsavedChanges.js";
+import { checkProfilePhoto } from "./photoCheck.js";
 
 const SCALAR_FIELDS = ["headline", "phone", "location", "summary", "linkedin", "github", "portfolio"];
 const LIST_KEYS = {
@@ -251,8 +252,20 @@ function CandidateProfileWorkspace({ onSaved, onAvatarChanged, ownerKey, draftMo
       setAvatarError(tp("avatarSize"));
       return;
     }
-    setAvatarPreview(URL.createObjectURL(file));
+    const preview = URL.createObjectURL(file);
+    setAvatarPreview(preview);
     setAvatarBusy(true);
+    // The photo is what identity verification compares against (IS-02):
+    // require one clear face before saving it. If the face model cannot run
+    // in this browser the upload continues; the identity check repeats this.
+    const check = await checkProfilePhoto(preview).catch(() => null);
+    if (check && !check.ok) {
+      setAvatarPreview(null);
+      URL.revokeObjectURL(preview);
+      setAvatarError(new Error(check.message));
+      setAvatarBusy(false);
+      return;
+    }
     const form = new FormData();
     form.append("file", file);
     try {

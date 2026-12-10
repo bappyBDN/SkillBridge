@@ -2489,3 +2489,6 @@ body.exam-live .candidate-page > .journey-content{padding:0;border:0;background:
   .top.sb-top-landing .sb-top-signin span{margin-left:6px}
   .top.sb-top-landing .seg button{padding:6px 8px;font-size:12px}
 }
+
+/* Bengali has no italic: never slant it synthetically (IS-17). */
+:lang(bn) { font-synthesis: weight; }

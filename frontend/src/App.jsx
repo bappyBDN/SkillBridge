@@ -1,4 +1,7 @@
 import { roomIdFromHash } from "./liveInterview.js";
+import { focusMainContent, parseWorkspaceRoute, publicJobIdFromHash, rememberRouteForLogin, takeRouteAfterLogin, useWorkspaceRoute } from "./workspaceRoute.js";
+import { CandidateJobDetail, CandidateJobs, PublicJob } from "./Jobs.jsx";
+import { checkProfilePhoto, describeFaceMatch, MATCH_THRESHOLD, PHOTO_GUIDANCE } from "./photoCheck.js";
 import { formatMeetingTime } from "./interviewMedia.js";
 import { lazy, Suspense, useEffect, useId, useState, useCallback, useRef, Component } from "react";
 import { api, getToken, sendExitBeacon, setToken } from "./api.js";
@@ -55,11 +58,15 @@ const VoiceInterview = lazy(() => import("./VoiceInterview.jsx"));
 const AIInterviewCards = lazy(() => import("./AIInterviewCards.jsx"));
 const LiveInterviewRoom = lazy(() => import("./LiveInterviewRoom.jsx"));
 
-/** A signed-out participant opened a live interview link: go back to it after sign-in. */
+/**
+ * A signed-out visitor opened a deep link (live interview room, workspace page
+ * or job): go back to it after sign-in.
+ */
 function resumeLiveRoomAfterLogin() {
-  const target = sessionStorage.getItem("sb_after_login") || "";
-  sessionStorage.removeItem("sb_after_login");
-  if (roomIdFromHash(target)) location.hash = target;
+  const target = takeRouteAfterLogin();
+  if (roomIdFromHash(target) || publicJobIdFromHash(target)) location.hash = target;
+  // The workspace reads its page from the URL when it mounts.
+  else if (parseWorkspaceRoute(target)) history.replaceState(history.state, "", target);
 }
 
 const SAMPLE_CV = `Sadia Rahman
@@ -251,11 +258,13 @@ function Landing({ onAuthed }) {
   const t = useT();
   const L = t("landing");
   const H = L.home;
+  // A workspace link opened while signed out goes straight to sign-in.
+  const deepLink = Boolean(parseWorkspaceRoute(location.hash));
   const [mode, setMode] = useState(
-    location.hash === "#signin" ? "login" : "register",
+    location.hash === "#signin" || deepLink ? "login" : "register",
   );
   const [authOpen, setAuthOpen] = useState(
-    location.hash === "#signin" || location.hash === "#signup",
+    location.hash === "#signin" || location.hash === "#signup" || deepLink,
   );
   const [journey, setJourney] = useState("candidate");
   const [faqOpen, setFaqOpen] = useState(0);
@@ -3745,7 +3754,6 @@ function AssessmentNotifications({ attempts, onRefresh, unreadKeys, server, serv
   const notifications = assessmentNotificationItems(attempts);
   const serverItems = server?.items || [];
   const feed = mergeNotificationFeed(notifications, serverItems);
-  const latest = notifications[0];
   const serverState = server && (
     <div aria-live="polite">
       {server.status === "loading" && !serverItems.length && <p className="assessment-notification-empty">{t("loading")}</p>}
@@ -3767,20 +3775,12 @@ function AssessmentNotifications({ attempts, onRefresh, unreadKeys, server, serv
   }
   const date = (timestamp) => formatDateTime(timestamp, lang, undefined, "");
   const statusKey = (decision) => `assessmentReview_${decision}`;
-  const statusDecision = latest ? attemptOutcome(latest) : "pending";
-  const reviewedAt = latest ? Math.max(Number(latest.reviewed_at) || 0, Number(latest.appeal_decided_at) || 0, Number(latest.honesty?.reviewed_at) || 0) : 0;
+  // One list, newest first (IS-07). A separate "latest assessment" summary on
+  // top made an older item look newer than the notifications below it.
   return (
     <div className="assessment-notifications" aria-live="polite">
       {serverState}
       <div className="assessment-notification-panel">
-        {latest && <div className="assessment-notification-heading">
-          <div>
-            <small>{typeof latest.overall === "number" ? t("latestReviewed") : t("latestUpdate")}</small>
-            <strong>{typeof latest.overall === "number" ? `${latest.overall} / 100` : t(statusKey(statusDecision))}</strong>
-            {reviewedAt ? <small>{date(reviewedAt)}</small> : null}
-          </div>
-          <span className="assessment-notification-count" aria-label={`${feed.length} ${t("assessmentUpdates")}`}>{feed.length}</span>
-        </div>}
         {feed.map(({ source, key, item: attempt }) => source === "server" ? (
           <ServerNotificationItem
             key={key}
@@ -4158,20 +4158,12 @@ function IdentityCheck({ cameraStream, avatarUrl, status, onChange, onAvatarUplo
     setReference({ state: "loading", descriptor: null, message: "Reading your profile photo…" });
     (async () => {
       try {
-        const faceapi = await loadFaceApi();
-        const image = await loadImageElement(avatarUrl);
-        const detections = await faceapi
-          .detectAllFaces(image, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.4 }))
-          .withFaceLandmarks(true)
-          .withFaceDescriptors();
+        // One clear, large-enough face, or the comparison cannot be trusted (IS-02).
+        const check = await checkProfilePhoto(avatarUrl);
         if (cancelled) return;
-        if (detections.length === 0) {
-          setReference({ state: "error", descriptor: null, message: "No face was found in your profile photo. Upload a clear, front-facing photo." });
-        } else if (detections.length > 1) {
-          setReference({ state: "error", descriptor: null, message: "Your profile photo contains more than one face." });
-        } else {
-          setReference({ state: "ready", descriptor: detections[0].descriptor, message: "Profile photo ready." });
-        }
+        setReference(check.ok
+          ? { state: "ready", descriptor: check.descriptor, message: "Profile photo ready." }
+          : { state: "error", descriptor: null, message: check.message });
       } catch (error) {
         if (!cancelled) setReference({ state: "error", descriptor: null, message: error.message || "Could not analyse the profile photo." });
       }
@@ -4207,14 +4199,16 @@ function IdentityCheck({ cameraStream, avatarUrl, status, onChange, onAvatarUplo
       if (detections.length > 1) throw new Error("More than one face is visible. Only you should be in the frame.");
       const distance = faceapi.euclideanDistance(reference.descriptor, detections[0].descriptor);
       const similarity = Math.max(0, Math.min(100, Math.round((1 - distance) * 100)));
-      const match = distance <= 0.6;
+      const verdict = describeFaceMatch(distance);
+      const match = verdict.match;
       setLive({
         state: match ? "match" : "mismatch",
         similarity,
         distance,
+        band: verdict.label,
         message: match
-          ? "Live face matches your profile photo."
-          : "Live face does not match your profile photo closely enough.",
+          ? "Your live face matches your profile photo."
+          : "Your live face does not match your profile photo.",
       });
       onChange({
         status: match ? "verified" : "flagged",
@@ -4253,10 +4247,24 @@ function IdentityCheck({ cameraStream, avatarUrl, status, onChange, onAvatarUplo
     if (!file) return;
     setUploadBusy(true);
     try {
+      const preview = URL.createObjectURL(file);
+      try {
+        const check = await checkProfilePhoto(preview).catch(() => null);
+        if (check && !check.ok) {
+          setReference({ state: "error", descriptor: null, message: check.message });
+          return;
+        }
+      } finally {
+        URL.revokeObjectURL(preview);
+      }
       const form = new FormData();
       form.append("file", file);
       await api("/candidate/avatar", { method: "POST", form });
       await onAvatarUploaded?.();
+      // A new photo starts a fresh comparison.
+      autoTries.current = 0;
+      setLive({ state: "idle", similarity: null, distance: null, message: "" });
+      onChange({ status: "pending", similarity: null, distance: null, reason: "profile_photo_replaced" });
     } catch (error) {
       setReference({ state: "error", descriptor: null, message: error.message || "Could not upload the profile photo." });
     } finally {
@@ -4280,9 +4288,9 @@ function IdentityCheck({ cameraStream, avatarUrl, status, onChange, onAvatarUplo
             <span className="identity-photo-empty">No profile photo</span>
           )}
           <small>Profile photo</small>
-          {!avatarUrl && (
+          {(!avatarUrl || reference.state === "error" || live.state === "mismatch") && (
             <label className={"identity-upload" + (uploadBusy ? " busy" : "")}>
-              {uploadBusy ? "Uploading…" : "Upload photo"}
+              {uploadBusy ? "Checking photo…" : avatarUrl ? "Replace photo" : "Upload photo"}
               <input
                 type="file"
                 accept="image/png,image/jpeg,image/webp"
@@ -4293,20 +4301,37 @@ function IdentityCheck({ cameraStream, avatarUrl, status, onChange, onAvatarUplo
           )}
         </div>
         <div className="identity-actions">
-          <p className={"identity-state " + live.state}>
+          <div className={"identity-state " + live.state} role="status" aria-live="polite">
             {live.state === "scanning" && "Scanning…"}
-            {live.state === "match" && `Match ${live.similarity}% · distance ${live.distance?.toFixed?.(3) ?? live.distance}`}
-            {live.state === "mismatch" && `Mismatch ${live.similarity}% · distance ${live.distance?.toFixed?.(3) ?? live.distance}`}
+            {(live.state === "match" || live.state === "mismatch") && (
+              <>
+                <strong className="identity-verdict">{live.state === "match" ? "✓ Identity confirmed" : "✕ Not a match"}</strong>
+                <span>{live.message} <b>Result: {live.band}.</b></span>
+                {live.state === "mismatch" && (
+                  <span className="identity-advice">
+                    This usually means the profile photo is old, unclear or not of you. Replace it with a recent photo of yourself, then scan again. {PHOTO_GUIDANCE}
+                  </span>
+                )}
+                <details className="identity-details">
+                  <summary>How is this decided?</summary>
+                  <p>
+                    Your live face and your profile photo are compared on this device as a distance (lower means more alike).
+                    A distance of {MATCH_THRESHOLD.toFixed(2)} or less counts as the same person. This scan measured {Number(live.distance).toFixed(2)}.
+                    Nothing is decided automatically: a mismatch is passed to a human reviewer.
+                  </p>
+                </details>
+              </>
+            )}
             {live.state === "error" && live.message}
             {(live.state === "idle") && (cameraStream && reference.state === "ready" ? "Look at the camera — checking automatically…" : (reference.message || "Enable the webcam, then scan your face."))}
-          </p>
+          </div>
           <button
             type="button"
             className="btn"
             onClick={scan}
             disabled={disabled || busy || !ready || !cameraStream}
           >
-            {busy ? "Checking…" : live.state === "match" ? "Scan again" : "Scan my face"}
+            {busy ? "Checking…" : live.state === "match" || live.state === "mismatch" ? "Scan again" : "Scan my face"}
           </button>
           {reference.state === "loading" && <small>Loading face recognition models…</small>}
           {reference.state === "missing" && <small>Identity verification needs a profile photo. Upload one above.</small>}
@@ -6051,124 +6076,6 @@ function CandidateProfileOnboarding({ onSaved, ownerKey }) {
 }
 
 
-function CandidateJobs() {
-  const [jobs, setJobs] = useState([]),
-    [apps, setApps] = useState([]),
-    [search, setSearch] = useState(""),
-    [kind, setKind] = useState("All"),
-    [error, setError] = useState(""),
-    [notice, setNotice] = useState(""),
-    [loading, setLoading] = useState(true);
-  const load = async () => {
-    try {
-      const [j, a] = await Promise.all([
-        api("/jobs"),
-        api("/applications/mine"),
-      ]);
-      setJobs(j.items || []);
-      setApps(a.items || []);
-    } catch (e) {
-      setError(currentErrorText(e) || "Could not load jobs");
-    } finally {
-      setLoading(false);
-    }
-  };
-  useEffect(() => {
-    load();
-  }, []);
-  const apply = async (id) => {
-    try {
-      const r = await api("/jobs/" + id + "/apply", { method: "POST" });
-      setNotice(
-        r.status === "already_applied"
-          ? "You have already applied."
-          : "Application submitted.",
-      );
-      await load();
-    } catch (e) {
-      setError(currentErrorText(e) || "Could not apply");
-    }
-  };
-  const applied = new Set(apps.map((a) => a.job_id));
-  const filtered = jobs.filter(
-    (j) =>
-      (kind === "All" || j.employment_type === kind) &&
-      [j.title, j.description, j.company_name, ...(j.skills || [])]
-        .join(" ")
-        .toLowerCase()
-        .includes(search.toLowerCase()),
-  );
-  if (loading) return <div className="portal-panel">Loading jobs…</div>;
-  return (
-    <section>
-      <div className="job-filters">
-        <input
-          aria-label="Search jobs"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search title, company or skill…"
-        />
-        <select value={kind} onChange={(e) => setKind(e.target.value)}>
-          <option>All</option>
-          {[
-            "Internship",
-            "Full-time",
-            "Part-time",
-            "Contract",
-            "Temporary",
-          ].map((x) => (
-            <option key={x}>{x}</option>
-          ))}
-        </select>
-      </div>
-      {notice && (
-        <p className="success-note" role="status">
-          {notice}
-        </p>
-      )}
-      {error && (
-        <p className="err" role="alert">
-          {error}
-        </p>
-      )}
-      <div className="job-grid">
-        {filtered.map((j) => (
-          <article className="job-card" key={j.id}>
-            <div className="job-card-top">
-              <span className="job-icon" aria-hidden="true"><WorkspaceIcon name="jobs" size={18} /></span>
-              {j.is_mock && <span className="chip chip-mock">MOCK DATA</span>}
-            </div>
-            <h3>{j.title}</h3>
-            <p className="job-company">{j.company_name}</p>
-            <p>{j.description}</p>
-            <div className="job-meta">
-              <span>{j.location}</span>
-              <span>{j.employment_type}</span>
-            </div>
-            <div className="job-skill-tags">
-              {(j.skills || []).map((s) => (
-                <span key={s}>{s}</span>
-              ))}
-            </div>
-            <button
-              className={"btn " + (applied.has(j.id) ? "ghost" : "")}
-              disabled={applied.has(j.id)}
-              onClick={() => apply(j.id)}
-            >
-              {applied.has(j.id) ? "Application sent" : "Apply now"}
-            </button>
-          </article>
-        ))}
-      </div>
-      {!filtered.length && (
-        <div className="empty-state">
-          <h3>No matching jobs</h3>
-          <p>Try another search term or filter.</p>
-        </div>
-      )}
-    </section>
-  );
-}
 /** Platform-approved next-stage invitations for the candidate's applications. */
 function PhaseTwoInvites({ onChanged }) {
   const t = useT();
@@ -6457,7 +6364,13 @@ function CandidatePortal({ st, refresh, tick, setTick, onLogout }) {
     const timer = setTimeout(run, 1500);
     return () => clearTimeout(timer);
   }, []);
-  const [section, setSection] = useState("overview");
+  const t = useT();
+  // The page lives in the URL (#/candidate/<section>[/<param>]) so Back,
+  // Forward, refresh and shared links work (IS-05, IS-03).
+  const { section, param: routeParam, explicit: routeExplicit, navigate } = useWorkspaceRoute("candidate", "overview", {
+    canLeave: () => confirmDiscardUnsaved(t("unsavedChangesConfirm")),
+  });
+  const openedFromLink = useRef(routeExplicit);
   const [interviewInvite, setInterviewInvite] = useState(null);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [journeyView, setJourneyView] = useState(() => {
@@ -6470,15 +6383,15 @@ function CandidatePortal({ st, refresh, tick, setTick, onLogout }) {
   useEffect(() => {
     api("/candidate/profile/status")
       .then((result) => {
-        if (result.status !== "confirmed") {
-          setSection("profile");
+        // New candidates start on their profile, unless they opened a link.
+        if (result.status !== "confirmed" && !openedFromLink.current) {
+          navigate("profile", "", { replace: true });
         }
       })
       .catch((error) => {
         console.error("Could not load candidate profile status:", error);
       });
-  }, []);
-  const t = useT();
+  }, [navigate]);
   const done = (st?.attempts || []).filter((a) => a.status === "done");
   const notificationItems = assessmentNotificationItems(st?.attempts);
   const notificationOwner = st?.user?.email || "";
@@ -6587,16 +6500,44 @@ function CandidatePortal({ st, refresh, tick, setTick, onLogout }) {
     GROWTH: W.groupGrowth,
     ACCOUNT: W.groupAccount,
   };
-  const go = (id) => {
+  const go = (id, param = "") => {
     // Unsaved profile edits ask before they are discarded (FUNC-12).
     if (id !== section && !confirmDiscardUnsaved(t("unsavedChangesConfirm"))) return;
-    setSection(id);
+    navigate(id, param);
     closeNotifications();
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
+  // Journey steps are part of the URL too (#/candidate/journey/<step>).
+  const setJourneyStep = useCallback((step) => {
+    setJourneyView(step);
+    if (section === "journey") navigate("journey", step);
+  }, [navigate, section]);
+  useEffect(() => {
+    if (section !== "journey") return;
+    if (STEPS.includes(routeParam)) {
+      if (routeParam !== journeyView) setJourneyView(routeParam);
+    } else {
+      navigate("journey", journeyView, { replace: true });
+    }
+  }, [section, routeParam, journeyView, navigate]);
+  // An unknown page in the URL falls back to the dashboard.
+  useEffect(() => {
+    if (!nav.some((item) => item.id === section)) navigate("overview", "", { replace: true });
+    // nav ids are static for the candidate workspace.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [section, navigate]);
+  const bellRef = useRef(null);
+  useEffect(() => {
+    if (!notificationsOpen) return undefined;
+    const onPointer = (event) => {
+      if (bellRef.current && !bellRef.current.contains(event.target)) closeNotifications();
+    };
+    document.addEventListener("mousedown", onPointer);
+    return () => document.removeEventListener("mousedown", onPointer);
+  }, [notificationsOpen, closeNotifications]);
   return (
     <div className="candidate-shell">
-      <a className="ws-skip-link" href="#candidate-content">Skip to content</a>
+      <a className="ws-skip-link" href="#candidate-content" onClick={(event) => focusMainContent(event, "candidate-content")}>Skip to content</a>
       <aside className="candidate-sidebar">
         <div className="sidebar-brand">
           <BrandMark className="brand-mark tf-logo-mark" />
@@ -6651,11 +6592,14 @@ function CandidatePortal({ st, refresh, tick, setTick, onLogout }) {
           <div className="ws-location"><small>{W.groupWorkspace}</small><strong>{nav.find((item) => item.id === section)?.label}</strong></div>
           <WorkspaceSearch items={nav} onNavigate={go} lang={lang} />
           <div className="topbar-actions">
+            <div className="sb-bell" ref={bellRef}>
             <button type="button" className="tf-icon-btn sb-bell-btn" title={badgeCount ? `${W.notifications || "Notifications"} (${badgeCount})` : W.notifications || "Notifications"} aria-label={W.notifications || "Notifications"} aria-describedby={badgeCount ? "candidate-notification-count" : undefined} aria-expanded={notificationsOpen} aria-controls="candidate-notifications" onClick={toggleNotifications}>
               <WorkspaceIcon name="bell" size={19} />
               {badgeCount ? <span className="tf-dot sb-bell-badge" data-testid="notification-badge" aria-hidden="true">{badgeCount > 99 ? "99+" : badgeCount}</span> : null}
             </button>
             <span id="candidate-notification-count" className="sb-sr-only" aria-live="polite">{badgeCount ? `${badgeCount} ${t("notificationsUnread")}` : ""}</span>
+            {notificationsOpen && <section className="sb-bell-panel portal-panel ws-notifications" id="candidate-notifications" aria-label={W.notifications || "Notifications"}><div className="panel-heading"><h2>{W.notifications || "Notifications"}</h2><button type="button" className="cr-outline-btn" onClick={closeNotifications}>{t("close")}</button></div><AssessmentNotifications attempts={st.attempts || []} onRefresh={refresh} unreadKeys={highlightKeys} server={serverNotifications} serverHighlight={serverHighlight} onOpenServer={(item) => { const target = sectionForNotificationLink(item.link, "candidate", nav.map((entry) => entry.id)); if (target) go(target); }} /></section>}
+            </div>
             <div className="language-switch tf-lang">
               <select
                 aria-label="Language"
@@ -6703,7 +6647,6 @@ function CandidatePortal({ st, refresh, tick, setTick, onLogout }) {
           ))}
         </nav>
         <div className="candidate-page" id="candidate-content" tabIndex={-1}>
-          {notificationsOpen && <section className="portal-panel ws-notifications" id="candidate-notifications" aria-label="Assessment notifications"><div className="panel-heading"><h2>{t("assessmentUpdates")}</h2><button type="button" className="cr-outline-btn" onClick={closeNotifications}>{t("close")}</button></div><AssessmentNotifications attempts={st.attempts || []} onRefresh={refresh} unreadKeys={highlightKeys} server={serverNotifications} serverHighlight={serverHighlight} onOpenServer={(item) => { const target = sectionForNotificationLink(item.link, "candidate", nav.map((entry) => entry.id)); if (target) go(target); }} /></section>}
           {section === "overview" && (
             <>
               <div className="ws-overview-heading"><div><span className="eyebrow">Your personal workspace</span><h1>Career overview</h1></div><span className="ws-date">{formatDate(new Date(), lang, { weekday: "short", day: "numeric", month: "long", year: undefined })}</span></div>
@@ -6832,7 +6775,7 @@ function CandidatePortal({ st, refresh, tick, setTick, onLogout }) {
           )}
           {section === "jobs" && (
             <>
-              <div className="page-title">
+              {!routeParam && <div className="page-title">
                 <div>
                   <span className="eyebrow">Opportunities</span>
                   <h1>Find jobs</h1>
@@ -6840,8 +6783,12 @@ function CandidatePortal({ st, refresh, tick, setTick, onLogout }) {
                     Search the current marketplace and apply to a suitable role.
                   </p>
                 </div>
-              </div>
-              <CandidateJobs />
+              </div>}
+              {routeParam ? (
+                <CandidateJobDetail jobId={routeParam} onBack={() => go("jobs")} />
+              ) : (
+                <CandidateJobs onOpen={(id) => go("jobs", id)} />
+              )}
             </>
           )}
           {section === "applications" && (
@@ -6910,7 +6857,7 @@ function CandidatePortal({ st, refresh, tick, setTick, onLogout }) {
                         ? "dim"
                         : "")
                     }
-                    onClick={() => setJourneyView(s)}
+                    onClick={() => setJourneyStep(s)}
                   >
                     <span className="n">{i + 1}</span>
                     {t("steps")[s]}
@@ -6926,7 +6873,7 @@ function CandidatePortal({ st, refresh, tick, setTick, onLogout }) {
                   setTick={setTick}
                   done={done}
                   v={journeyView}
-                  setV={setJourneyView}
+                  setV={setJourneyStep}
                 />
               </div>
             </>
@@ -6947,7 +6894,7 @@ function CandidatePortal({ st, refresh, tick, setTick, onLogout }) {
                 <Learn
                   onNext={() => {
                     setJourneyView("retest");
-                    go("journey");
+                    go("journey", "retest");
                   }}
                 />
               </div>
@@ -7168,6 +7115,8 @@ function Shell({ lang, setLang }) {
     // (SB-003 / AUTH-05).
     api("/auth/logout", { method: "POST" }).catch(() => {});
     setToken(null);
+    // Leave the workspace URL so the next visitor starts on the home page.
+    history.replaceState(null, "", location.pathname + location.search);
     setAuthed(false);
     setRole(null);
     setSt(null);
@@ -7274,7 +7223,9 @@ export default function App() {
   const m = hash.match(/^#\/p\/([\w-]+)/);
   const resetRoute = /^#\/reset-password/.test(hash);
   const liveRoomId = roomIdFromHash(hash);
-  if (liveRoomId && !getToken()) sessionStorage.setItem("sb_after_login", hash);
+  const publicJobId = publicJobIdFromHash(hash);
+  // A deep link opened while signed out is restored after sign-in.
+  if (!getToken() && (liveRoomId || parseWorkspaceRoute(hash))) rememberRouteForLogin(hash);
   return (
     <ErrorBoundary>
       <LangCtx.Provider value={lang}>
@@ -7288,6 +7239,8 @@ export default function App() {
             </Suspense>
           ) : m ? (
             <PublicPassport id={m[1]} />
+          ) : publicJobId ? (
+            <PublicJob key={publicJobId} jobId={publicJobId} />
           ) : (
             <Shell lang={lang} setLang={setLang} />
           )}

@@ -119,11 +119,12 @@ export default function InterviewGuide({
       const result = await api("/company/interview-guide", { method: "POST", body });
       setQuestions(withKeys(result.questions || []));
       setFilterSkill("all");
-      setStatus(
+      setStatus([
+        result.notice,
         result.assessment_status === "not_shared"
           ? "Assessment results were not shared. These are foundational live-screening prompts."
           : "Suggested evidence prompts only — use human judgment for every hiring decision.",
-      );
+      ].filter(Boolean).join(" "));
     } catch (cause) {
       setError(errorText(cause));
     } finally {
@@ -157,7 +158,9 @@ export default function InterviewGuide({
       setQuestions((current) =>
         current.map((item) => item.guideKey === question.guideKey ? replacement : item),
       );
-      setStatus("Question regenerated. Review it before adding it to your interview sheet.");
+      setStatus(result.standard_questions_used
+        ? "AI suggestions were unavailable, so a standard evidence-focused question was used. Review it before adding it to your interview sheet."
+        : "Question regenerated. Review it before adding it to your interview sheet.");
     } catch (cause) {
       setError(errorText(cause));
     } finally {
@@ -384,6 +387,9 @@ export default function InterviewGuide({
                     <article className="tf-interview-question" key={question.guideKey}>
                       <header>
                         <span className="tf-interview-skill">{question.targetSkill}</span>
+                        {question.source === "standard" && (
+                          <span className="tf-interview-standard" title="A fixed evidence-focused question, used when the AI suggestion was unavailable">Standard question</span>
+                        )}
                         <button
                           type="button"
                           className={`tf-interview-select${question.pinned ? " selected" : ""}`}

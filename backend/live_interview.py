@@ -46,6 +46,7 @@ import json
 import logging
 import os
 import time
+import unicodedata
 import uuid
 from typing import Dict, List, Literal, Optional
 
@@ -159,6 +160,9 @@ def ensure_schema() -> None:
     # Where a line's text came from: 'whisper' (server) or 'browser' (Web Speech API).
     if "source" not in _columns("live_interview_transcripts"):
         main.run("ALTER TABLE live_interview_transcripts ADD COLUMN source TEXT NOT NULL DEFAULT 'browser'")
+    # Transcription is a room setting only the interviewer can change (IS-16).
+    if "transcription_enabled" not in _columns("live_interviews"):
+        main.run("ALTER TABLE live_interviews ADD COLUMN transcription_enabled INTEGER NOT NULL DEFAULT 1")
 
 
 ensure_schema()
@@ -312,7 +316,24 @@ def _public(interview: dict) -> dict:
         "scheduled_at": interview["scheduled_at"], "note": interview["note"],
         "language": interview["language"], "room_path": "#/interview/room/" + interview["id"],
         "started_at": interview.get("started_at"), "ended_at": interview.get("ended_at"),
+        "transcription_enabled": _transcription_on(interview),
     }
+
+
+def _transcription_on(interview: dict) -> bool:
+    value = interview.get("transcription_enabled")
+    return True if value is None else bool(int(value))
+
+
+def _room_transcription_on(interview_id: str) -> bool:
+    row = main.one("SELECT transcription_enabled FROM live_interviews WHERE id=?", (interview_id,))
+    return bool(row) and _transcription_on(dict(row))
+
+
+def _set_transcription(interview_id: str, enabled: bool, user_id: int) -> None:
+    main.run("UPDATE live_interviews SET transcription_enabled=?,updated_at=? WHERE id=?",
+             (1 if enabled else 0, _now(), interview_id))
+    main.audit(user_id, "live_interview_transcription_" + ("on" if enabled else "off"), interview_id)
 
 
 # --------------------------------------------------------------------------- scheduling
@@ -514,6 +535,24 @@ async def room_end(interview_id: str, user=Depends(main.current_user)):
     return {"status": "completed", "integrity": summary}
 
 
+class TranscriptionBody(BaseModel):
+    enabled: bool
+
+
+@router.post("/api/live-interviews/{interview_id}/transcription")
+async def room_transcription(interview_id: str, body: TranscriptionBody, user=Depends(main.current_user)):
+    """Turn the room's transcript on or off. Interviewer only (IS-16)."""
+    interview = await run_in_threadpool(_load, interview_id)
+    role = await run_in_threadpool(_role_for, user, interview)
+    if role != INTERVIEWER:
+        raise HTTPException(403, "Only the interviewer controls transcription")
+    if interview["status"] not in ACTIVE_STATUSES:
+        raise HTTPException(409, "interview_closed")
+    await run_in_threadpool(_set_transcription, interview["id"], body.enabled, user["id"])
+    await HUB.broadcast(interview["id"], {"event": "transcript:control", "data": {"enabled": body.enabled}})
+    return {"transcription_enabled": body.enabled}
+
+
 # --------------------------------------------------------------------------- REST: company report
 @router.get("/api/company/applications/{application_id}/live-interview")
 def company_live_report(application_id: str, user=Depends(main.current_user)):
@@ -676,20 +715,81 @@ def _save_transcript(interview_id: str, role: str, text: str, language: str,
 
 
 def _clean_text(value, limit: int = MAX_TEXT_CHARS) -> str:
-    return " ".join(str(value or "").split())[:limit]
+    # NFC: decomposed Bengali vowel signs render as broken glyphs in some fonts (IS-17).
+    return unicodedata.normalize("NFC", " ".join(str(value or "").split()))[:limit]
 
 
-def _speech_text(whisper_text: str, browser_text: str) -> tuple:
-    """(text, source). Whisper wins; a known silence phantom only counts if the browser heard it."""
+BENGALI_BLOCK = (0x0980, 0x09FF)
+JOINERS = ("\u200c", "\u200d")
+
+
+def _is_bengali(ch: str) -> bool:
+    return BENGALI_BLOCK[0] <= ord(ch) <= BENGALI_BLOCK[1]
+
+
+def _is_mark(ch: str) -> bool:
+    return unicodedata.category(ch) in ("Mn", "Mc")
+
+
+def _has_base(previous: str) -> bool:
+    """A combining mark needs a letter (or another mark / joiner) right before it."""
+    return previous.isalpha() or _is_mark(previous) or previous in JOINERS
+
+
+def _orphan_marks(text: str) -> int:
+    """Combining marks with no base letter before them: shown as dotted circles."""
+    count = 0
+    previous = " "
+    for ch in text:
+        if _is_mark(ch) and not _has_base(previous):
+            count += 1
+        previous = ch
+    return count
+
+
+def _repair_text(text: str) -> str:
+    """Drop replacement characters and orphan combining marks."""
+    out = []
+    previous = " "
+    for ch in text.replace("\ufffd", ""):
+        if _is_mark(ch) and not _has_base(previous):
+            continue
+        out.append(ch)
+        previous = ch
+    return " ".join("".join(out).split())
+
+
+def _text_is_clean(text: str, language: str) -> bool:
+    """False for text that cannot render properly in the chosen language.
+
+    Whisper decodes byte-level tokens; on Bangla it sometimes returns broken
+    UTF-8 (U+FFFD), stray vowel signs or the wrong script. Such a line falls
+    back to the browser caption, which was already shown correctly."""
+    if not text or "\ufffd" in text or _orphan_marks(text):
+        return False
+    if str(language or "").startswith("bn"):
+        letters = [ch for ch in text if ch.isalpha() or _is_mark(ch)]
+        if letters and sum(1 for ch in letters if _is_bengali(ch)) / len(letters) < 0.5:
+            return False
+    return True
+
+
+def _speech_text(whisper_text: str, browser_text: str, language: str = "en-US") -> tuple:
+    """(text, source). Whisper wins when its text is clean; the browser caption is the fallback.
+
+    A known silence phantom only counts if the browser heard it too."""
     whisper_text = _clean_text(whisper_text)
     browser_text = _clean_text(browser_text)
     if whisper_text and whisper_text.lower().strip() in WHISPER_PHANTOMS \
             and whisper_text.lower().strip(" .!") not in browser_text.lower():
         whisper_text = ""
-    if whisper_text:
+    if whisper_text and _text_is_clean(whisper_text, language):
         return whisper_text, "whisper"
     if browser_text:
-        return browser_text, "browser"
+        return (browser_text if _text_is_clean(browser_text, language) else _repair_text(browser_text)), "browser"
+    repaired = _repair_text(whisper_text)
+    if repaired and _text_is_clean(repaired, language):
+        return repaired, "whisper"
     return "", ""
 
 
@@ -720,6 +820,9 @@ async def room_speech(
     if not clip_id:
         raise HTTPException(422, "A clip id is required")
     language = language if language in LANGUAGES else interview.get("language") or "en-US"
+    if not _transcription_on(interview):
+        # The interviewer paused the transcript: the clip is dropped, never transcribed.
+        return {"entry": None, "source": "", "transcription_enabled": False}
 
     existing, _ = await run_in_threadpool(_existing, "live_interview_transcripts", clip_id, interview["id"])
     if existing:  # a retry after a lost reply: no second transcription
@@ -744,7 +847,7 @@ async def room_speech(
         whisper_text = await run_in_threadpool(
             ai_interview._transcribe, audio_bytes, audio.filename or "", content_type, language,
             clip_ms, "live_interview_stt")
-    text, source = _speech_text(whisper_text, browser_text)
+    text, source = _speech_text(whisper_text, browser_text, language)
     if not text:
         return {"entry": None, "source": ""}
     entry = await run_in_threadpool(_save_transcript, interview["id"], role, text, language,
@@ -834,8 +937,10 @@ async def room_socket(websocket: WebSocket, interview_id: str, ticket: str = "")
         await run_in_threadpool(_mark_live, interview_id)
     started_at = await run_in_threadpool(_started_at, interview_id)
     # server_time lets the browser line its call clock up with stored timestamps.
+    transcription_on = await run_in_threadpool(_room_transcription_on, interview_id)
     await websocket.send_json({"event": "room:joined", "data": {
-        "role": role, "peer_present": peer_present, "started_at": started_at, "server_time": _now()}})
+        "role": role, "peer_present": peer_present, "started_at": started_at, "server_time": _now(),
+        "transcription_enabled": transcription_on}})
     await HUB.send(interview_id, other, {"event": "peer:joined", "data": {"role": role, "started_at": started_at}})
     try:
         while True:
@@ -854,17 +959,29 @@ async def room_socket(websocket: WebSocket, interview_id: str, ticket: str = "")
             elif event == "media:state":
                 state = {k: bool(data.get(k)) for k in ("camera", "microphone", "screen")}
                 await HUB.send(interview_id, other, {"event": "media:state", "data": state})
+            elif event == "transcript:control":
+                # Only the interviewer turns the room transcript on or off (IS-16).
+                if role != INTERVIEWER:
+                    continue
+                transcription_on = bool(data.get("enabled"))
+                await run_in_threadpool(_set_transcription, interview_id, transcription_on, claims["uid"])
+                await HUB.broadcast(interview_id, {"event": "transcript:control",
+                                                   "data": {"enabled": transcription_on}})
             elif event == "transcript:interim":
-                text = str(data.get("text") or "").strip()[:MAX_INTERIM_CHARS]
+                if not await run_in_threadpool(_room_transcription_on, interview_id):
+                    continue
+                text = _clean_text(data.get("text"), MAX_INTERIM_CHARS)
                 await HUB.send(interview_id, other, {"event": "transcript:interim",
                                                       "data": {"role": role, "text": text}})
             elif event == "transcript:new_entry":
-                text = " ".join(str(data.get("text") or "").split())[:MAX_TEXT_CHARS]
-                if not text:
+                language = str(data.get("language") or "")
+                text = _clean_text(data.get("text"))
+                if text and not _text_is_clean(text, language):
+                    text = _repair_text(text)
+                if not text or not await run_in_threadpool(_room_transcription_on, interview_id):
                     continue
                 entry = await run_in_threadpool(_save_transcript, interview_id, role, text,
-                                                str(data.get("language") or ""), data.get("id"),
-                                                data.get("ago_ms"))
+                                                language, data.get("id"), data.get("ago_ms"))
                 if entry:
                     # The echo to the speaker doubles as the delivery acknowledgement.
                     await HUB.broadcast(interview_id, {"event": "transcript:new_entry", "data": entry})

@@ -499,3 +499,20 @@ video.mirrored { transform: scaleX(-1); }
   .li-page { padding: var(--ds-space-5) var(--ds-space-3); }
   .li-toast { left: var(--ds-space-3); right: var(--ds-space-3); bottom: 150px; max-width: none; }
 }
+
+/* Transcription is controlled by the interviewer (IS-16). */
+.li-transcript-owner { font-size: var(--ds-text-sm); color: var(--ds-text-muted); }
+.li-error-text { margin: var(--ds-space-2) 0 0; font-size: var(--ds-text-sm); color: var(--ds-danger-text, #b42318); }
+.li-switch input:disabled + span { opacity: .6; }
+
+/* Bangla transcript lines (IS-17): one Bengali font shapes the whole line, so
+   conjuncts and vowel signs are never split across fonts, and the interim
+   style stays upright (Bengali has no italic; synthetic slant distorts it). */
+.li-room :lang(bn) {
+  font-family: "Noto Sans Bengali", "Nirmala UI", "Vrinda", "Shonar Bangla", "Kohinoor Bangla", var(--ds-font-sans);
+  line-height: 1.7;
+  letter-spacing: normal;
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+.li-line.interim p:lang(bn) { font-style: normal; }

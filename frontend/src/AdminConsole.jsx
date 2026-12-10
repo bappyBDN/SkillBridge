@@ -13,6 +13,11 @@ import { EvidenceImage } from "./AdminEvidence.jsx";
 import AdminInterviews from "./AdminInterviews.jsx";
 import { NotificationBell } from "./NotificationCenter.jsx";
 import { fmt } from "./format.js";
+import { focusMainContent, useWorkspaceRoute } from "./workspaceRoute.js";
+
+/** Academic marks already approved: the approve action is not offered again (IS-14). */
+const academicMarksApproved = (attempt) =>
+  attempt?.publication?.academic_status === "approved" || attempt?.review_decision === "approved";
 
 // Heavy, rarely opened panels load on demand.
 const AgentConsole = lazy(() => import("./AgentConsole.jsx"));
@@ -534,7 +539,8 @@ export default function AdminConsole({ onLogout }) {
   const errText = useErrorText();
   const lang = useLangValue();
   const setLang = useSetLang();
-  const [page, setPage] = useState("overview");
+  // The page lives in the URL (#/admin/<section>) for Back/Forward and links (IS-05).
+  const { section: page, navigate: setPage } = useWorkspaceRoute("admin", "overview");
   const [adminRole, setAdminRole] = useState("super_admin");
   const [data, setData] = useState({});
   const [busy, setBusy] = useState(false);
@@ -1521,11 +1527,11 @@ export default function AdminConsole({ onLogout }) {
   );
   useEffect(() => {
     if (visibleNav.length && !visibleNav.some((x) => x[0] === page))
-      setPage(visibleNav[0][0]);
-    // Only re-check when the admin role (and so the visible pages) changes;
-    // visibleNav is derived from adminRole every render.
+      setPage(visibleNav[0][0], "", { replace: true });
+    // Re-check when the admin role (and so the visible pages) or the page in
+    // the URL changes; visibleNav is derived from adminRole every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [adminRole]);
+  }, [adminRole, page]);
   const current = nav.find((x) => x[0] === page);
   if (adminRole === null) {
     return (
@@ -1543,7 +1549,7 @@ export default function AdminConsole({ onLogout }) {
   }
   return (
     <div className="ad-app">
-      <a className="ws-skip-link" href="#admin-content">{U.skipToContent}</a>
+      <a className="ws-skip-link" href="#admin-content" onClick={(event) => focusMainContent(event, "admin-content")}>{U.skipToContent}</a>
       <aside className="ad-sidebar">
         <div className="ad-brand">
           <BrandMark className="ad-brand-mark" />
@@ -2332,14 +2338,20 @@ export default function AdminConsole({ onLogout }) {
                         <button onClick={() => openReport(x)}>
                           View report
                         </button>
-                        <button
-                          className="ad-mini-primary"
-                          onClick={() =>
-                            openAction("assessment", x.id, "approved")
-                          }
-                        >
-                          Approve academic marks
-                        </button>
+                        {academicMarksApproved(x) ? (
+                          <span className="ad-pill" data-tone="success" title="Academic marks are approved. Adjusting a mark re-opens approval.">
+                            Marks approved
+                          </span>
+                        ) : (
+                          <button
+                            className="ad-mini-primary"
+                            onClick={() =>
+                              openAction("assessment", x.id, "approved")
+                            }
+                          >
+                            Approve academic marks
+                          </button>
+                        )}
                         <button
                           onClick={() =>
                             openAction("assessment", x.id, "needs_more_info")
@@ -4927,12 +4939,12 @@ export default function AdminConsole({ onLogout }) {
                 Use browser print dialog and choose “Save as PDF” for a
                 downloadable report.
               </span>
-              <button type="button" className="ad-mini-primary" disabled={evaluationBusy} onClick={() => {
+              {!academicMarksApproved(selectedReport) && <button type="button" className="ad-mini-primary" disabled={evaluationBusy} onClick={() => {
                 const evaluations = Object.entries(reportEvaluations).filter(([questionId]) => selectedReport.evaluations?.some((evaluation) => evaluation.question_id === questionId)).map(([question_id, edit]) => ({ question_id, marks: edit.marks === "" ? null : Number(edit.marks), admin_note: edit.admin_note || "", additional_info: edit.additional_info || "", status: "approved" }));
                 setAction({ kind: "assessment", id: selectedReport.id, decision: "approved", evaluations });
                 setReason("");
                 setSelectedReport(null);
-              }}>Approve academic marks</button>
+              }}>Approve academic marks</button>}
               <button
                 className="ad-mini-primary"
                 onClick={() => printAssessmentReport(selectedReport)}

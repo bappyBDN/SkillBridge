@@ -200,11 +200,13 @@ def test_interview_guide_unshared_candidate_gets_foundational_context_only(monke
     assert not summary_calls
 
 
-def test_interview_guide_rejects_unrequired_model_skill(monkeypatch):
+def test_interview_guide_drops_unrequired_model_skill_and_fills_standard_questions(monkeypatch):
     owner, _cid, _recruiter, _viewer, _candidate, jid, _aid = _setup()
-    monkeypatch.setattr(
-        "agent_llm.complete_json",
-        lambda *_args, **_kwargs: {
+    calls = []
+
+    def generate(*_args, **_kwargs):
+        calls.append(True)
+        return {
             "data": {
                 "questions": [
                     {
@@ -216,14 +218,77 @@ def test_interview_guide_rejects_unrequired_model_skill(monkeypatch):
                     }
                 ]
             }
-        },
-    )
+        }
+
+    monkeypatch.setattr("agent_llm.complete_json", generate)
     response = client.post(
         "/api/company/interview-guide",
         headers=headers(owner),
         json={"job_id": jid},
     )
-    assert response.status_code == 502
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert len(calls) == 2  # one focused retry for the missing questions
+    assert all(q["targetSkill"] == "SQL" for q in result["questions"])
+    assert [q["category"] for q in result["questions"]].count("Situational") == 2
+    assert len(result["questions"]) == 3
+    assert result["standard_questions_used"] is True
+    assert all(q["source"] == "standard" for q in result["questions"])
+    assert "AI provider" not in response.text
+
+
+def test_interview_guide_repairs_loosely_formatted_model_output(monkeypatch):
+    owner, _cid, _recruiter, _viewer, _candidate, jid, _aid = _setup()
+    calls = []
+
+    def generate(*_args, **_kwargs):
+        calls.append(True)
+        return {"data": {"questions": [
+            # Wrong casing, snake_case keys, four signals and an unknown key.
+            {"question": "Walk me through validating a slow report query.", "target_skill": "sql",
+             "category": "skill verification", "what_to_look_for": ["Reads the plan", "Checks indexes",
+                                                                       "Measures", "Explains"],
+             "difficulty": "medium"},
+            {"question": "A dashboard total changed overnight. What do you do first?", "targetSkill": "SQL",
+             "category": "SITUATIONAL", "whatToLookFor": "Checks source data; Communicates impact"},
+            {"question": "How would you handle an urgent, unclear SQL report request?", "targetSkill": "SQL",
+             "category": "Scenario", "whatToLookFor": ["Clarifies the ask", "Flags limitations"]},
+        ]}}
+
+    monkeypatch.setattr("agent_llm.complete_json", generate)
+    response = client.post("/api/company/interview-guide", headers=headers(owner), json={"job_id": jid})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert len(calls) == 1
+    assert result["standard_questions_used"] is False
+    first = result["questions"][0]
+    assert first["targetSkill"] == "SQL" and first["category"] == "Skill Verification"
+    assert len(first["whatToLookFor"]) == 3 and "difficulty" not in first
+    assert [q["category"] for q in result["questions"]] == ["Skill Verification", "Situational", "Situational"]
+
+
+def test_interview_guide_uses_standard_questions_when_ai_is_unavailable(monkeypatch):
+    import agent_llm
+
+    owner, _cid, _recruiter, _viewer, _candidate, jid, _aid = _setup()
+
+    def unavailable(*_args, **_kwargs):
+        raise agent_llm.AgentLLMUnavailable("No AI provider is configured.")
+
+    monkeypatch.setattr("agent_llm.complete_json", unavailable)
+    response = client.post("/api/company/interview-guide", headers=headers(owner), json={"job_id": jid})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert len(result["questions"]) == 3 and result["standard_questions_used"] is True
+    assert result["notice"].startswith("AI suggestions were unavailable")
+
+    regenerated = client.post("/api/company/interview-guide", headers=headers(owner), json={
+        "job_id": jid, "regenerate_question": {
+            k: result["questions"][0][k] for k in ("question", "targetSkill", "category", "rationale", "whatToLookFor")}})
+    assert regenerated.status_code == 200, regenerated.text
+    replacement = regenerated.json()["questions"][0]
+    assert replacement["question"] != result["questions"][0]["question"]
+    assert replacement["targetSkill"] == "SQL" and replacement["category"] == result["questions"][0]["category"]
 
 
 def test_interview_guide_requires_company_verification_for_applicant_context():
@@ -301,7 +366,18 @@ def test_legacy_publish_goes_to_review(monkeypatch):
     assert client.post("/api/jobs", headers=headers(owner), json=body).json()["status"] == "published"
 
 
-def test_phase_two_full_loop_with_needs_changes_and_candidate_response():
+def test_company_phase_two_endpoints_are_disabled_by_default(monkeypatch):
+    monkeypatch.delenv("COMPANY_PHASE_TWO_ASSESSMENTS", raising=False)
+    owner, _cid, recruiter, _v, _candidate, _jid, aid = _setup(status="in_review")
+    assert client.get("/api/company/phase-two", headers=headers(owner)).status_code == 404
+    assert client.post(f"/api/company/applications/{aid}/phase-two-invitations",
+                       headers=headers(recruiter), json=PHASE_TWO).status_code == 404
+    assert client.put("/api/company/phase-two/anything", headers=headers(recruiter),
+                      json=PHASE_TWO).status_code == 404
+
+
+def test_phase_two_full_loop_with_needs_changes_and_candidate_response(monkeypatch):
+    monkeypatch.setenv("COMPANY_PHASE_TWO_ASSESSMENTS", "true")
     owner, cid, recruiter, _v, candidate, _jid, aid = _setup(status="in_review")
     admin = headers(user("admin", "super_admin"))
     created = client.post(f"/api/company/applications/{aid}/phase-two-invitations",

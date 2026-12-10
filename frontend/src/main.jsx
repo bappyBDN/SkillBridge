@@ -12,6 +12,7 @@ import "./cv-update.css";
 import "./interview.css";
 import "./design-system.css";
 import "./app-shell.css";
+import "./jobs.css";
 
 // Non-render-blocking web fonts (BRW-15): index.html loads the stylesheet as
 // media="print"; apply it once it has arrived.

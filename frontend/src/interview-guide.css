@@ -120,6 +120,15 @@
   font-size: 11px;
   font-weight: 800;
 }
+.tf-interview-standard {
+  margin-right: auto;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: #f2f4f7;
+  color: #475467;
+  font-size: 11px;
+  font-weight: 700;
+}
 .tf-interview-select {
   border: 1px solid #cbd9d4;
   border-radius: 7px;

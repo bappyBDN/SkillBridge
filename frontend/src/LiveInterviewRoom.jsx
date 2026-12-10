@@ -86,7 +86,10 @@ export default function LiveInterviewRoom({ interviewId }) {
   const [myInterim, setMyInterim] = useState("");
   const [peerInterim, setPeerInterim] = useState("");
   const [speechLang, setSpeechLang] = useState("en-US");
+  // Room setting owned by the interviewer; the candidate only follows it (IS-16).
   const [transcriptOn, setTranscriptOn] = useState(true);
+  const [transcriptBusy, setTranscriptBusy] = useState(false);
+  const [transcriptError, setTranscriptError] = useState("");
   const [alerts, setAlerts] = useState([]);
   const [toast, setToast] = useState(null);
   const [drawerTab, setDrawerTab] = useState("transcript");
@@ -147,6 +150,7 @@ export default function LiveInterviewRoom({ interviewId }) {
       setSpeechLang(data.language || "en-US");
       setStartedAt(Number(data.started_at) || null);
       setTranscript(mergeTranscript([], data.transcript));
+      setTranscriptOn(data.transcription_enabled !== false);
       if (data.alerts) setAlerts(mergeAlerts([], data.alerts));
       if (data.status === "completed" || data.status === "cancelled") {
         setSummary(data.integrity || null);
@@ -360,6 +364,7 @@ export default function LiveInterviewRoom({ interviewId }) {
         if (Number(data.server_time)) clockOffsetRef.current = Number(data.server_time) * 1000 - Date.now();
         if (Number(data.started_at)) setStartedAt(Number(data.started_at));
         setPhase("in_call");
+        if (typeof data.transcription_enabled === "boolean") setTranscriptOn(data.transcription_enabled);
         setPeerPresent(Boolean(data.peer_present));
         if (data.peer_present) createPeer();
         sendMediaState();
@@ -397,6 +402,10 @@ export default function LiveInterviewRoom({ interviewId }) {
         break;
       case "transcript:interim":
         setPeerInterim(data.text || "");
+        break;
+      case "transcript:control":
+        setTranscriptOn(Boolean(data.enabled));
+        if (!data.enabled) { setPeerInterim(""); setMyInterim(""); }
         break;
       case "proctor:ack":
         pendingAlertsRef.current.delete(data.id);
@@ -665,6 +674,22 @@ export default function LiveInterviewRoom({ interviewId }) {
       send("transcript:interim", { text });
     }
   }, [send]);
+
+  /** Interviewer only: turn the transcript on or off for both participants. */
+  const changeTranscription = async (enabled) => {
+    if (!isInterviewer) return;
+    setTranscriptOn(enabled);
+    setTranscriptBusy(true);
+    setTranscriptError("");
+    try {
+      await api(`/live-interviews/${interviewId}/transcription`, { method: "POST", body: { enabled } });
+    } catch (e) {
+      setTranscriptOn(!enabled);
+      setTranscriptError(errText(e, "Could not change transcription. Try again."));
+    } finally {
+      setTranscriptBusy(false);
+    }
+  };
 
   const transcribing = inCall && micOn && transcriptOn;
   // Browser recognition: the transcript itself in "browser" mode, live captions in "server" mode.
@@ -1088,13 +1113,13 @@ export default function LiveInterviewRoom({ interviewId }) {
                   {peerInterim && (
                     <li className={"li-line interim " + (isInterviewer ? "answer" : "question")}>
                       <span className="li-avatar sm">{initials(info?.counterpart_name, counterpartLabel[0])}</span>
-                      <div className="li-bubble"><span className="li-who">{counterpartName}<em>speaking…</em></span><p>{peerInterim}</p></div>
+                      <div className="li-bubble"><span className="li-who">{counterpartName}<em>speaking…</em></span><p lang={textLang(peerInterim)}>{peerInterim.normalize("NFC")}</p></div>
                     </li>
                   )}
                   {myInterim && (
                     <li className={"li-line interim mine " + (isInterviewer ? "question" : "answer")}>
                       <span className="li-avatar sm">You</span>
-                      <div className="li-bubble"><span className="li-who">You<em>speaking…</em></span><p>{myInterim}</p></div>
+                      <div className="li-bubble"><span className="li-who">You<em>speaking…</em></span><p lang={textLang(myInterim, speechLang)}>{myInterim.normalize("NFC")}</p></div>
                     </li>
                   )}
                   {!transcript.length && !peerInterim && !myInterim && (
@@ -1107,6 +1132,7 @@ export default function LiveInterviewRoom({ interviewId }) {
                 </ol>
                 <div className="li-transcript-tools">
                   <SpeechStatus status={speechStatus} micOn={micOn} transcriptOn={transcriptOn} server={serverStt}
+                                interviewer={isInterviewer}
                                 unsent={unsent} socketOpen={socketState === "open"} onRestart={restartSpeech} />
                   <div className="li-tool-row">
                     <label className="li-select">
@@ -1115,12 +1141,18 @@ export default function LiveInterviewRoom({ interviewId }) {
                         {SPEECH_LANGUAGES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
                       </select>
                     </label>
-                    <label className="li-switch">
-                      <input type="checkbox" role="switch" checked={transcriptOn} onChange={(e) => setTranscriptOn(e.target.checked)} />
-                      <span aria-hidden="true" />
-                      Transcribe me
-                    </label>
+                    {isInterviewer ? (
+                      <label className="li-switch" title="Records a transcript of both participants">
+                        <input type="checkbox" role="switch" checked={transcriptOn} disabled={transcriptBusy}
+                               onChange={(e) => changeTranscription(e.target.checked)} />
+                        <span aria-hidden="true" />
+                        Transcribe interview
+                      </label>
+                    ) : (
+                      <span className="li-transcript-owner">{transcriptOn ? "Transcript on · set by the interviewer" : "Transcript paused by the interviewer"}</span>
+                    )}
                   </div>
+                  {transcriptError && <p className="li-error-text" role="alert">{transcriptError}</p>}
                 </div>
               </div>
             ) : (
@@ -1144,7 +1176,7 @@ export default function LiveInterviewRoom({ interviewId }) {
 
       <footer className="li-callbar" role="toolbar" aria-label="Call controls">
         <div className="li-callbar-side">
-          <SpeechChip status={speechStatus} micOn={micOn} transcriptOn={transcriptOn} />
+          <SpeechChip status={speechStatus} micOn={micOn} transcriptOn={transcriptOn} interviewer={isInterviewer} />
         </div>
         <div className="li-callbar-main">
           <CallButton label={micOn ? "Mute microphone" : "Unmute microphone"} caption={micOn ? "Mute" : "Unmute"}
@@ -1262,11 +1294,11 @@ function AwayBanner({ episode, serverNow }) {
   );
 }
 
-function SpeechChip({ status, micOn, transcriptOn }) {
+function SpeechChip({ status, micOn, transcriptOn, interviewer }) {
   let text = "Transcription off";
   let state = "off";
-  if (status === "unsupported") { text = "No transcription in this browser"; state = "warn"; }
-  else if (!transcriptOn) { text = "Transcription paused"; }
+  if (!transcriptOn) { text = interviewer ? "Transcription paused" : "Transcript paused by the interviewer"; }
+  else if (status === "unsupported") { text = "No transcription in this browser"; state = "warn"; }
   else if (!micOn) { text = "Muted · not transcribing"; }
   else if (status === "listening") { text = "Transcribing"; state = "on"; }
   else if (status === "blocked") { text = "Transcription blocked"; state = "warn"; }
@@ -1275,12 +1307,16 @@ function SpeechChip({ status, micOn, transcriptOn }) {
   return <span className="li-speech-chip" data-state={state}><i aria-hidden="true" />{text}</span>;
 }
 
-function SpeechStatus({ status, micOn, transcriptOn, server, unsent, socketOpen, onRestart }) {
+function SpeechStatus({ status, micOn, transcriptOn, server, interviewer, unsent, socketOpen, onRestart }) {
   let text = "";
   let tone = "muted";
   let canRestart = false;
-  if (status === "unsupported") { text = "Transcription needs Chrome or Edge."; tone = "warn"; }
-  else if (!transcriptOn) text = "Transcription paused. Turn on “Transcribe me” to save what you say.";
+  if (!transcriptOn) {
+    text = interviewer
+      ? "Transcription is paused for both of you. Turn on “Transcribe interview” to save the conversation."
+      : "The interviewer has paused the transcript. Nothing you say is being saved.";
+  }
+  else if (status === "unsupported") { text = "Transcription needs Chrome or Edge."; tone = "warn"; }
   else if (!micOn) text = "You are muted, so nothing is transcribed.";
   else if (status === "listening") {
     text = server
@@ -1311,6 +1347,15 @@ function SpeechStatus({ status, micOn, transcriptOn, server, unsent, socketOpen,
   );
 }
 
+/**
+ * Language tag for a transcript line. Bengali script gets lang="bn" so the
+ * Bengali font shapes the whole line (IS-17), whatever language was selected.
+ */
+function textLang(text, language = "") {
+  if (/[\u0980-\u09FF]/.test(String(text || ""))) return "bn";
+  return String(language).startsWith("bn") ? "bn" : "en";
+}
+
 function TranscriptLine({ entry, timeBase, mine, counterpartName }) {
   const { offset, clock } = eventTime(entry.created_at, timeBase);
   const interviewer = entry.role === ROLES.INTERVIEWER;
@@ -1324,7 +1369,7 @@ function TranscriptLine({ entry, timeBase, mine, counterpartName }) {
           <span className="li-kind">{interviewer ? "Question" : "Answer"}</span>
           <time title={clock}>{offset || clock}</time>
         </span>
-        <p lang={entry.language === "bn-BD" ? "bn" : "en"}>{entry.text}</p>
+        <p lang={textLang(entry.text, entry.language)}>{String(entry.text || "").normalize("NFC")}</p>
       </div>
     </li>
   );
