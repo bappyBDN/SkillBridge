@@ -5,7 +5,7 @@
  */
 
 export const DEFAULT_PROCTOR_RULES = {
-  rule_version: "interview-proctor-v1",
+  rule_version: "interview-proctor-v2",
   event_cooldown_seconds: 30,
   max_events_per_session: 40,
   max_shots_per_session: 25,
@@ -16,6 +16,8 @@ export const DEFAULT_PROCTOR_RULES = {
     head_turned: { min_ms: 5000, degrees: 25 },
     gaze_away: { min_ms: 5000, cumulative_ms: 12000, window_ms: 30000, deviation: 0.18 },
     gaze_pattern: { episodes: 3 },
+    phone_detected: { min_ms: 2000 },
+    voice_not_answering: { min_ms: 3000 },
   },
   severity: {
     face_absent: "medium",
@@ -38,6 +40,11 @@ export const DEFAULT_PROCTOR_RULES = {
     screen_share_started: "info",
     screen_share_stopped: "medium",
     screen_share_unavailable: "medium",
+    phone_detected: "high",
+    multiple_displays: "medium",
+    voice_not_answering: "low",
+    microphone_lost: "medium",
+    recording_unavailable: "info",
     fullscreen_enter: "info",
   },
 };

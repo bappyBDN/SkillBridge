@@ -2236,3 +2236,33 @@ li.ci-custom-row.has-error { border-color: var(--ds-danger-border, #e5a59f); bac
   .vc-answer-bar { flex-wrap: wrap; }
   .vc-done-btn { flex: 1 1 100%; }
 }
+
+/* ------------------------------------------------------------------ interview video + honesty */
+.vi-rec-badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; background: #fde8e8; color: #9b1c1c; font-size: 12px; font-weight: 700; }
+.vi-rec-badge > span { width: 8px; height: 8px; border-radius: 50%; background: #d92d20; }
+@media (prefers-reduced-motion: no-preference) { .vi-rec-badge > span { animation: vi-rec-blink 1.6s ease-in-out infinite; } }
+@keyframes vi-rec-blink { 50% { opacity: .35; } }
+.ai-recording { margin: 16px 0; padding: 14px; border: 1px solid #e3ebe9; border-radius: 10px; background: #fff; }
+.ai-recording h3 { margin: 0 0 6px; font-size: .85rem; }
+.ai-recording-segment { display: grid; gap: 8px; margin-top: 10px; }
+.ai-recording-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.ai-recording-video { width: 100%; max-width: 480px; aspect-ratio: 4 / 3; background: #111; border-radius: 8px; }
+.ai-recording-chapters { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; max-height: 220px; overflow-y: auto; font-size: 12px; }
+.ai-recording-chapters li { display: flex; gap: 8px; align-items: baseline; }
+.ai-recording-chapters li span { color: var(--ds-text-muted, #5f6f6b); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-honesty { margin: 14px 0; padding: 14px; border: 1px solid #e3ebe9; border-radius: 10px; background: #fbfcfc; }
+.ai-honesty h3 { margin: 0 0 8px; font-size: .85rem; }
+.ai-honesty-values { display: flex; flex-wrap: wrap; gap: 18px; }
+.ai-honesty-values > div { display: grid; gap: 2px; }
+.ai-honesty-values strong.bad { color: #b42318; }
+.ai-honesty-values strong.ok { color: #23735f; }
+.ai-honesty-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; }
+.ai-honesty-form label { display: grid; gap: 4px; font-size: 12px; font-weight: 700; }
+.ai-honesty-form input[type="number"] { width: 90px; }
+.ai-share-choices { margin: 10px 0; padding: 10px 12px; border: 1px solid #e3ebe9; border-radius: 8px; display: grid; gap: 6px; }
+.ai-share-choices legend { font-size: 12px; font-weight: 700; padding: 0 4px; }
+.ci-integrity.shared { display: grid; gap: 8px; }
+.ci-integrity-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ci-flag-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.ci-flag-list li { display: grid; gap: 4px; padding: 8px 10px; border: 1px solid #ebefee; border-radius: 8px; background: #fff; font-size: 12px; }
+.ci-flag-shot { max-width: 240px; border-radius: 6px; }

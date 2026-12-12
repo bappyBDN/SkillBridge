@@ -1025,6 +1025,7 @@ def _purge_evidence_once() -> None:
         import ai_interview
         ai_interview.purge_expired()
         ai_interview.purge_expired_shots()
+        ai_interview.purge_expired_recordings()
     except Exception:
         log.exception("Could not purge expired AI interview data")
     try:

@@ -300,7 +300,15 @@ AI interviews can run at `off`, `light` (browser events), `standard` (+ camera a
 
 **Rules and label** live in `backend/interview_integrity.py` (`PROCTOR_RULES`, `rule_version = interview-proctor-v1`). Defaults: face absent ≥4 s (medium) / ≥12 s (high), multiple faces ≥2 s (high), head turned ≥5 s (medium), gaze away ≥5 s continuous or ≥12 s cumulative in 30 s (low), suppression 3 s after each question, three sustained gaze episodes per answer → one `gaze_pattern` (medium). Server-side cooldown is 30 s per type, max 40 events and 25 snapshots per session. Severity is always recomputed on the server; client severity is ignored.
 
-Labels: **High trust** 0–3, **Medium** 4–8, **Needs review** 9+ or any confirmed high. The company sees only the after-review label, confirmed-flag count and reviewer notes — never events, images or the baseline.
+Labels: **High trust** 0–3, **Medium** 4–8, **Needs review** 9+ or any confirmed high.
+
+**Device and voice checks (rules v2).** Like the initial exam: an on-device object model flags a phone in view for ≥2 s (`phone_detected`, high, with a snapshot); `screen.isExtended` flags a second display (`multiple_displays`); a loudness check flags sustained sound (≥3 s) while the candidate is not answering (`voice_not_answering`, low; the AI's own voice and the answer are never checked); a stopped microphone is `microphone_lost`. All are advisory and reviewed by a person.
+
+**Honesty score.** The same advisory 0–100 score as the initial exam: 100 − 10 per flag point (dismissed flags excluded), capped at 40 after a confirmed high flag. The admin approves, rejects or edits it in the Proctoring tab (note optional). It never changes the interview marks and is never an automatic rejection.
+
+**Interview video.** With the camera on, the whole interview is recorded at 320×240, 10 fps (~90 kbit/s video + 24 kbit/s audio) and uploaded in 10-second pieces to `ai_interview_recording_chunks`. The candidate is told in the consent text and sees a REC badge. Admins can watch it with question markers. It is deleted automatically `AI_INTERVIEW_VIDEO_RETENTION_DAYS` (default 3) after the interview, never later than `AI_INTERVIEW_VIDEO_MAX_DAYS` (default 7).
+
+**What the company sees.** Nothing beyond "integrity review completed" unless the admin allows it when approving (or later): the interview video, and/or the integrity report (reviewed honesty score, trust label, confirmed flags with their snapshots). The integrity report needs a reviewed honesty score first. The baseline photo, dismissed flags and reviewer notes are never shared.
 
 **Storage and retention.** Snapshots go to S3-compatible storage when configured, otherwise to `ai_interview_flag_shots.image_bytes` (≤60 KB each). Uploads must be `image/jpeg`, ≤150 KB, are re-encoded to strip EXIF, and are served by 10-minute signed URLs (or an authenticated data URL in DB mode). Snapshots are deleted after `AI_INTERVIEW_SHOT_RETENTION_DAYS` (default 30), but are held while a session is under review or an appeal is unresolved; the retention clock restarts after a decision. Session deletion removes proctor events, calibration, snapshots and their storage objects; account deletion and `/api/me/export` include the candidate’s own flags and accommodation requests.
 

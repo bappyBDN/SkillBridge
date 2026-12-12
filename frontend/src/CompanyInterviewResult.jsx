@@ -2,6 +2,63 @@ import { useEffect, useState } from "react";
 import { api } from "./api.js";
 import { staffError } from "./interviewErrors.js";
 import { formatMeetingTime } from "./interviewMedia.js";
+import InterviewRecordingPlayer from "./InterviewRecordingPlayer.jsx";
+
+const FLAG_LABEL = {
+  face_absent: "Face not visible",
+  multiple_faces: "More than one face",
+  head_turned: "Head turned away",
+  gaze_away: "Looking away from the screen",
+  gaze_pattern: "Repeated looking away",
+  camera_lost: "Camera stopped",
+  tab_hidden: "Tab hidden",
+  window_blur: "Window lost focus",
+  fullscreen_exit: "Full screen exited",
+  copy: "Copy", cut: "Cut", paste: "Paste",
+  context_menu: "Context menu",
+  printscreen: "Print screen key",
+  devtools_shortcut: "Developer tools shortcut",
+  second_tab: "Second tab opened",
+  beforeunload: "Left or reloaded the page",
+  screen_share_stopped: "Screen sharing stopped",
+  screen_share_unavailable: "Screen sharing unavailable",
+  phone_detected: "Phone or other device in view",
+  multiple_displays: "Second display connected",
+  voice_not_answering: "Sound while not answering",
+  microphone_lost: "Microphone stopped",
+};
+
+/** The integrity report, present only when the platform admin shared it. */
+function SharedIntegrity({ integrity }) {
+  const flags = integrity.flags || [];
+  return (
+    <div className="ci-integrity shared">
+      <div className="ci-integrity-head">
+        <span className="status-pill status-valid">Integrity review completed</span>
+        <span className={"status-pill " + (integrity.trust_label === "Needs review" ? "status-invalid" : integrity.trust_label === "Medium" ? "status-review" : "status-valid")}>
+          Trust: {integrity.trust_label}
+        </span>
+        <strong>Honesty score {integrity.honesty_score}/100</strong>
+      </div>
+      <p className="cr-footnote">{integrity.notice}</p>
+      {flags.length ? (
+        <ul className="ci-flag-list">
+          {flags.map((flag, index) => (
+            <li key={index}>
+              <strong>{FLAG_LABEL[flag.type] || String(flag.type).replaceAll("_", " ")}</strong>
+              <span className="cr-footnote">
+                {flag.severity} · Q{flag.turn_no || "—"} · {stamp(flag.server_ts)}
+              </span>
+              {flag.shot_url && <img className="ci-flag-shot" src={flag.shot_url} alt={`Snapshot: ${flag.type}`} />}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="cr-footnote">The reviewer confirmed no proctoring flags.</p>
+      )}
+    </div>
+  );
+}
 
 const STATUS_LABEL = {
   invited: "Invitation sent",
@@ -238,8 +295,9 @@ export default function CompanyInterviewResult({ applicationId, interview }) {
                   {decisionError && <p className="ci-error" role="alert">{decisionError}</p>}
                 </div>
               </div>
-              {/* Companies get only "review completed" — never labels, points, flags or notes. */}
-              {result.integrity?.review_completed && (
+              {/* Integrity details only when the platform admin shared them. */}
+              {result.integrity?.shared && <SharedIntegrity integrity={result.integrity} />}
+              {result.integrity?.review_completed && !result.integrity?.shared && (
                 <div className="ci-integrity">
                   <span className="status-pill status-valid">Integrity review completed</span>
                   <p className="cr-footnote">
@@ -255,6 +313,9 @@ export default function CompanyInterviewResult({ applicationId, interview }) {
                   : "Marks and notes are the platform reviewer’s final decision; every mark was set by a human reviewer."}
               </p>
               {result.score_scale && <p className="cr-footnote">{result.score_scale}</p>}
+              {result.recording && (
+                <InterviewRecordingPlayer recording={result.recording} note="Shared with you by the platform reviewer." />
+              )}
               {result.audio_mode === "transcript_only" && (
                 <p className="cr-footnote">
                   Transcript-only deployment: audio was not stored for this interview.

@@ -47,6 +47,39 @@ async function modelFileAvailable(path) {
   }
 }
 
+/**
+ * Only the object detector (phone / other device in view), for the AI
+ * interview, which runs its own face model. Reuses the exam's model when it
+ * is already loaded. Runs on this device only.
+ */
+let objectPromise = null;
+export function loadObjectDetector() {
+  if (visionPromise) return visionPromise.then((models) => models.objects || Promise.reject(new Error("object model unavailable")));
+  if (!objectPromise) {
+    objectPromise = (async () => {
+      const vision = await import("@mediapipe/tasks-vision");
+      const files = await vision.FilesetResolver.forVisionTasks("/mediapipe/wasm");
+      const options = { runningMode: "VIDEO", scoreThreshold: 0.45, maxResults: 10 };
+      let lastError;
+      for (const source of OBJECT_MODELS) {
+        if (source.startsWith("/") && !(await modelFileAvailable(source))) continue;
+        for (const delegate of ["GPU", "CPU"]) {
+          try {
+            return await vision.ObjectDetector.createFromOptions(files, {
+              ...options, baseOptions: { modelAssetPath: source, delegate },
+            });
+          } catch (error) { lastError = error; }
+        }
+      }
+      throw lastError || new Error("object model load failed");
+    })().catch((error) => {
+      objectPromise = null;
+      throw error;
+    });
+  }
+  return objectPromise;
+}
+
 let visionPromise = null;
 export function preloadVisionModels() {
   if (!visionPromise) {

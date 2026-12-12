@@ -25,7 +25,98 @@ const TYPE_LABEL = {
   screen_share_started: "Screen share started",
   screen_share_stopped: "Screen share stopped",
   screen_share_unavailable: "Screen share unavailable",
+  phone_detected: "Phone or other device in view",
+  multiple_displays: "Second display connected",
+  voice_not_answering: "Sound while not answering",
+  microphone_lost: "Microphone stopped",
+  recording_unavailable: "Video recording unavailable",
 };
+
+/**
+ * Advisory honesty score, reviewed like the initial skill exam's: the admin
+ * approves, rejects or edits it. It never changes the interview marks and is
+ * never an automatic rejection.
+ */
+function HonestyReview({ inviteId, honesty, onSaved, onNotice }) {
+  const [score, setScore] = useState(String(honesty?.score ?? ""));
+  const [reason, setReason] = useState(honesty?.reason || "");
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  useEffect(() => {
+    setScore(String(honesty?.score ?? ""));
+    setReason(honesty?.reason || "");
+  }, [honesty?.score, honesty?.reason, honesty?.status]);
+  if (!honesty) return null;
+  const save = async (decision) => {
+    setBusy(decision);
+    setError("");
+    const value = Number(score);
+    try {
+      await api(`/admin/interviews/${inviteId}/honesty`, {
+        method: "POST",
+        body: {
+          decision,
+          ...(decision !== "pending" && score !== "" && Number.isFinite(value)
+            ? { score: Math.max(0, Math.min(100, Math.round(value))) } : {}),
+          reason: reason.trim(),
+        },
+      });
+      onNotice?.(decision === "pending" ? "Honesty review reset to pending." : `Honesty score ${decision}.`);
+      await onSaved?.();
+    } catch (e) {
+      setError(staffError(e, "The honesty review could not be saved."));
+    } finally {
+      setBusy("");
+    }
+  };
+  return (
+    <div className="ai-honesty">
+      <h3>Honesty score</h3>
+      <div className="ai-honesty-values">
+        <div><span className="cr-footnote">From the flags</span><strong>{honesty.auto_score}/100</strong></div>
+        <div><span className="cr-footnote">Current</span><strong>{honesty.score}/100</strong></div>
+        <div>
+          <span className="cr-footnote">Trust label</span>
+          <strong className={honesty.trust_label === "Needs review" ? "bad" : "ok"}>{honesty.trust_label}</strong>
+        </div>
+        <div>
+          <span className="cr-footnote">Review</span>
+          <strong>{honesty.status === "pending" ? "Pending" : honesty.status === "approved" ? "Approved" : "Rejected"}</strong>
+          {honesty.reviewed_at && <small>{stamp(honesty.reviewed_at)}</small>}
+        </div>
+      </div>
+      <p className="cr-footnote">
+        100 minus 10 for each flag point (dismissed flags do not count); at most 40 when you confirmed a
+        high flag. Advisory only: it never changes the interview marks and never rejects anyone by itself.
+      </p>
+      <div className="ai-honesty-form">
+        <label>
+          Score (0–100)
+          <input type="number" min="0" max="100" value={score} onChange={(e) => setScore(e.target.value)} />
+        </label>
+        <label>
+          Review note (optional)
+          <input value={reason} maxLength={2000} placeholder="Reason (optional)"
+                 onChange={(e) => setReason(e.target.value)} />
+        </label>
+        <div className="ai-review-actions">
+          <button type="button" className="btn sm" disabled={Boolean(busy)} onClick={() => save("approved")}>
+            {busy === "approved" ? "Saving…" : "Approve score"}
+          </button>
+          <button type="button" className="btn ghost sm" disabled={Boolean(busy)} onClick={() => save("rejected")}>
+            {busy === "rejected" ? "Saving…" : "Reject score"}
+          </button>
+          {honesty.status !== "pending" && (
+            <button type="button" className="cr-text-btn" disabled={Boolean(busy)} onClick={() => save("pending")}>
+              Reset to pending
+            </button>
+          )}
+        </div>
+      </div>
+      {error && <p className="ci-error" role="alert">{error}</p>}
+    </div>
+  );
+}
 
 function stamp(value) {
   return value ? new Date(Number(value) * 1000).toLocaleString() : "—";
@@ -191,7 +282,10 @@ export default function AdminProctorPanel({ inviteId, onNotice }) {
           <strong className={after.label === "Needs review" ? "bad" : "ok"}>
             {after.label || "—"}
           </strong>
-          <small>{after.points ?? 0} points · company sees this</small>
+          <small>
+            {after.points ?? 0} points ·{" "}
+            {data.sharing?.share_integrity ? "shared with the company" : "not shared with the company"}
+          </small>
         </div>
         <div className="ai-proctor-counters">
           <span>Events {counts.events}/{counts.max_events}{data.events_capped_at ? " (capped)" : ""}</span>
@@ -201,6 +295,8 @@ export default function AdminProctorPanel({ inviteId, onNotice }) {
           <span>Storage: {data.shot_storage_mode}</span>
         </div>
       </div>
+
+      <HonestyReview inviteId={inviteId} honesty={data.honesty} onSaved={load} onNotice={onNotice} />
 
       <div className="ai-proctor-baseline">
         <div>

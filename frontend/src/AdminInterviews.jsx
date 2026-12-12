@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "./api.js";
 import AdminProctorPanel from "./AdminProctorPanel.jsx";
+import InterviewRecordingPlayer from "./InterviewRecordingPlayer.jsx";
 import { MarkSourceBadge } from "./CompanyInterviewResult.jsx";
 import { staffError } from "./interviewErrors.js";
 
@@ -72,6 +73,10 @@ export default function AdminInterviews() {
   const [tab, setTab] = useState("interview");
   const [aiBusy, setAiBusy] = useState("");
   const [unmarked, setUnmarked] = useState(null);
+  // What the company may see with an approved result: the admin decides.
+  const [shareRecording, setShareRecording] = useState(true);
+  const [shareIntegrity, setShareIntegrity] = useState(false);
+  const [sharingBusy, setSharingBusy] = useState(false);
 
   const loadQueue = useCallback(async () => {
     setQueueStatus("loading");
@@ -101,6 +106,8 @@ export default function AdminInterviews() {
       const data = await api(`/admin/interviews/${inviteId}`);
       setDetail(data);
       setDecisionNote("");
+      setShareRecording(data.sharing?.shared_at ? Boolean(data.sharing.share_recording) : true);
+      setShareIntegrity(Boolean(data.sharing?.share_integrity));
       setDrafts(
         Object.fromEntries(
           (data.turns || []).map((turn) => [
@@ -215,6 +222,7 @@ export default function AdminInterviews() {
           note,
           confirm_appeals: Boolean(confirmAppeals),
           ...(acceptAiDrafts ? { accept_ai_drafts: true } : {}),
+          ...(decision === "approve" ? { share_recording: shareRecording, share_integrity: shareIntegrity } : {}),
         },
       });
       let result;
@@ -228,6 +236,12 @@ export default function AdminInterviews() {
             count: Number(first?.detail?.count) || unmarkedTurns.length,
             turnIds: Array.isArray(first?.detail?.turn_ids) ? first.detail.turn_ids.map(String) : [],
           });
+          setDecisionBusy("");
+          return;
+        }
+        if (decision === "approve" && first?.status === 409
+            && String(first?.detail || first?.message || "").includes("honesty_review_required")) {
+          setDetailError("Review the honesty score in the Proctoring tab before sharing the integrity report with the company.");
           setDecisionBusy("");
           return;
         }
@@ -265,6 +279,43 @@ export default function AdminInterviews() {
       setDecisionBusy("");
     }
   };
+
+  const saveSharing = async () => {
+    setSharingBusy(true);
+    setDetailError("");
+    try {
+      await api(`/admin/interviews/${selectedId}/sharing`, {
+        method: "PATCH",
+        body: { share_recording: shareRecording, share_integrity: shareIntegrity },
+      });
+      setNotice("Sharing updated. The company sees only what you allowed.");
+      await loadDetail(selectedId);
+    } catch (e) {
+      setDetailError(String(e?.detail || e?.message || "").includes("honesty_review_required")
+        ? "Review the honesty score in the Proctoring tab before sharing the integrity report with the company."
+        : staffError(e, "Sharing could not be updated."));
+    } finally {
+      setSharingBusy(false);
+    }
+  };
+
+  const sharingChoices = (
+    <fieldset className="ai-share-choices">
+      <legend>Share with the company</legend>
+      <label className="ci-check-inline">
+        <input type="checkbox" checked={shareRecording} onChange={(e) => setShareRecording(e.target.checked)} />
+        Interview video
+      </label>
+      <label className="ci-check-inline">
+        <input type="checkbox" checked={shareIntegrity} onChange={(e) => setShareIntegrity(e.target.checked)} />
+        Integrity report (honesty score, confirmed flags and their snapshots)
+      </label>
+      <p className="cr-footnote">
+        Nothing is shared unless you tick it. The integrity report needs a reviewed honesty score first. The
+        baseline photo, dismissed flags and your flag notes are never shared.
+      </p>
+    </fieldset>
+  );
 
   const turnDraft = (turn) => drafts[turn.turn_id] || { transcript: "", mark: "", note: "" };
   const editable = detail && ["submitted", "in_review"].includes(detail.status);
@@ -462,6 +513,8 @@ export default function AdminInterviews() {
                 )}
               </section>
 
+              <InterviewRecordingPlayer recording={detail.recording} />
+
               <ol className="ai-review-turns">
                 {detail.turns.map((turn) => {
                   const draft = turnDraft(turn);
@@ -593,6 +646,7 @@ export default function AdminInterviews() {
                       {unmarkedTurns.length} answered {unmarkedTurns.length === 1 ? "question has" : "questions have"} no mark yet.
                     </p>
                   )}
+                  {sharingChoices}
                   <label>
                     Reason / note (required for redo or reject)
                     <textarea
@@ -672,6 +726,14 @@ export default function AdminInterviews() {
                     </ul>
                   ) : (
                     <p className="cr-footnote">No decision recorded.</p>
+                  )}
+                  {detail.status === "approved" && (
+                    <>
+                      {sharingChoices}
+                      <button type="button" className="btn ghost sm" disabled={sharingBusy} onClick={saveSharing}>
+                        {sharingBusy ? "Saving…" : "Save sharing"}
+                      </button>
+                    </>
                   )}
                 </div>
               )}

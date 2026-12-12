@@ -235,6 +235,14 @@ SCHEMA = [
         gaze_enabled INTEGER, prefer_manual INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT 'requested', created_at REAL NOT NULL,
         resolved_at REAL, resolved_by INTEGER)""",
+    # Full interview video, in small chunks in the database (camera + microphone,
+    # low resolution). Deleted automatically after a few days (see
+    # purge_expired_recordings); never sent to an AI provider.
+    """CREATE TABLE IF NOT EXISTS ai_interview_recording_chunks(
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, segment INTEGER NOT NULL DEFAULT 0,
+        seq INTEGER NOT NULL DEFAULT 0, mime TEXT NOT NULL DEFAULT '', data BYTEA,
+        bytes INTEGER NOT NULL DEFAULT 0, offset_ms REAL NOT NULL DEFAULT 0,
+        created_at REAL NOT NULL, UNIQUE(session_id, segment, seq))""",
     """CREATE TABLE IF NOT EXISTS ai_interview_rate_limits(
         key TEXT PRIMARY KEY, window_start REAL NOT NULL, count INTEGER NOT NULL)""",
 ]
@@ -254,6 +262,7 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_ai_shots_event ON ai_interview_flag_shots(event_id)",
     "CREATE INDEX IF NOT EXISTS idx_ai_shots_delete ON ai_interview_flag_shots(delete_after)",
     "CREATE INDEX IF NOT EXISTS idx_ai_accommodation_invite ON ai_interview_accommodation_requests(invite_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_ai_recording_session ON ai_interview_recording_chunks(session_id, segment, seq)",
 ]
 
 
@@ -321,6 +330,26 @@ def ensure_schema() -> None:
         "company_decision": "TEXT NOT NULL DEFAULT ''",
         "company_decision_reason": "TEXT NOT NULL DEFAULT ''",
         "company_decision_at": "REAL",
+    })
+    # What the admin released to the company with the approved result.
+    _add_columns("ai_interview_invites", {
+        "share_recording": "INTEGER NOT NULL DEFAULT 0",
+        "share_integrity": "INTEGER NOT NULL DEFAULT 0",
+        "shared_at": "REAL",
+        "shared_by": "INTEGER",
+    })
+    # Interview video bookkeeping and the human honesty review (same advisory
+    # 0-100 honesty score as the initial skill exam).
+    _add_columns("ai_interview_sessions", {
+        "recording_bytes": "INTEGER NOT NULL DEFAULT 0",
+        "recording_capped_at": "REAL",
+        "recording_delete_after": "REAL",
+        "recording_deleted_at": "REAL",
+        "honesty_score": "INTEGER",
+        "honesty_status": "TEXT NOT NULL DEFAULT 'pending'",
+        "honesty_reason": "TEXT NOT NULL DEFAULT ''",
+        "honesty_reviewer_id": "INTEGER",
+        "honesty_reviewed_at": "REAL",
     })
 
 
@@ -455,6 +484,12 @@ def _valid_visit(value) -> str:
     return value if re.fullmatch(r"[A-Za-z0-9_-]{8,64}", value) else ""
 
 
+def _start_video_clock(conn, session_id: str, ended_at: float) -> None:
+    """The interview video is deleted a few days after the interview ends."""
+    conn.execute("UPDATE ai_interview_sessions SET recording_delete_after=COALESCE(recording_delete_after,?) "
+                 "WHERE id=?", (ended_at + INTEGRITY.video_retention_days() * 86400, session_id))
+
+
 def _end_attempt(invite: dict, reason: str) -> bool:
     """Submit a started interview now, with the answers given so far.
 
@@ -474,6 +509,7 @@ def _end_attempt(invite: dict, reason: str) -> bool:
                      (session["id"],))
         conn.execute("UPDATE ai_interview_sessions SET submitted_at=?,ended_reason=?,updated_at=? "
                      "WHERE id=? AND submitted_at IS NULL", (now, reason, now, session["id"]))
+        _start_video_clock(conn, session["id"], now)
         _application_to_review(conn, invite, now)
     main.audit(int(invite["candidate_id"]), "ai_interview_ended", f"{invite['id']}:{reason}")
     invite["status"] = "submitted"
@@ -1437,6 +1473,7 @@ def _submit(invite: dict, session: dict) -> None:
             "UPDATE ai_interview_sessions SET submitted_at=?,updated_at=? WHERE id=? AND submitted_at IS NULL",
             (now, now, session["id"]),
         )
+        _start_video_clock(conn, session["id"], now)
         changed = conn.execute(
             "UPDATE ai_interview_invites SET status='submitted',updated_at=? WHERE id=? AND status IN ('invited','in_progress')",
             (now, invite["id"]),
@@ -2167,6 +2204,7 @@ def _delete_session_rows(conn, session_ids: List[str]) -> None:
         conn.execute("DELETE FROM ai_interview_reviews WHERE session_id=?", (session_id,))
         conn.execute("DELETE FROM ai_interview_proctor_events WHERE session_id=?", (session_id,))
         conn.execute("DELETE FROM ai_interview_flag_shots WHERE session_id=?", (session_id,))
+        conn.execute("DELETE FROM ai_interview_recording_chunks WHERE session_id=?", (session_id,))
         conn.execute("DELETE FROM ai_interview_calibration WHERE session_id=?", (session_id,))
         conn.execute("DELETE FROM ai_interview_sessions WHERE id=?", (session_id,))
 
@@ -2327,6 +2365,21 @@ class DecisionBody(BaseModel):
     # Approving never copies AI drafts silently (SEC-03): unmarked answers
     # block approval unless the reviewer explicitly accepts the AI drafts.
     accept_ai_drafts: bool = False
+    # What the company may see with the approved result. Off unless the admin
+    # explicitly allows it.
+    share_recording: bool = False
+    share_integrity: bool = False
+
+
+class SharingBody(BaseModel):
+    share_recording: bool = False
+    share_integrity: bool = False
+
+
+class HonestyReviewBody(BaseModel):
+    decision: Literal["approved", "rejected", "pending"]
+    score: Optional[int] = Field(default=None, ge=0, le=100)
+    reason: str = Field(default="", max_length=2000)
 
 
 class CustomQuestionsBody(BaseModel):
@@ -2641,6 +2694,7 @@ def _invite_summary(invite: dict) -> dict:
         "asked": len(turns),
         "answered": answered,
         "retention_days": retention_days(),
+        "video_retention_days": INTEGRITY.video_retention_days(),
         "proctoring_level": invite.get("proctoring_level", "standard"),
         "gaze_enabled": bool(invite.get("gaze_enabled", 1)),
         "proctor_rule_version": invite.get("proctor_rule_version") or INTEGRITY.rule_version(),
@@ -2713,15 +2767,10 @@ def company_interview_result(application_id: str, user=Depends(main.current_user
             "section": turn.get("section") or "",
             "section_label": SECTION_LABELS.get(turn.get("section") or "", ""),
         })
-    # Companies never receive integrity points, flags or reviewer notes
-    # (SEC-09, same policy as enterprise.company_assessment_summary): only
-    # that a platform reviewer completed the integrity review.
-    integrity = {
-        "review_completed": True,
-        "notice": ("A platform reviewer checked the proctoring signals before approving this "
-                   "interview. Integrity details are not shared with companies and never "
-                   "changed the interview content, the candidate's answers or the score."),
-    }
+    # Integrity details (honesty score, flags, snapshots) reach a company only
+    # when the platform admin explicitly allowed it for this interview.
+    # Otherwise only "review completed" is shared (SEC-09).
+    integrity = _company_integrity(invite, session)
     human_only = summary["ai_accepted"] == 0
     return {
         "invite_id": invite["id"], "status": invite["status"],
@@ -2739,6 +2788,8 @@ def company_interview_result(application_id: str, user=Depends(main.current_user
         "company_decision_reason": invite.get("company_decision_reason") or "",
         "company_decision_at": invite.get("company_decision_at"),
         "integrity": integrity,
+        "recording": (_recording_info(invite, session, "company", application_id=application_id)
+                      if int(invite.get("share_recording") or 0) else None),
         "turns": items,
     }
 
@@ -2832,7 +2883,12 @@ def recording_notice() -> str:
         "The questions are written by AI providers from the job description and your CV with "
         "personal details removed, and the interviewer's voice is generated from the question "
         "text only. AI never decides the outcome: a human reviews every interview. "
-        f"Recordings are kept for {retention_days()} days unless you request deletion."
+        f"Recordings are kept for {retention_days()} days unless you request deletion. "
+        "When the camera is used, the whole interview is also video recorded (camera and microphone, "
+        "low resolution) and stored in our database for review by the platform admin and, only if "
+        "the admin allows it, the hiring company. The video is never sent to an AI provider and is "
+        f"deleted automatically {INTEGRITY.video_retention_days()} days after the interview "
+        f"(at most {INTEGRITY.video_max_days()} days)."
     )
 
 
@@ -3712,6 +3768,8 @@ def admin_interview_proctor(invite_id: str, user=Depends(main.current_user)):
             if baseline else None,
         },
         "trust": trust,
+        "honesty": _honesty_payload(session, events) if session else None,
+        "sharing": _sharing_payload(invite),
         "unresolved_appeals": INTEGRITY.unresolved_appeals(events),
         "events": [{
             "event_id": event["id"], "turn_no": event["turn_no"], "type": event["type"],
@@ -3860,6 +3918,9 @@ def admin_interview_detail(invite_id: str, user=Depends(main.current_user)):
         "human_score": _human_final_score(session["id"]) if session else None,
         "final_score": session.get("final_score") if session else None,
         "score_scale": "Each answer is marked 1-5; the score is the average as a percentage.",
+        "honesty": _honesty_payload(session) if session else None,
+        "recording": _recording_info(invite, session, "admin") if session else None,
+        "sharing": _sharing_payload(invite),
         "turns": [{
             "turn_id": turn["id"], "turn_no": turn["turn_no"], "topic": turn["topic"],
             "source": turn["kind"], "question": turn["question_text"],
@@ -3965,6 +4026,8 @@ def admin_decision(invite_id: str, body: DecisionBody, user=Depends(main.current
         if unmarked:
             raise HTTPException(409, {"code": "unmarked_answers", "count": len(unmarked),
                                       "turn_ids": [turn["id"] for turn in unmarked][:50]})
+        if body.share_integrity and (session.get("honesty_status") or "pending") == "pending":
+            raise HTTPException(409, "honesty_review_required")
     now = _now()
     new_invite_id = None
 
@@ -4008,6 +4071,7 @@ def admin_decision(invite_id: str, body: DecisionBody, user=Depends(main.current
         final_score = _human_final_score(session["id"])
         main.run("UPDATE ai_interview_sessions SET final_score=?,updated_at=? WHERE id=?",
                  (final_score, now, session["id"]))
+        _apply_sharing(invite, session, user["id"], body.share_recording, body.share_integrity, now)
     if body.decision != "redo":
         main.run("UPDATE ai_interview_invites SET status=?,updated_at=? WHERE id=?", (status, now, invite_id))
     main.run("INSERT INTO ai_interview_reviews(id,session_id,reviewer_id,decision,note,created_at) "
@@ -4043,6 +4107,285 @@ def _approval_note(session_id: str) -> str:
     rows = main.allr("SELECT note FROM ai_interview_reviews WHERE session_id=? AND decision='approve' "
                      "ORDER BY created_at DESC", (session_id,))
     return next((row["note"] for row in rows if row["note"]), "")
+
+
+# --------------------------------------------------------------------------- honesty, video, sharing
+#
+# Like the initial skill exam: proctoring flags give an advisory 0-100 honesty
+# score that a human reviews (approve / reject / edit). It never changes the
+# interview marks and never rejects anyone automatically. The admin decides
+# what the company may see: the interview video and/or the integrity report.
+
+RECORDING_MIMES = {"video/webm", "video/mp4", "audio/webm", "audio/mp4", "audio/ogg"}
+MAX_RECORDING_CHUNK_BYTES = 1_500_000
+RECORDING_UPLOAD_GRACE_SECONDS = 180
+
+
+def recording_max_bytes() -> int:
+    try:
+        return max(1, min(500, int(os.getenv("AI_INTERVIEW_RECORDING_MAX_MB", "60")))) * 1_000_000
+    except (TypeError, ValueError):
+        return 60_000_000
+
+
+def _honesty_payload(session: dict, events: Optional[List[dict]] = None) -> dict:
+    import engine as E
+    events = _proctor_events(session["id"]) if events is None else events
+    auto = INTEGRITY.honesty(events)
+    status = session.get("honesty_status") or "pending"
+    reviewed = status != "pending" and session.get("honesty_score") is not None
+    score = int(session["honesty_score"]) if reviewed else auto["auto_score"]
+    hard = None if reviewed else (["confirmed_high_flag"] if auto["confirmed_high"] else None)
+    return {"score": score, "auto_score": auto["auto_score"],
+            "trust_label": E.honesty_trust_label(score, hard), "status": status,
+            "reason": session.get("honesty_reason") or "",
+            "reviewer_id": session.get("honesty_reviewer_id"),
+            "reviewed_at": session.get("honesty_reviewed_at"),
+            "points": auto["points"], "advisory": True}
+
+
+def _sharing_payload(invite: dict) -> dict:
+    return {"share_recording": bool(int(invite.get("share_recording") or 0)),
+            "share_integrity": bool(int(invite.get("share_integrity") or 0)),
+            "shared_at": invite.get("shared_at"), "shared_by": invite.get("shared_by")}
+
+
+def _video_end(session: dict) -> float:
+    return float(session.get("submitted_at") or session.get("updated_at") or session.get("created_at") or 0)
+
+
+def _video_delete_after(session: dict) -> float:
+    if session.get("recording_delete_after"):
+        return float(session["recording_delete_after"])
+    return _video_end(session) + INTEGRITY.video_retention_days() * 86400
+
+
+def _apply_sharing(invite: dict, session: dict, actor_id: int, share_recording: bool,
+                   share_integrity: bool, now: float) -> None:
+    main.run("UPDATE ai_interview_invites SET share_recording=?,share_integrity=?,shared_at=?,shared_by=?,"
+             "updated_at=? WHERE id=?",
+             (1 if share_recording else 0, 1 if share_integrity else 0,
+              now if (share_recording or share_integrity) else None,
+              actor_id if (share_recording or share_integrity) else None, now, invite["id"]))
+    if share_recording and not session.get("recording_deleted_at"):
+        # The company gets a few days from the release, never past the hard limit.
+        limit = _video_end(session) + INTEGRITY.video_max_days() * 86400
+        extended = min(limit, max(_video_delete_after(session),
+                                  now + INTEGRITY.video_retention_days() * 86400))
+        main.run("UPDATE ai_interview_sessions SET recording_delete_after=? WHERE id=?",
+                 (extended, session["id"]))
+    main.audit(actor_id, "ai_interview_sharing",
+               f"{invite['id']}:recording={int(bool(share_recording))}:integrity={int(bool(share_integrity))}")
+
+
+def _recording_segments(session_id: str) -> List[dict]:
+    rows = main.allr(
+        "SELECT segment, COUNT(*) AS chunks, SUM(bytes) AS bytes, MAX(offset_ms) AS duration_ms, "
+        "MIN(created_at) AS first_at, MAX(mime) AS mime FROM ai_interview_recording_chunks "
+        "WHERE session_id=? GROUP BY segment ORDER BY segment", (session_id,))
+    segments = []
+    for row in rows:
+        first = main.one("SELECT created_at,offset_ms FROM ai_interview_recording_chunks "
+                         "WHERE session_id=? AND segment=? ORDER BY seq LIMIT 1", (session_id, row["segment"]))
+        started = float(first["created_at"]) - float(first["offset_ms"] or 0) / 1000.0
+        segments.append({"segment": int(row["segment"]), "chunks": int(row["chunks"]),
+                         "bytes": int(row["bytes"] or 0), "duration_ms": float(row["duration_ms"] or 0),
+                         "mime": row["mime"] or "video/webm", "started_at": started})
+    return segments
+
+
+def _recording_info(invite: dict, session: Optional[dict], audience: str,
+                    application_id: Optional[str] = None) -> Optional[dict]:
+    if not session:
+        return None
+    deleted_at = session.get("recording_deleted_at")
+    segments = [] if deleted_at else _recording_segments(session["id"])
+    for item in segments:
+        item["url"] = (f"/admin/interviews/{invite['id']}/recording/{item['segment']}" if audience == "admin"
+                       else f"/company/applications/{application_id}/interview/recording/{item['segment']}")
+    chapters = []
+    for turn in _turns(session["id"]):
+        asked = turn.get("asked_at")
+        if asked is None or (audience != "admin" and turn.get("answered_at") is None):
+            continue
+        for item in segments:
+            end = item["started_at"] + item["duration_ms"] / 1000.0 + 5
+            if item["started_at"] - 5 <= float(asked) <= end:
+                chapters.append({"turn_no": turn["turn_no"], "question": turn["question_text"],
+                                 "segment": item["segment"],
+                                 "at_seconds": round(max(0.0, float(asked) - item["started_at"]), 1)})
+                break
+    return {"available": bool(segments), "segments": segments, "chapters": chapters,
+            "bytes": sum(item["bytes"] for item in segments),
+            "capped_at": session.get("recording_capped_at"),
+            "deleted_at": deleted_at,
+            "delete_after": None if deleted_at else _video_delete_after(session),
+            "retention_days": INTEGRITY.video_retention_days()}
+
+
+def _recording_response(session: dict, segment: int) -> Response:
+    if session.get("recording_deleted_at"):
+        raise HTTPException(410, "recording_deleted")
+    rows = main.allr("SELECT data,mime FROM ai_interview_recording_chunks WHERE session_id=? AND segment=? "
+                     "ORDER BY seq", (session["id"], segment))
+    if not rows:
+        raise HTTPException(404, "recording_not_found")
+    payload = b"".join(bytes(row["data"]) for row in rows if row["data"] is not None)
+    return Response(content=payload, media_type=rows[0]["mime"] or "video/webm",
+                    headers={"Cache-Control": "private, no-store"})
+
+
+def _company_integrity(invite: dict, session: dict) -> dict:
+    if not int(invite.get("share_integrity") or 0):
+        return {"review_completed": True, "shared": False,
+                "notice": ("A platform reviewer checked the proctoring signals before approving this "
+                           "interview. The reviewer did not share the integrity details with your company. "
+                           "They never changed the interview content, the candidate's answers or the score.")}
+    events = _proctor_events(session["id"])
+    honesty = _honesty_payload(session, events)
+    shots = {row["event_id"]: row for row in _proctor_shots(session["id"]) if row.get("event_id")}
+    flags = [{"type": event["type"], "severity": event["severity"], "turn_no": event["turn_no"],
+              "server_ts": event["server_ts"],
+              "shot_url": _shot_url(shots[event["id"]]) if event["id"] in shots else None}
+             for event in events if (event.get("review_status") or "") == "confirmed"]
+    return {
+        "review_completed": True, "shared": True,
+        "honesty_score": honesty["score"], "trust_label": honesty["trust_label"],
+        "honesty_status": honesty["status"],
+        "flags": flags,
+        "dismissed_count": sum(1 for event in events if event.get("review_status") == "dismissed"),
+        "notice": ("Shared by the platform reviewer. Only flags a person confirmed are listed. The honesty "
+                   "score is advisory: it never changed the answers or the interview score, and a flag "
+                   "is never an automatic rejection."),
+    }
+
+
+@router.post("/api/interviews/{invite_id}/recording/chunks")
+def upload_recording_chunk(invite_id: str, segment: int = Form(...), seq: int = Form(...),
+                           offset_ms: float = Form(0), chunk: UploadFile = File(...),
+                           user=Depends(main.current_user)):
+    """One piece (about 10 s) of the interview video, in order. Retries are idempotent."""
+    _company().require_role(user, "candidate")
+    invite = _candidate_invite(user, invite_id)
+    session = _session_or_409(invite_id)
+    if _proctor_level(invite) == "off":
+        raise HTTPException(409, "recording_off")
+    now = _now()
+    live = invite["status"] == "in_progress" and not session.get("submitted_at")
+    grace = bool(session.get("submitted_at")) and now - float(session["submitted_at"]) <= RECORDING_UPLOAD_GRACE_SECONDS
+    if not (live or grace):
+        raise HTTPException(409, "This interview is not in progress")
+    if session.get("recording_deleted_at"):
+        raise HTTPException(410, "recording_deleted")
+    if not (0 <= segment <= 50 and 0 <= seq <= 5000):
+        raise HTTPException(422, "invalid_recording_chunk")
+    mime = (chunk.content_type or "").split(";")[0].strip().lower()
+    if mime not in RECORDING_MIMES:
+        raise HTTPException(415, "unsupported_recording_type")
+    data = main._read_bounded(chunk, MAX_RECORDING_CHUNK_BYTES, "recording_chunk_too_large")
+    if not data:
+        raise HTTPException(422, "empty_recording_chunk")
+    _rate_limit(f"ai-interview-recording:{user['id']}:{invite_id}",
+                int(os.getenv("AI_INTERVIEW_RECORDING_RATE_LIMIT", "40")), 60)
+    if int(session.get("recording_bytes") or 0) + len(data) > recording_max_bytes():
+        main.run("UPDATE ai_interview_sessions SET recording_capped_at=COALESCE(recording_capped_at,?) WHERE id=?",
+                 (now, session["id"]))
+        return {"ok": True, "capped": True}
+    offset = max(0.0, min(float(offset_ms or 0), 6 * 3600 * 1000.0))
+    with main.transaction() as conn:
+        added = conn.execute(
+            "INSERT INTO ai_interview_recording_chunks(id,session_id,segment,seq,mime,data,bytes,offset_ms,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(session_id,segment,seq) DO NOTHING",
+            (uuid.uuid4().hex, session["id"], segment, seq, mime, data, len(data), offset, now))
+        stored = bool(getattr(added, "rowcount", 1))
+        if stored:
+            conn.execute("UPDATE ai_interview_sessions SET recording_bytes=recording_bytes+? WHERE id=?",
+                         (len(data), session["id"]))
+    return {"ok": True, "stored": stored, "segment": segment, "seq": seq}
+
+
+@router.get("/api/admin/interviews/{invite_id}/recording/{segment}")
+def admin_recording(invite_id: str, segment: int, user=Depends(main.current_user)):
+    _company().admin_only(user, "assessment_review")
+    _invite_or_404(invite_id)
+    session = _session_for(invite_id)
+    if not session:
+        raise HTTPException(404, "recording_not_found")
+    main.audit(user["id"], "ai_interview_recording_viewed", f"{invite_id}:{segment}")
+    return _recording_response(session, segment)
+
+
+@router.get("/api/company/applications/{application_id}/interview/recording/{segment}")
+def company_recording(application_id: str, segment: int, user=Depends(main.current_user)):
+    _co, app_row = _company_app(user, application_id, write=False)
+    invite = _latest_invite(application_id, app_row["company_id"])
+    if not invite or invite["status"] != "approved":
+        raise HTTPException(403, "awaiting_admin_review")
+    if not int(invite.get("share_recording") or 0):
+        raise HTTPException(403, "recording_not_shared")
+    session = _session_for(invite["id"])
+    if not session:
+        raise HTTPException(404, "recording_not_found")
+    main.audit(user["id"], "ai_interview_recording_viewed_company", f"{invite['id']}:{segment}")
+    return _recording_response(session, segment)
+
+
+@router.post("/api/admin/interviews/{invite_id}/honesty")
+def admin_interview_honesty(invite_id: str, body: HonestyReviewBody, user=Depends(main.current_user)):
+    """Approve, reject or edit the advisory honesty score (as for the initial exam)."""
+    _company().admin_only(user, "assessment_review")
+    _invite_or_404(invite_id)
+    session = _session_for(invite_id)
+    if not session or not session.get("submitted_at"):
+        raise HTTPException(409, "The honesty score is reviewed after the interview is submitted")
+    current = _honesty_payload(session)
+    score = body.score if body.score is not None else current["score"]
+    status = session.get("honesty_status") or "pending"
+    previous = session.get("honesty_score")
+    if body.decision != "pending" and status == body.decision and previous is not None and int(previous) == score:
+        raise HTTPException(409, f"The honesty score is already {body.decision}")
+    now = _now()
+    main.run("UPDATE ai_interview_sessions SET honesty_score=?,honesty_status=?,honesty_reason=?,"
+             "honesty_reviewer_id=?,honesty_reviewed_at=?,updated_at=? WHERE id=?",
+             (None if body.decision == "pending" else score, body.decision, _clean(body.reason, 2000),
+              None if body.decision == "pending" else user["id"],
+              None if body.decision == "pending" else now, now, session["id"]))
+    main.audit(user["id"], "ai_interview_honesty_" + body.decision, f"{invite_id}:{score}")
+    return {"invite_id": invite_id, "honesty": _honesty_payload(_session_for(invite_id))}
+
+
+@router.patch("/api/admin/interviews/{invite_id}/sharing")
+def admin_interview_sharing(invite_id: str, body: SharingBody, user=Depends(main.current_user)):
+    """Change what the company may see for an approved interview."""
+    _company().admin_only(user, "assessment_review")
+    invite = _invite_or_404(invite_id)
+    if invite["status"] != "approved":
+        raise HTTPException(409, "Sharing is set when the interview is approved")
+    session = _session_or_409(invite_id)
+    if body.share_integrity and (session.get("honesty_status") or "pending") == "pending":
+        raise HTTPException(409, "honesty_review_required")
+    _apply_sharing(invite, session, user["id"], body.share_recording, body.share_integrity, _now())
+    return {"invite_id": invite_id, "sharing": _sharing_payload(_invite_or_404(invite_id))}
+
+
+def purge_expired_recordings(now: Optional[float] = None) -> dict:
+    """Delete interview videos once their few days are over (hourly job)."""
+    now = _now() if now is None else now
+    rows = main.allr("SELECT * FROM ai_interview_sessions WHERE recording_deleted_at IS NULL "
+                     "AND (recording_bytes > 0 OR id IN (SELECT DISTINCT session_id FROM ai_interview_recording_chunks))")
+    deleted = 0
+    for row in rows:
+        session = dict(row)
+        if now < _video_delete_after(session):
+            continue
+        with main.transaction() as conn:
+            conn.execute("DELETE FROM ai_interview_recording_chunks WHERE session_id=?", (session["id"],))
+            conn.execute("UPDATE ai_interview_sessions SET recording_deleted_at=?,recording_bytes=0 WHERE id=?",
+                         (now, session["id"]))
+        deleted += 1
+    if deleted:
+        main.audit(None, "ai_interview_recordings_purged", str(deleted))
+    return {"deleted": deleted}
 
 
 @router.post("/api/admin/interviews/{invite_id}/ai-evaluate")

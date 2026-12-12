@@ -491,7 +491,9 @@ def test_company_result_carries_no_integrity_details(monkeypatch):
                        json={"decision": "approve"}).status_code == 200
     response = client.get(f"/api/company/applications/{aid}/interview/result", headers=headers(owner))
     body = response.json()
-    assert set(body["integrity"]) == {"review_completed", "notice"}
+    # Without the admin's explicit permission nothing beyond "review completed" is shared.
+    assert set(body["integrity"]) == {"review_completed", "shared", "notice"}
+    assert body["integrity"]["shared"] is False
     assert "SECRET-REVIEWER-NOTE" not in response.text
     keys = _walk_keys(body, set())
     assert not keys & {"points", "label", "confirmed_flags", "confirmed_high", "reviewer_notes", "trust"}

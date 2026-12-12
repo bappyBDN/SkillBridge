@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 /**
- * One camera stream for pre-check + the interview. It is never recorded; only
- * on-device analysis reads the frames.
+ * One camera stream for pre-check + the interview. On-device analysis reads
+ * the frames, and useInterviewRecording records a low-resolution copy of the
+ * interview (with consent) for human review.
  */
 export default function useCameraStream() {
   const [stream, setStream] = useState(null);

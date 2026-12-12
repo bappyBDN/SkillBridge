@@ -3,6 +3,8 @@ import { api, getToken, sendExitBeacon } from "./api.js";
 import useBrowserRecognition from "./useBrowserRecognition.js";
 import useCameraAnalysis from "./useCameraAnalysis.js";
 import useCameraStream from "./useCameraStream.js";
+import useDeviceDetection from "./useDeviceDetection.js";
+import useInterviewRecording from "./useInterviewRecording.js";
 import useInterviewMachine from "./useInterviewMachine.js";
 import useProctor from "./useProctor.js";
 import useQuestionVoice from "./useQuestionVoice.js";
@@ -135,6 +137,30 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
         proctor.report("camera_analysis_unavailable", { reason }, 0);
       }
     },
+  });
+
+  // Other-device checks (phone in view, second display) and the full
+  // interview video with its sound check, like the initial exam proctoring.
+  const reportFlag = stage === "interview"
+    ? (event) => proctor.report(event.type, event.detail || {}, event.duration_ms || 0, event.shot || null)
+    : undefined;
+  useDeviceDetection({
+    videoRef,
+    enabled: needsCamera && camera.live && stage === "interview",
+    paused: proctor.blocked,
+    minMs: rules?.thresholds?.phone_detected?.min_ms || 2000,
+    onFlag: reportFlag,
+    onUnavailable: (reason) => reportFlag?.({ type: "camera_analysis_unavailable", detail: { reason } }),
+  });
+  const videoRecording = useInterviewRecording({
+    inviteId,
+    enabled: needsCamera && camera.live && stage === "interview",
+    cameraStream: camera.stream,
+    mobile,
+    // The AI's own voice (asking) and the answer itself are never flagged.
+    quietPhase: () => [PHASES.READY, PHASES.CONFIRM, PHASES.SUBMITTING].includes(phaseRef.current),
+    onFlag: reportFlag,
+    onUnavailable: (reason) => reportFlag?.({ type: "recording_unavailable", detail: { reason } }),
   });
 
   const [consentChecked, setConsentChecked] = useState(false);
@@ -636,6 +662,11 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
               <DeadlineText deadlineAt={invite?.deadline_at} t={t} className="vi-deadline" />
             </p>
           </div>
+          {stage === "interview" && videoRecording.recording && (
+            <span className="vi-rec-badge" role="status" title={t("videoRecordingHint")}>
+              <span aria-hidden="true" /> {t("videoRecording")}
+            </span>
+          )}
           {stage === "interview" && state.phase === PHASES.IDLE && !confirmLeave && (
             <button type="button" className="btn ghost sm" onClick={() => setConfirmLeave(true)}>
               {t("pauseExit")}
@@ -685,6 +716,9 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
               <li>{t("consentAiOnly")}</li>
               <li>{t("consentPause")}</li>
               <li>{t("consentRetention", { days: localDigits(retentionDays, t) })}</li>
+              {needsCamera && (
+                <li>{t("consentVideo", { days: localDigits(Number(invite?.video_retention_days || 3), t) })}</li>
+              )}
             </ul>
             <label className="vi-check">
               <input

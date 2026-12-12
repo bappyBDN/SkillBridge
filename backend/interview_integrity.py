@@ -11,7 +11,7 @@ import os
 PROCTOR_CONSENT_VERSION = "ai-interview-proctoring-v1"
 
 PROCTOR_RULES = {
-    "rule_version": "interview-proctor-v1",
+    "rule_version": "interview-proctor-v2",
     # Server-side limits. The client mirrors these through /proctor/config.
     "event_cooldown_seconds": 30,
     "max_events_per_session": 40,
@@ -25,6 +25,9 @@ PROCTOR_RULES = {
         "head_turned": {"min_ms": 5000},
         "gaze_away": {"min_ms": 5000, "cumulative_ms": 12000, "window_ms": 30000},
         "gaze_pattern": {"episodes": 3},
+        # v2: another device in view, and sound while the candidate is not answering.
+        "phone_detected": {"min_ms": 2000},
+        "voice_not_answering": {"min_ms": 3000},
     },
     # Default severity per event type. Duration thresholds above override the
     # default for the camera events. The browser reports duration; the SERVER
@@ -54,6 +57,12 @@ PROCTOR_RULES = {
         "screen_share_stopped": "medium",
         "screen_share_unavailable": "medium",
         "fullscreen_enter": "info",
+        # v2 (device and voice checks, like the initial exam proctoring)
+        "phone_detected": "high",
+        "multiple_displays": "medium",
+        "voice_not_answering": "low",
+        "microphone_lost": "medium",
+        "recording_unavailable": "info",
     },
 }
 
@@ -62,6 +71,7 @@ DETAIL_KEYS = {
     "face_count", "yaw_delta", "pitch_delta", "gaze_x", "gaze_y",
     "cumulative_ms", "window_ms", "episode_id", "model", "reason",
     "source", "surface", "fps", "visible", "duration_ms", "ms",
+    "label", "score", "level", "threshold", "displays",
 }
 
 
@@ -156,6 +166,10 @@ def evaluate_event(event_type: str, duration_ms=None, detail=None):
         if not sustained and not cumulative_flag:
             return None
         severity = "low"
+    elif event_type in ("phone_detected", "voice_not_answering"):
+        # A single detection frame or a short sound is never a flag.
+        if duration < thresholds[event_type]["min_ms"]:
+            return None
     # Browser/device events keep the configured default severity.
     return {"severity": severity, "duration_ms": duration, "detail": detail}
 
@@ -230,3 +244,36 @@ def unresolved_appeals(events) -> int:
     return sum(1 for event in events or []
                if event.get("appeal_at")
                and str(event.get("review_status") or "unreviewed") == "unreviewed")
+
+
+# --------------------------------------------------------------------------- honesty score
+# The same advisory 0-100 honesty score as the initial skill exam
+# (engine.honesty_score): 100 minus 10 per point, capped at 40 when a high
+# flag was confirmed by a person. It is a review signal only: it never changes
+# the interview marks and never fails or rejects anyone by itself.
+
+def honesty(events) -> dict:
+    import engine as E
+    summary = trust_label(events)["after_review"]
+    confirmed_high = bool(summary["confirmed_high"])
+    hard = ["confirmed_high_flag"] if confirmed_high else []
+    score = E.honesty_score(summary["points"], hard)
+    return {"auto_score": score, "label": E.honesty_trust_label(score, hard),
+            "points": summary["points"], "confirmed_high": confirmed_high,
+            "advisory": True}
+
+
+def video_retention_days() -> int:
+    """Days the interview video is kept after the interview ends (default 3)."""
+    try:
+        return max(1, min(30, int(os.getenv("AI_INTERVIEW_VIDEO_RETENTION_DAYS", "3"))))
+    except (TypeError, ValueError):
+        return 3
+
+
+def video_max_days() -> int:
+    """Hard limit on keeping a video, counted from the end of the interview (default 7)."""
+    try:
+        return max(video_retention_days(), min(60, int(os.getenv("AI_INTERVIEW_VIDEO_MAX_DAYS", "7"))))
+    except (TypeError, ValueError):
+        return max(video_retention_days(), 7)
