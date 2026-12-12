@@ -5081,11 +5081,11 @@ export default function AdminConsole({ onLogout }) {
                       />
                     </label>
                     <label>
-                      Review note
+                      Review note (optional)
                       <textarea
                         rows="2"
                         maxLength="2000"
-                        placeholder="Why did you adjust or accept this score?"
+                        placeholder="Reason (optional)"
                         value={honestyDraft.reason}
                         onChange={(e) =>
                           setHonestyDraft((d) => ({ ...d, reason: e.target.value }))

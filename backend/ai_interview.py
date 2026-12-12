@@ -39,7 +39,7 @@ from concurrent.futures import TimeoutError as FutureTimeout
 from typing import List, Literal, Optional
 
 import httpx
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
@@ -310,6 +310,12 @@ def ensure_schema() -> None:
     })
     # Where each mark came from: 'human' or 'ai_accepted' (SEC-03).
     _add_columns("ai_interview_turn_marks", {"source": "TEXT NOT NULL DEFAULT 'human'"})
+    # One attempt (IS-07): the page visit that started the interview, and why
+    # it ended ('left' when the candidate left before the last question).
+    _add_columns("ai_interview_sessions", {
+        "visit_id": "TEXT NOT NULL DEFAULT ''",
+        "ended_reason": "TEXT NOT NULL DEFAULT ''",
+    })
     # Company decision after the approved result (accept / reject).
     _add_columns("ai_interview_invites", {
         "company_decision": "TEXT NOT NULL DEFAULT ''",
@@ -417,14 +423,87 @@ def _unanswered(turns: List[dict]) -> Optional[dict]:
 
 
 def sweep_expired(now: Optional[float] = None) -> int:
-    """Mark unfinished invites past their deadline as expired (idempotent)."""
+    """Mark unfinished invites past their deadline as expired, and end
+    started interviews the candidate has left (both idempotent)."""
     now = _now() if now is None else now
     main.run(
         "UPDATE ai_interview_invites SET status='expired', updated_at=? "
         "WHERE deadline_at < ? AND status IN ('invited','in_progress')",
         (now, now),
     )
+    sweep_abandoned(now)
     return 0
+
+
+# ---------------------------------------------------------------- one attempt
+# An AI interview is a single attempt (IS-07). Once the first question has been
+# asked, leaving the interview ends it: the answers given so far are submitted
+# for human review and there is no "Resume". Within one visit a reload of the
+# question (network retry, plan still building) is not a new attempt; the
+# browser sends the same visit id with every /start of that visit.
+
+def abandon_after_seconds() -> float:
+    """Silence after which a started interview counts as left (tab closed, crash).
+
+    An open interview page sends a heartbeat every minute, so only a page that
+    is gone stays silent this long."""
+    return _env_float("AI_INTERVIEW_ABANDON_SECONDS", 300.0, 120.0, 3600.0)
+
+
+def _valid_visit(value) -> str:
+    value = str(value or "").strip()
+    return value if re.fullmatch(r"[A-Za-z0-9_-]{8,64}", value) else ""
+
+
+def _end_attempt(invite: dict, reason: str) -> bool:
+    """Submit a started interview now, with the answers given so far.
+
+    The question that was on screen but not answered is removed, so reviewers
+    see only real answers. Returns False when there was nothing to end."""
+    session = _session_for(invite["id"])
+    if not session or not session.get("started_at") or session.get("submitted_at"):
+        return False
+    now = _now()
+    with main.transaction() as conn:
+        updated = conn.execute(
+            "UPDATE ai_interview_invites SET status='submitted',updated_at=? WHERE id=? AND status='in_progress'",
+            (now, invite["id"]))
+        if not getattr(updated, "rowcount", 1):
+            return False
+        conn.execute("DELETE FROM ai_interview_turns WHERE session_id=? AND answered_at IS NULL",
+                     (session["id"],))
+        conn.execute("UPDATE ai_interview_sessions SET submitted_at=?,ended_reason=?,updated_at=? "
+                     "WHERE id=? AND submitted_at IS NULL", (now, reason, now, session["id"]))
+        _application_to_review(conn, invite, now)
+    main.audit(int(invite["candidate_id"]), "ai_interview_ended", f"{invite['id']}:{reason}")
+    invite["status"] = "submitted"
+    return True
+
+
+def _last_activity(session: dict) -> float:
+    row = main.one("SELECT MAX(asked_at) AS asked, MAX(answered_at) AS answered, "
+                   "MAX(answer_started_at) AS started FROM ai_interview_turns WHERE session_id=?",
+                   (session["id"],))
+    values = [session.get("started_at"), session.get("updated_at")]
+    if row:
+        values += [row["asked"], row["answered"], row["started"]]
+    return max(float(value) for value in values if value is not None)
+
+
+def sweep_abandoned(now: Optional[float] = None) -> int:
+    """End started interviews nobody has touched for a while (closed tab, crash)."""
+    now = _now() if now is None else now
+    limit = now - abandon_after_seconds()
+    ended = 0
+    for row in main.allr(
+            "SELECT i.* FROM ai_interview_invites i JOIN ai_interview_sessions s ON s.invite_id=i.id "
+            "WHERE i.status='in_progress' AND s.started_at IS NOT NULL AND s.submitted_at IS NULL "
+            "AND s.updated_at < ?", (limit,)):
+        invite = dict(row)
+        session = _session_for(invite["id"])
+        if session and _last_activity(session) < limit and _end_attempt(invite, "left"):
+            ended += 1
+    return ended
 
 
 def _rate_limit(key: str, limit: int, window_seconds: int) -> None:
@@ -1336,6 +1415,21 @@ def _ask(invite: dict, session: dict, text: str, kind: str, topic: str,
     return _turn_payload(turn, session)
 
 
+def _application_to_review(conn, invite: dict, now: float) -> None:
+    """A submitted interview is evidence to review: move a new application to
+    "In review" (IS-13). Later stages are left as the company set them."""
+    row = conn.execute("SELECT status FROM applications WHERE id=?", (invite["application_id"],)).fetchone()
+    if not row or row["status"] not in ("submitted", "applied"):
+        return
+    changed = conn.execute("UPDATE applications SET status='in_review' WHERE id=? AND status=?",
+                           (invite["application_id"], row["status"]))
+    if getattr(changed, "rowcount", 1):
+        conn.execute("INSERT INTO application_history(id,application_id,company_id,actor_id,from_stage,"
+                     "to_stage,reason,created) VALUES (?,?,?,?,?,?,?,?)",
+                     (uuid.uuid4().hex, invite["application_id"], invite["company_id"],
+                      int(invite["candidate_id"]), row["status"], "in_review", "AI interview submitted", now))
+
+
 def _submit(invite: dict, session: dict) -> None:
     now = _now()
     with main.transaction() as conn:
@@ -1343,10 +1437,12 @@ def _submit(invite: dict, session: dict) -> None:
             "UPDATE ai_interview_sessions SET submitted_at=?,updated_at=? WHERE id=? AND submitted_at IS NULL",
             (now, now, session["id"]),
         )
-        conn.execute(
+        changed = conn.execute(
             "UPDATE ai_interview_invites SET status='submitted',updated_at=? WHERE id=? AND status IN ('invited','in_progress')",
             (now, invite["id"]),
         )
+        if getattr(changed, "rowcount", 1):
+            _application_to_review(conn, invite, now)
     session["submitted_at"] = now
     invite["status"] = "submitted"
 
@@ -2303,6 +2399,62 @@ def shortlist_application(application_id: str, body: ShortlistBody = None,
             "interview_method": app_row.get("interview_method") or "none"}
 
 
+class BulkShortlistBody(BaseModel):
+    # The applicants the company reviewed and confirmed; nothing is picked here.
+    application_ids: List[str] = Field(default_factory=list, max_length=200)
+    criteria: Literal["overall", "skills", "manual"] = "manual"
+    requested_count: int = Field(default=0, ge=0, le=200)
+
+
+@router.post("/api/company/jobs/{job_id}/shortlist")
+def shortlist_applicants(job_id: str, body: BulkShortlistBody, user=Depends(main.current_user)):
+    """Shortlist several applicants of one job at once (IS-12).
+
+    The ranking (top N by overall marks or required-skills match) is only a
+    proposal the company reviews and edits before confirming; this endpoint
+    stores exactly the confirmed list. Every applicant shortlisted is audited
+    with the criteria used, and notified once."""
+    ent = _company()
+    company = ent.company_for_access(user)
+    ent.require_company_permission(user, company, "owner", "recruiter", "hiring_manager")
+    if not company.get("verified"):
+        raise HTTPException(403, "Company verification is required before accessing applicant records")
+    job = main.one("SELECT id,title FROM jobs WHERE id=? AND company_id=?", (job_id, company["id"]))
+    if not job:
+        raise HTTPException(404, "Job not found")
+    ids = list(dict.fromkeys(str(item) for item in body.application_ids if str(item).strip()))
+    if not ids:
+        raise HTTPException(422, "Choose at least one applicant to shortlist")
+    placeholders = ",".join("?" for _ in ids)
+    rows = {row["id"]: dict(row) for row in main.allr(
+        f"SELECT id,status,shortlisted,candidate_id FROM applications WHERE job_id=? AND id IN ({placeholders})",
+        (job_id, *ids))}
+    missing = [item for item in ids if item not in rows]
+    if missing:
+        raise HTTPException(404, "Some applicants do not belong to this job")
+    closed = set(getattr(ent, "APPLICATION_TERMINAL_STAGES", None) or APPLICATION_CLOSED)
+    blocked = [item for item in ids if str(rows[item]["status"] or "") in closed]
+    if blocked:
+        raise HTTPException(409, "Closed or withdrawn applications cannot be shortlisted")
+    added, already = [], []
+    for application_id in ids:
+        if rows[application_id]["shortlisted"]:
+            already.append(application_id)
+            continue
+        main.run("UPDATE applications SET shortlisted=1 WHERE id=? AND shortlisted=0", (application_id,))
+        main.audit(user["id"], "application_shortlisted",
+                   f"{application_id}:bulk:{body.criteria}:top{body.requested_count}")
+        _notify(
+            rows[application_id]["candidate_id"], "application_shortlist",
+            "You were shortlisted for " + (job["title"] or "a role"),
+            "The company is preparing the next step. Check your Applications page for details.",
+            "applications", dedupe_key="application_shortlist:" + application_id,
+        )
+        added.append(application_id)
+    return {"job_id": job_id, "shortlisted": added, "already_shortlisted": already,
+            "criteria": body.criteria}
+
+
 @router.post("/api/company/applications/{application_id}/interview")
 def set_interview_method(application_id: str, body: InterviewMethodBody,
                          user=Depends(main.current_user)):
@@ -2381,13 +2533,8 @@ def set_interview_method(application_id: str, body: InterviewMethodBody,
                 (uuid.uuid4().hex, invite_id, text, must, position, now),
             )
         conn.execute("UPDATE applications SET interview_method='ai' WHERE id=?", (application_id,))
-        # Keep the hiring board in step: an invited applicant is in review.
-        if app_row["status"] in ("submitted", "applied"):
-            conn.execute("UPDATE applications SET status='in_review' WHERE id=?", (application_id,))
-            conn.execute("INSERT INTO application_history(id,application_id,company_id,actor_id,from_stage,"
-                         "to_stage,reason,created) VALUES (?,?,?,?,?,?,?,?)",
-                         (uuid.uuid4().hex, application_id, app_row["company_id"], user["id"],
-                          app_row["status"], "in_review", "AI interview invited", now))
+        # The applicant moves to "In review" only once the interview is
+        # submitted (IS-13), never just because it was sent.
     main.audit(user["id"], "interview_method_ai", application_id + ":" + invite_id)
     _notify(
         app_row["candidate_id"], "ai_interview_invited",
@@ -2629,7 +2776,9 @@ def my_interviews(user=Depends(main.current_user)):
             "job_title": invite["job_title"],
             "company_name": invite["company_name"],
             "consent_required": not bool(session and session.get("consent_at")),
-            "can_start": invite["status"] in {"invited", "in_progress"} and not _deadline_passed(invite),
+            # One attempt (IS-07): an interview that was started cannot be resumed.
+            "can_start": invite["status"] == "invited" and not _deadline_passed(invite),
+            "ended_reason": (session or {}).get("ended_reason") or "",
         })
         items.append(summary)
     return {"items": items}
@@ -2687,25 +2836,50 @@ def recording_notice() -> str:
     )
 
 
+class StartBody(BaseModel):
+    # Random id of the page visit (IS-07); the same visit may call /start again.
+    visit_id: str = Field(default="", max_length=64)
+
+
+class LeaveBody(BaseModel):
+    visit_id: str = Field(default="", max_length=64)
+    # Set only by the page-unload beacon, which cannot send headers.
+    authorization: str = Field(default="", max_length=4096)
+
+
+def _finished_payload(invite_id: str, invite: dict) -> dict:
+    session = _session_for(invite_id)
+    return {"invite_id": invite_id, "finished": True, "status": invite["status"],
+            "submitted_at": session.get("submitted_at") if session else None,
+            "ended_reason": (session or {}).get("ended_reason") or "",
+            "consent_required": False, "audio_mode": session.get("audio_mode") if session else _audio_mode()}
+
+
 @router.post("/api/interviews/{invite_id}/start")
-def start_interview(invite_id: str, user=Depends(main.current_user)):
+def start_interview(invite_id: str, body: StartBody = None, user=Depends(main.current_user)):
     _company().require_role(user, "candidate")
     invite = _candidate_invite(user, invite_id)
     sweep_expired()
     invite = _invite_or_404(invite_id)
+    if invite["status"] in {"submitted", "in_review"}:
+        return _finished_payload(invite_id, invite)
     if invite["status"] == "expired" or _deadline_passed(invite):
         sweep_expired()
         raise HTTPException(410, "This interview invitation has expired")
-    if invite["status"] in {"submitted", "in_review"}:
-        session = _session_for(invite_id)
-        return {"invite_id": invite_id, "finished": True, "status": invite["status"],
-                "submitted_at": session.get("submitted_at") if session else None,
-                "consent_required": False, "audio_mode": session.get("audio_mode") if session else _audio_mode()}
     if invite["status"] in {"approved", "rejected", "redo_requested"}:
         raise HTTPException(409, "This interview is closed")
     session = _session_for(invite_id)
     if not session or not session.get("consent_at"):
         raise HTTPException(403, "consent_required")
+    visit = _valid_visit(body.visit_id if body else "")
+    if invite["status"] == "in_progress" and session.get("started_at") and session.get("visit_id") \
+            and visit != session["visit_id"] and _turns(session["id"]):
+        # Opened again after leaving: one attempt only, so the interview ends here.
+        _end_attempt(invite, "left")
+        return _finished_payload(invite_id, _invite_or_404(invite_id))
+    if visit and not session.get("visit_id"):
+        main.run("UPDATE ai_interview_sessions SET visit_id=?,updated_at=? WHERE id=? AND visit_id=''",
+                 (visit, _now(), session["id"]))
     started_clock = time.monotonic()
     # Normally built at consent/precheck already; claimed once (SEC-13).
     prebuild_plan(invite, session)
@@ -2752,6 +2926,42 @@ def start_interview(invite_id: str, user=Depends(main.current_user)):
         "time_limit_seconds": answer_limit_seconds(),
         "timings": {"start_ms": round((time.monotonic() - started_clock) * 1000)},
     }
+
+
+@router.post("/api/interviews/{invite_id}/heartbeat")
+def interview_heartbeat(invite_id: str, body: StartBody = None, user=Depends(main.current_user)):
+    """The interview page is still open (IS-07): keeps a started interview from
+    being treated as left while the candidate pauses between questions."""
+    _company().require_role(user, "candidate")
+    invite = _candidate_invite(user, invite_id)
+    session = _session_for(invite_id)
+    visit = _valid_visit(body.visit_id if body else "")
+    if invite["status"] != "in_progress" or not session or (session.get("visit_id") and visit != session["visit_id"]):
+        return {"invite_id": invite_id, "status": invite["status"], "active": False}
+    main.run("UPDATE ai_interview_sessions SET updated_at=? WHERE id=? AND submitted_at IS NULL",
+             (_now(), session["id"]))
+    return {"invite_id": invite_id, "status": invite["status"], "active": True}
+
+
+@router.post("/api/interviews/{invite_id}/leave")
+def leave_interview(invite_id: str, body: LeaveBody = None, authorization: Optional[str] = Header(None)):
+    """The candidate left a started interview: it ends now and is submitted (IS-07).
+
+    Called by the Leave button and, with the token in the body, by the
+    page-unload beacon. Before the first question nothing happens, so the
+    candidate can still start later."""
+    token = authorization or (("Bearer " + body.authorization) if body and body.authorization else None)
+    user = main.current_user(token)
+    _company().require_role(user, "candidate")
+    invite = _candidate_invite(user, invite_id)
+    session = _session_for(invite_id)
+    visit = _valid_visit(body.visit_id if body else "")
+    if session and session.get("visit_id") and visit and visit != session["visit_id"]:
+        # A stale tab from another visit: the current visit decides.
+        return {"invite_id": invite_id, "status": invite["status"], "ended": False}
+    ended = invite["status"] == "in_progress" and _end_attempt(invite, "left")
+    invite = _invite_or_404(invite_id)
+    return {"invite_id": invite_id, "status": invite["status"], "ended": bool(ended)}
 
 
 @router.post("/api/interviews/{invite_id}/answer")
@@ -3882,6 +4092,9 @@ def company_interview_decision(application_id: str, body: CompanyInterviewDecisi
         "ORDER BY created_at DESC LIMIT 1", (application_id, app_row["company_id"]))
     if not invite or invite["status"] != "approved":
         raise HTTPException(409, "awaiting_admin_review")
+    if invite["company_decision"]:
+        # IS-13: a decision is made once and stays on record.
+        raise HTTPException(409, "decision_already_recorded")
     reason = _clean(body.reason, 2000)
     if body.decision == "reject" and len(reason) < 3:
         raise HTTPException(422, "A short reason is required to reject")

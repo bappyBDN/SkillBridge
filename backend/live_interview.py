@@ -736,27 +736,62 @@ def _has_base(previous: str) -> bool:
     return previous.isalpha() or _is_mark(previous) or previous in JOINERS
 
 
-def _orphan_marks(text: str) -> int:
-    """Combining marks with no base letter before them: shown as dotted circles."""
-    count = 0
-    previous = " "
-    for ch in text:
-        if _is_mark(ch) and not _has_base(previous):
-            count += 1
+# Bengali syllable structure (IS-02). A sign is only drawn correctly after the
+# right kind of letter; anything else is shown as a dotted circle, which is
+# the "broken font" seen in Whisper's Bangla output.
+BN_CONSONANTS = frozenset([chr(c) for c in range(0x0995, 0x09BA)] + ["\u09dc", "\u09dd", "\u09df", "\u09f0", "\u09f1"])
+BN_VOWELS = frozenset(chr(c) for c in range(0x0985, 0x0995))
+BN_NUKTA = "\u09bc"
+BN_HASANTA = "\u09cd"
+BN_VOWEL_SIGNS = frozenset([chr(c) for c in range(0x09be, 0x09cd)] + ["\u09d7", "\u09e2", "\u09e3"])
+BN_NASALS = frozenset(("\u0981", "\u0982", "\u0983"))  # candrabindu, anusvara, visarga
+# NFD spells O / AU as E-sign + AA-sign / AU length mark.
+BN_SPLIT_VOWELS = {"\u09be": "\u09c7", "\u09d7": "\u09c7"}
+
+
+def _bengali_mark_ok(ch: str, previous: str, before_joiner: str) -> bool:
+    """Whether Bengali sign ``ch`` may follow ``previous`` (None when ``ch`` is not one)."""
+    consonant = previous in BN_CONSONANTS or (previous == BN_NUKTA)
+    if ch == BN_NUKTA:
+        return previous in BN_CONSONANTS
+    if ch == BN_HASANTA:
+        # RA + ZWJ + hasanta writes the ya-phala after ra: "\u09b0\u200d\u09cd\u09af".
+        return consonant or (previous in JOINERS and before_joiner in BN_CONSONANTS)
+    if ch in BN_VOWEL_SIGNS:
+        return consonant or BN_SPLIT_VOWELS.get(ch) == previous
+    if ch in BN_NASALS:
+        return consonant or previous in BN_VOWELS or previous in BN_VOWEL_SIGNS
+    return None
+
+
+def _bad_marks(text: str) -> list:
+    """Indexes of combining marks that cannot attach to the character before them."""
+    bad = []
+    previous, before_joiner = " ", " "
+    for index, ch in enumerate(text):
+        if _is_mark(ch):
+            verdict = _bengali_mark_ok(ch, previous, before_joiner) if _is_bengali(ch) else None
+            if verdict is None:
+                verdict = _has_base(previous)
+            if not verdict:
+                bad.append(index)
+                continue  # a dropped mark does not become the base of the next one
+        if ch in JOINERS:
+            before_joiner = previous
         previous = ch
-    return count
+    return bad
+
+
+def _orphan_marks(text: str) -> int:
+    """Combining marks with no valid base before them: shown as dotted circles."""
+    return len(_bad_marks(text))
 
 
 def _repair_text(text: str) -> str:
-    """Drop replacement characters and orphan combining marks."""
-    out = []
-    previous = " "
-    for ch in text.replace("\ufffd", ""):
-        if _is_mark(ch) and not _has_base(previous):
-            continue
-        out.append(ch)
-        previous = ch
-    return " ".join("".join(out).split())
+    """Drop replacement characters and marks that cannot attach to anything."""
+    text = text.replace("\ufffd", "")
+    bad = set(_bad_marks(text))
+    return " ".join("".join(ch for i, ch in enumerate(text) if i not in bad).split())
 
 
 def _text_is_clean(text: str, language: str) -> bool:
@@ -777,12 +812,18 @@ def _text_is_clean(text: str, language: str) -> bool:
 def _speech_text(whisper_text: str, browser_text: str, language: str = "en-US") -> tuple:
     """(text, source). Whisper wins when its text is clean; the browser caption is the fallback.
 
+    Bangla is the exception (IS-02): the browser caption is what the speaker
+    just saw rendered correctly, so a clean caption is kept as the final line
+    instead of being swapped for Whisper's Bangla, which is often malformed.
+
     A known silence phantom only counts if the browser heard it too."""
     whisper_text = _clean_text(whisper_text)
     browser_text = _clean_text(browser_text)
     if whisper_text and whisper_text.lower().strip() in WHISPER_PHANTOMS \
             and whisper_text.lower().strip(" .!") not in browser_text.lower():
         whisper_text = ""
+    if str(language or "").startswith("bn") and browser_text and _text_is_clean(browser_text, language):
+        return browser_text, "browser"
     if whisper_text and _text_is_clean(whisper_text, language):
         return whisper_text, "whisper"
     if browser_text:

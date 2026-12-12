@@ -1,19 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { api } from "./api.js";
+import ConfirmDialog from "./ConfirmDialog.jsx";
 import { DICT, useErrorText, useFormat, useLangValue } from "./i18n.js";
 
 const ACCEPT = ".pdf,.docx,.txt,.md";
-const MAX_FILES = 3;
+// One CV at a time: a new CV replaces the profile's CV details (IS-08).
+const MAX_FILES = 1;
 const MAX_BYTES = 5_000_000;
 
 const fill = (text, vars = {}) => String(text ?? "").replace(/\{(\w+)\}/g, (_, name) => (vars[name] ?? ""));
 
 /*
- * Upload one or more CVs into an editable draft or a confirmed profile. Each file is
- * read on the server in parallel; extracted values are merged into the form
- * as suggestions and nothing is saved until the candidate presses Save.
+ * Upload a CV into an editable draft or a confirmed profile. The file is read
+ * on the server; its details replace the CV details on the form, and nothing
+ * is saved until the candidate presses Save. When the profile already has
+ * details, ``needsConfirm()`` is true and the candidate confirms first;
+ * cancelling uploads nothing.
  */
-export default function CvUpdatePanel({ onSuggestion, draftMode = false, onBusyChange }) {
+export default function CvUpdatePanel({ onSuggestion, draftMode = false, onBusyChange, needsConfirm }) {
   const lang = useLangValue();
   const format = useFormat();
   const errorText = useErrorText();
@@ -29,6 +34,7 @@ export default function CvUpdatePanel({ onSuggestion, draftMode = false, onBusyC
   const [documents, setDocuments] = useState([]);
   const [keep, setKeep] = useState(3);
   const [dragging, setDragging] = useState(false);
+  const [pending, setPending] = useState(null);
   const busy = jobs.some((job) => job.state === "reading");
 
   useEffect(() => {
@@ -97,10 +103,18 @@ export default function CvUpdatePanel({ onSuggestion, draftMode = false, onBusyC
     loadDocuments();
   };
 
+  /** Upload now, or ask first when the profile already has details (IS-08). */
+  const chooseFiles = (fileList) => {
+    const files = Array.from(fileList || []).slice(0, MAX_FILES);
+    if (!files.length) return;
+    if (needsConfirm?.()) setPending(files);
+    else uploadFiles(files);
+  };
+
   const pick = (event) => {
     const files = Array.from(event.target.files || []);
     event.target.value = "";
-    uploadFiles(files);
+    chooseFiles(files);
   };
 
   return (
@@ -114,7 +128,7 @@ export default function CvUpdatePanel({ onSuggestion, draftMode = false, onBusyC
           {busy ? tp("cv_reading") : tp("cv_upload")}
         </button>
       </div>
-      <input ref={input} className="cv-update-input" type="file" accept={ACCEPT} multiple onChange={pick} tabIndex={-1} aria-hidden="true" />
+      <input ref={input} className="cv-update-input" type="file" accept={ACCEPT} onChange={pick} tabIndex={-1} aria-hidden="true" />
       <div
         className={"cv-update-drop" + (dragging ? " over" : "")}
         role="button"
@@ -136,7 +150,7 @@ export default function CvUpdatePanel({ onSuggestion, draftMode = false, onBusyC
         onDrop={(event) => {
           event.preventDefault();
           setDragging(false);
-          if (!busy) uploadFiles(event.dataTransfer.files);
+          if (!busy) chooseFiles(event.dataTransfer.files);
         }}
       >
         <strong>{tp("cv_dropTitle")}</strong>
@@ -178,6 +192,21 @@ export default function CvUpdatePanel({ onSuggestion, draftMode = false, onBusyC
           </ul>
         </div>
       )}
+      {/* Portalled: this panel sits inside the profile <form>, and the dialog has its own. */}
+      {typeof document !== "undefined" && createPortal(<ConfirmDialog
+        open={Boolean(pending)}
+        title={tp("cv_replaceTitle")}
+        body={tp("cv_replaceBody")}
+        confirmLabel={tp("cv_replaceConfirm")}
+        cancelLabel={tp("cv_replaceCancel")}
+        danger
+        onConfirm={() => {
+          const files = pending;
+          setPending(null);
+          uploadFiles(files);
+        }}
+        onCancel={() => setPending(null)}
+      />, document.body)}
     </section>
   );
 }

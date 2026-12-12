@@ -83,3 +83,30 @@ test("supports latest-applied and pipeline-stage ordering and hiding unassessed 
     ["older"],
   );
 });
+
+// IS-12: shortlist proposals
+import { proposeShortlist, rankForShortlist } from "../src/applicantRanking.js";
+
+test("proposed shortlist takes the top N by overall marks and skips closed applicants", () => {
+  const apps = [
+    assessed("a", 70, 1), assessed("b", 92, 2), assessed("c", 85, 3),
+    assessed("d", 99, 4, { status: "rejected" }),
+    { application_id: "e", results_shared: false, candidate_data_available: true, created: 5 },
+  ];
+  assert.deepEqual(proposeShortlist(apps, { count: 2 }), ["b", "c"]);
+  // Fewer rankable applicants than requested: only those are proposed.
+  assert.deepEqual(proposeShortlist(apps, { count: 10 }), ["b", "c", "a"]);
+  const ranking = rankForShortlist(apps);
+  assert.equal(ranking.some((entry) => entry.application.application_id === "d"), false);
+  assert.equal(ranking.find((entry) => entry.application.application_id === "e").ranked, false);
+});
+
+test("proposed shortlist by required skills uses verified skill scores", () => {
+  const apps = [
+    assessed("a", 95, 1, { verified_skill_scores: { SQL: 60, Python: null } }),
+    assessed("b", 60, 2, { verified_skill_scores: { SQL: 80, Python: 90 } }),
+    assessed("c", 80, 3, { verified_skill_scores: {} }),
+  ];
+  assert.deepEqual(proposeShortlist(apps, { count: 3, criteria: "skills", selectedSkills: ["SQL", "Python"] }), ["b", "a"]);
+  assert.deepEqual(proposeShortlist(apps, { count: 3, criteria: "skills", selectedSkills: [] }), []);
+});

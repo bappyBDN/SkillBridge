@@ -161,6 +161,16 @@ function useJob(jobId) {
     }
   }, [jobId]);
   useEffect(() => { load(); }, [load]);
+  // A page left open past the deadline closes too: reload at closing time so
+  // the server's 410 replaces the Apply button.
+  const closesAt = Number(state.job?.closes_at) || 0;
+  useEffect(() => {
+    if (state.status !== "ready" || !closesAt) return undefined;
+    const wait = closesAt * 1000 - Date.now() + 1000;
+    if (wait > 2147483647) return undefined;
+    const timer = setTimeout(load, Math.max(0, wait));
+    return () => clearTimeout(timer);
+  }, [state.status, closesAt, load]);
   return { ...state, reload: load };
 }
 

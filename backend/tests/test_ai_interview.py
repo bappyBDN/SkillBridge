@@ -1048,10 +1048,32 @@ def test_company_accepts_or_rejects_after_approval(monkeypatch):
                        headers=headers(other_owner), json={"decision": "accept"}).status_code == 404
 
 
-def test_inviting_moves_the_application_into_review(monkeypatch):
+def test_application_moves_into_review_only_once_the_interview_is_submitted(monkeypatch):
+    # IS-13: an invitation alone is no evidence to review.
     owner, _cid, _candidate, _jid, aid = _company_setup()
     _create_invite(owner, aid)
-    assert main.one("SELECT status FROM applications WHERE id=?", (aid,))["status"] == "in_review"
+    assert main.one("SELECT status FROM applications WHERE id=?", (aid,))["status"] == "submitted"
+    _owner, _candidate, _invite_id, submitted_aid = _submitted_interview(monkeypatch)
+    assert main.one("SELECT status FROM applications WHERE id=?", (submitted_aid,))["status"] == "in_review"
+    history = main.allr("SELECT to_stage,reason FROM application_history WHERE application_id=?", (submitted_aid,))
+    assert [(row["to_stage"], row["reason"]) for row in history] == [("in_review", "AI interview submitted")]
+
+
+def test_company_decision_after_review_is_recorded_once(monkeypatch):
+    owner, _candidate, invite_id, aid = _submitted_interview(monkeypatch)
+    monkeypatch.setattr(ai_interview, "complete_json",
+                        lambda *a, **k: (_ for _ in ()).throw(ai_interview.AgentLLMUnavailable("x")))
+    admin = user("admin", staff_role="trust_safety_reviewer")
+    _mark_all(admin, invite_id)
+    assert client.post(f"/api/admin/interviews/{invite_id}/decision", headers=headers(admin),
+                       json={"decision": "approve"}).status_code == 200
+    first = client.post(f"/api/company/applications/{aid}/interview/decision",
+                        headers=headers(owner), json={"decision": "accept"})
+    assert first.status_code == 200, first.text
+    again = client.post(f"/api/company/applications/{aid}/interview/decision",
+                        headers=headers(owner), json={"decision": "reject", "reason": "Changed our mind"})
+    assert again.status_code == 409 and again.json()["detail"] == "decision_already_recorded"
+    assert main.one("SELECT status FROM applications WHERE id=?", (aid,))["status"] == "human_interview"
 
 
 

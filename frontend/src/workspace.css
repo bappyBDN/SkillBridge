@@ -436,3 +436,18 @@
 
 /* Company list paging ("Load more", NFR-07) */
 .cr-load-more{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 12px;padding:9px 12px;border:1px solid var(--ds-border,#e1eae8);border-radius:9px;background:#fff;font-size:12px;color:var(--ds-text-muted)}
+
+/* Applicant shortlisting (IS-12) */
+.cr-shortlist-panel { margin-top: 12px; padding: 16px 18px; }
+.cr-shortlist-panel .cr-panel-head p { max-width: 70ch; }
+.cr-shortlist-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin: 12px 0; }
+.cr-shortlist-form label { display: grid; gap: 5px; font-size: 12px; font-weight: 700; color: #4f6b64; }
+.cr-shortlist-form input, .cr-shortlist-form select { min-height: 34px; padding: 6px 9px; border: 1px solid #dbe5e4; border-radius: 8px; background: #fff; font: inherit; font-weight: 500; }
+.cr-shortlist-form input { width: 110px; }
+.cr-shortlist-list { list-style: none; margin: 10px 0; padding: 0; display: grid; gap: 6px; max-height: 360px; overflow-y: auto; }
+.cr-shortlist-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid #e6eeec; border-radius: 8px; background: #fff; font-size: 12px; }
+.cr-shortlist-list li.picked { border-color: #b7e2d7; background: #f4fbf8; }
+.cr-shortlist-list label { display: inline-flex; align-items: center; gap: 8px; flex: 1 1 180px; cursor: pointer; }
+.cr-shortlist-value { color: var(--ds-text-muted); }
+.cr-shortlist-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; font-size: 12px; }
+.cr-shortlist-actions > span { margin-right: auto; color: var(--ds-text-muted); }

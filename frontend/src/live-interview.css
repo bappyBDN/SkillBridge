@@ -332,6 +332,7 @@ video.mirrored { transform: scaleX(-1); }
 .li-speech-chip[data-state="pending"] i { background: #f2b54a; }
 .li-speech-chip[data-state="warn"] { color: #ffcf8a; }
 .li-speech-chip[data-state="warn"] i { background: #f2b54a; }
+.li-speech-chip .li-link { margin-left: 4px; color: #ffe2b3; }
 
 /* Side panel */
 .li-panel {

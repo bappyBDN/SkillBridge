@@ -987,8 +987,10 @@ export default function LiveInterviewRoom({ interviewId }) {
             <ul className="li-checks">
               <CheckRow ok={hasCamera} label="Camera" detail={hasCamera ? (camOn ? "Working" : "Turned off") : "Not available"} />
               <CheckRow ok={hasMic} label="Microphone" detail={hasMic ? (micOn ? "Working" : "Muted") : "Not available"} />
-              <CheckRow ok={speechRecognitionAvailable()} warn label="Live transcription"
-                        detail={speechRecognitionAvailable() ? "Supported in this browser" : "Needs Chrome or Edge (the call still works)"} />
+              {isInterviewer && (
+                <CheckRow ok={speechRecognitionAvailable()} warn label="Live transcription"
+                          detail={speechRecognitionAvailable() ? "Supported in this browser" : "Needs Chrome or Edge (the call still works)"} />
+              )}
             </ul>
             {info?.note && (
               <div className="li-note">
@@ -1015,7 +1017,9 @@ export default function LiveInterviewRoom({ interviewId }) {
     ? `Waiting for ${info?.counterpart_name || `the ${counterpartLabel.toLowerCase()}`} to join…`
     : connState === "failed" ? "Connection failed. Your networks may block peer-to-peer video; try another network."
       : "Connecting video…";
-  const panelOpen = drawerOpen;
+  // The transcript panel and its controls are the interviewer's (IS-01); the
+  // candidate only sees a status chip saying whether the call is transcribed.
+  const panelOpen = drawerOpen && isInterviewer;
 
   return (
     <main className="li-room in-call">
@@ -1176,7 +1180,8 @@ export default function LiveInterviewRoom({ interviewId }) {
 
       <footer className="li-callbar" role="toolbar" aria-label="Call controls">
         <div className="li-callbar-side">
-          <SpeechChip status={speechStatus} micOn={micOn} transcriptOn={transcriptOn} interviewer={isInterviewer} />
+          <SpeechChip status={speechStatus} micOn={micOn} transcriptOn={transcriptOn} interviewer={isInterviewer}
+                      onRestart={isInterviewer ? null : restartSpeech} />
         </div>
         <div className="li-callbar-main">
           <CallButton label={micOn ? "Mute microphone" : "Unmute microphone"} caption={micOn ? "Mute" : "Unmute"}
@@ -1203,12 +1208,14 @@ export default function LiveInterviewRoom({ interviewId }) {
           )}
         </div>
         <div className="li-callbar-side end">
-          <CallButton label={drawerOpen && drawerTab === "transcript" ? "Hide transcript" : "Show transcript"}
-                      caption="Transcript" small tone={drawerOpen && drawerTab === "transcript" ? "selected" : ""}
-                      pressed={drawerOpen && drawerTab === "transcript"}
-                      onClick={() => togglePanel("transcript")}>
-            <TranscriptIcon />
-          </CallButton>
+          {isInterviewer && (
+            <CallButton label={drawerOpen && drawerTab === "transcript" ? "Hide transcript" : "Show transcript"}
+                        caption="Transcript" small tone={drawerOpen && drawerTab === "transcript" ? "selected" : ""}
+                        pressed={drawerOpen && drawerTab === "transcript"}
+                        onClick={() => togglePanel("transcript")}>
+              <TranscriptIcon />
+            </CallButton>
+          )}
           {isInterviewer && (
             <CallButton label={drawerOpen && drawerTab === "alerts" ? "Hide integrity log" : "Show integrity log"}
                         caption="Integrity" small badge={alertCount}
@@ -1294,17 +1301,30 @@ function AwayBanner({ episode, serverNow }) {
   );
 }
 
-function SpeechChip({ status, micOn, transcriptOn, interviewer }) {
+/**
+ * Transcript status in the call bar. The interviewer controls transcription in
+ * the panel; the candidate has no panel (IS-01), only this read-only notice
+ * and, if their recorder stops, a Restart link.
+ */
+function SpeechChip({ status, micOn, transcriptOn, interviewer, onRestart }) {
   let text = "Transcription off";
   let state = "off";
+  let canRestart = false;
   if (!transcriptOn) { text = interviewer ? "Transcription paused" : "Transcript paused by the interviewer"; }
   else if (status === "unsupported") { text = "No transcription in this browser"; state = "warn"; }
   else if (!micOn) { text = "Muted · not transcribing"; }
-  else if (status === "listening") { text = "Transcribing"; state = "on"; }
-  else if (status === "blocked") { text = "Transcription blocked"; state = "warn"; }
-  else if (status === "error") { text = "Recorder stopped · restart in the panel"; state = "warn"; }
+  else if (status === "listening") { text = interviewer ? "Transcribing" : "The interviewer is transcribing this call"; state = "on"; }
+  else if (status === "blocked") { text = "Transcription blocked"; state = "warn"; canRestart = true; }
+  else if (status === "error") { text = interviewer ? "Recorder stopped · restart in the panel" : "Recorder stopped"; state = "warn"; canRestart = true; }
   else { text = "Starting transcription…"; state = "pending"; }
-  return <span className="li-speech-chip" data-state={state}><i aria-hidden="true" />{text}</span>;
+  return (
+    <span className="li-speech-chip" data-state={state}>
+      <i aria-hidden="true" />{text}
+      {canRestart && onRestart && (
+        <button type="button" className="li-link" onClick={onRestart}><RefreshIcon size={14} /> Restart</button>
+      )}
+    </span>
+  );
 }
 
 function SpeechStatus({ status, micOn, transcriptOn, server, interviewer, unsent, socketOpen, onRestart }) {

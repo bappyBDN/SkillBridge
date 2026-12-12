@@ -4262,7 +4262,7 @@ def generate_assessment_blueprint(u=Depends(current_user)):
         raise HTTPException(409, "Upload and analyse your CV before generating a CV-based assessment")
     confirmed = set(json.loads(prof["confirmed"] or "[]")) if prof["confirmed"] else set()
     if not confirmed:
-        raise HTTPException(409, "Confirm your CV skills before generating the assessment")
+        raise HTTPException(409, "You cannot attend the exam because your profile does not have any skills. Please add skills to your profile first.")
 
     import graphrag as G
     from graphrag import build_assessment
@@ -4343,7 +4343,7 @@ def generate_job_blueprint(body: Optional[JobBlueprintRequest] = None, u=Depends
         raise HTTPException(409, "Upload and analyse your CV before generating the Initial exam")
     confirmed = set(json.loads(prof["confirmed"] or "[]")) if prof["confirmed"] else set()
     if not confirmed:
-        raise HTTPException(409, "Confirm your CV skills before generating the assessment")
+        raise HTTPException(409, "You cannot attend the exam because your profile does not have any skills. Please add skills to your profile first.")
 
     import exam_policy
     from graphrag import SKILL_LABELS
@@ -4587,7 +4587,10 @@ def skill_journey(u=Depends(current_user)):
             status = "verified" if score >= 60 else "needs_practice"
             level = E.level_of(score)
         elif attempted:
-            skill_id, score, level, status = attempted[0], None, None, "pending_review"
+            # Pending until the human review ends; a review that ended without
+            # publishing (invalidated, honesty rejected) is not pending (IS-13).
+            reviewed = bool((result_data.get("publication") or {}).get("terminal"))
+            skill_id, score, level, status = attempted[0], None, None, ("not_verified" if reviewed else "pending_review")
         elif any(coverage.get(skill_id, {}).get("covered") for skill_id in ids):
             skill_id, score, level, status = ids[0], None, None, "ready_to_verify"
         elif any(skill_id in G.FUNDAMENTAL_SKILL_IDS for skill_id in ids):

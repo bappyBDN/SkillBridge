@@ -13,7 +13,7 @@ function statusTone(status) {
 /**
  * Candidate "AI Interview" cards for the Assessments page.
  *
- * Shows the company, job, deadline countdown and Start/Resume, in the app's
+ * Shows the company, job, deadline countdown and Start, in the app's
  * language (English or Bangla). The server owns status and consent; nothing is
  * scored here.
  */
@@ -75,7 +75,6 @@ export default function AIInterviewCards({ onOpen, refreshKey = 0 }) {
           const remaining = deadlineRemaining(invite.deadline_at, now);
           const open = canStartInterview(invite, now);
           const label = t.has(`status_${invite.status}`) ? t(`status_${invite.status}`) : invite.status;
-          const actionable = invite.status === "in_progress" ? t("cardResume") : t("cardStart");
           return (
             <article className="ai-invite-card" key={invite.invite_id}>
               <div className="ai-invite-top">
@@ -110,7 +109,11 @@ export default function AIInterviewCards({ onOpen, refreshKey = 0 }) {
                 </div>
               </dl>
               {open && <p className="ai-invite-note">{proctorNote(invite.proctoring_level)}</p>}
-              {invite.status === "submitted" || invite.status === "in_review" ? (
+              {invite.status === "in_progress" ? (
+                <p className="ai-invite-note">{t("cardInProgress")}</p>
+              ) : (invite.status === "submitted" || invite.status === "in_review") && invite.ended_reason === "left" ? (
+                <p className="ai-invite-note">{t("cardEndedLeft")}</p>
+              ) : invite.status === "submitted" || invite.status === "in_review" ? (
                 <p className="ai-invite-note">{t("cardWaiting")}</p>
               ) : invite.status === "approved" ? (
                 <p className="ai-invite-note">{t("cardApproved")}</p>
@@ -122,7 +125,7 @@ export default function AIInterviewCards({ onOpen, refreshKey = 0 }) {
               <div className="ai-invite-actions">
                 {open ? (
                   <button type="button" className="btn sm" onClick={() => onOpen?.(invite)}>
-                    {invite.consent_required ? t("cardReviewStart") : actionable}
+                    {invite.consent_required ? t("cardReviewStart") : t("cardStart")}
                   </button>
                 ) : (
                   <button type="button" className="btn ghost sm" onClick={() => onOpen?.(invite)}>

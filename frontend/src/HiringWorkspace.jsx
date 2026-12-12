@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
-import { skillMatchSummary, sortApplicants } from "./applicantRanking.js";
+import { proposeShortlist, rankForShortlist, skillMatchSummary, sortApplicants } from "./applicantRanking.js";
 import { useErrorText, useFormat, useSetLang, useLangValue } from "./i18n.js";
 import { BRAND, BrandMark } from "./brand.jsx";
 import { showDialog } from "./browserSupport.js";
@@ -25,6 +25,8 @@ const COMPANY_PAGE_SIZE = 200;
 // workspace (IS-15). The server refuses them unless
 // COMPANY_PHASE_TWO_ASSESSMENTS=true; this build flag brings the page back.
 const COMPANY_PHASE_TWO = import.meta.env.VITE_COMPANY_PHASE_TWO_ASSESSMENTS === "true";
+// Published jobs can be edited too (IS-05); each save is a revision in History.
+const EDITABLE_JOB_STATUSES = ["draft", "needs_changes", "paused", "pending_review", "published"];
 
 export default function HiringWorkspace({ role, onLogout }) {
   const C = useConsoleT();
@@ -108,6 +110,14 @@ export default function HiringWorkspace({ role, onLogout }) {
   const [filterJob, setFilterJob] = useState("all");
   const [sortApplicantsBy, setSortApplicantsBy] = useState("overall");
   const [includeUnassessed, setIncludeUnassessed] = useState(true);
+  // Shortlisting (IS-12): a proposal the company reviews before confirming.
+  const [shortlistOpen, setShortlistOpen] = useState(false);
+  const [shortlistCount, setShortlistCount] = useState("5");
+  const [shortlistCriteria, setShortlistCriteria] = useState("overall");
+  const [shortlistPicked, setShortlistPicked] = useState([]);
+  const [shortlistApplied, setShortlistApplied] = useState(false);
+  const [shortlistBusy, setShortlistBusy] = useState(false);
+  const [shortlistError, setShortlistError] = useState("");
   const [uncheckedRequiredSkills, setUncheckedRequiredSkills] = useState([]);
   const [note, setNote] = useState("");
   const [stageReason, setStageReason] = useState("");
@@ -667,6 +677,51 @@ export default function HiringWorkspace({ role, onLogout }) {
   const checkedRequiredSkills = requiredSkills.filter(
     (skill) => !uncheckedRequiredSkills.includes(skill),
   );
+  // Shortlist for the selected job: every open applicant of that job, ranked.
+  const shortlistRanking = filterJob === "all" ? [] : rankForShortlist(
+    applications.filter((a) => a.job_id === filterJob),
+    { criteria: shortlistCriteria, selectedSkills: checkedRequiredSkills },
+  );
+  const shortlistNew = shortlistPicked.filter((id) =>
+    shortlistRanking.some((entry) => entry.application.application_id === id && !entry.application.shortlisted));
+  const applyShortlistProposal = () => {
+    const count = Math.max(1, Math.min(200, Math.floor(Number(shortlistCount) || 0)));
+    setShortlistCount(String(count));
+    setShortlistError("");
+    setShortlistPicked(proposeShortlist(
+      applications.filter((a) => a.job_id === filterJob),
+      { count, criteria: shortlistCriteria, selectedSkills: checkedRequiredSkills },
+    ));
+    setShortlistApplied(true);
+  };
+  const closeShortlist = () => {
+    setShortlistOpen(false);
+    setShortlistPicked([]);
+    setShortlistApplied(false);
+    setShortlistError("");
+  };
+  const confirmShortlist = async () => {
+    if (!shortlistNew.length || shortlistBusy) return;
+    setShortlistBusy(true);
+    setShortlistError("");
+    try {
+      const result = await api(`/company/jobs/${filterJob}/shortlist`, {
+        method: "POST",
+        body: {
+          application_ids: shortlistNew,
+          criteria: shortlistApplied ? shortlistCriteria : "manual",
+          requested_count: Math.floor(Number(shortlistCount) || 0),
+        },
+      });
+      flash(`${result.shortlisted?.length || 0} candidate${(result.shortlisted?.length || 0) === 1 ? "" : "s"} shortlisted.`);
+      closeShortlist();
+      await load();
+    } catch (e) {
+      setShortlistError(errText(e) || "Could not save the shortlist. Try again.");
+    } finally {
+      setShortlistBusy(false);
+    }
+  };
   const filteredApps = sortApplicants(matchingApps, {
     sortBy: sortApplicantsBy,
     selectedSkills: checkedRequiredSkills,
@@ -1052,12 +1107,14 @@ export default function HiringWorkspace({ role, onLogout }) {
                           </td>
                           <td>{date(j.created)}</td>
                           <td>
-                            <button
-                              className="cr-text-btn"
-                              onClick={() => editJob(j)}
-                            >
-                              Edit
-                            </button>
+                            {canManageJobs && EDITABLE_JOB_STATUSES.includes(j.status) && (
+                              <button
+                                className="cr-text-btn"
+                                onClick={() => editJob(j)}
+                              >
+                                Edit
+                              </button>
+                            )}
                           </td>
                         </tr>
                       ))}
@@ -1085,6 +1142,11 @@ export default function HiringWorkspace({ role, onLogout }) {
                   <p>
                     Create, review and manage every opportunity from one place.
                   </p>
+                  {jobEditId && jobs.find((j) => j.id === jobEditId)?.status === "published" && (
+                    <p className="cr-footnote" role="note">
+                      This job is live. Your changes appear on the job post as soon as you save, and each save is kept as a new revision in History.
+                    </p>
+                  )}
                 </div>
                 {!jobEditId && (
                   <button
@@ -1399,10 +1461,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                       </small>
                     </div>
                     <div className="cr-job-actions">
-                      {canManageJobs &&
-                        ["draft", "needs_changes", "paused"].includes(
-                          j.status,
-                        ) && (
+                      {canManageJobs && EDITABLE_JOB_STATUSES.includes(j.status) && (
                           <button
                             className="cr-outline-btn"
                             onClick={() => editJob(j)}
@@ -1513,6 +1572,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                     onChange={(e) => {
                       setFilterJob(e.target.value);
                       setUncheckedRequiredSkills([]);
+                      closeShortlist();
                     }}
                     aria-label="Filter by job"
                   >
@@ -1545,7 +1605,111 @@ export default function HiringWorkspace({ role, onLogout }) {
                     Include unassessed
                   </label>
                   <span>{filteredApps.length} applicants</span>
+                  {canManagePipeline && (
+                    <button
+                      type="button"
+                      className="cr-outline-btn"
+                      aria-expanded={shortlistOpen}
+                      disabled={filterJob === "all"}
+                      title={filterJob === "all" ? "Choose a job to shortlist its applicants" : "Shortlist applicants for this job"}
+                      onClick={() => (shortlistOpen ? closeShortlist() : setShortlistOpen(true))}
+                    >
+                      Shortlist
+                    </button>
+                  )}
                 </div>
+                {canManagePipeline && filterJob === "all" && (
+                  <p className="cr-footnote">To shortlist, first choose a job in the job filter.</p>
+                )}
+                {shortlistOpen && filterJob !== "all" && (
+                  <section className="cr-panel cr-shortlist-panel" aria-labelledby="cr-shortlist-title">
+                    <div className="cr-panel-head">
+                      <div>
+                        <h2 id="cr-shortlist-title">Shortlist applicants · {selectedJob?.title || "this job"}</h2>
+                        <p>
+                          Choose how many candidates and how to rank them, then Apply. Review the list and change it
+                          if you need to. Nothing is saved until you confirm. This is a suggestion for your team, not an automated decision.
+                        </p>
+                      </div>
+                      <button type="button" className="cr-text-btn" onClick={closeShortlist}>Close</button>
+                    </div>
+                    <div className="cr-shortlist-form">
+                      <label>
+                        Number of candidates
+                        <input
+                          type="number"
+                          min="1"
+                          max="200"
+                          value={shortlistCount}
+                          onChange={(e) => setShortlistCount(e.target.value)}
+                        />
+                      </label>
+                      <label>
+                        Selection criteria
+                        <select value={shortlistCriteria} onChange={(e) => { setShortlistCriteria(e.target.value); setShortlistApplied(false); }}>
+                          <option value="overall">Overall marks</option>
+                          <option value="skills">Required skills match</option>
+                        </select>
+                      </label>
+                      <button type="button" className="cr-primary cr-small" onClick={applyShortlistProposal}>
+                        Apply
+                      </button>
+                    </div>
+                    {shortlistCriteria === "skills" && !checkedRequiredSkills.length && (
+                      <p className="cr-footnote">This job has no required skills selected, so no one can be ranked by skills match.</p>
+                    )}
+                    {shortlistApplied && (
+                      <p className="cr-footnote" role="status">
+                        {shortlistPicked.length < Math.floor(Number(shortlistCount) || 0)
+                          ? `Only ${shortlistPicked.length} applicant${shortlistPicked.length === 1 ? " has" : "s have"} ${shortlistCriteria === "skills" ? "verified required skills" : "reviewed overall marks"} to rank on. You can add others by hand.`
+                          : `Top ${shortlistPicked.length} by ${shortlistCriteria === "skills" ? "required skills match" : "overall marks"} selected. Review and adjust before confirming.`}
+                      </p>
+                    )}
+                    {shortlistRanking.length ? (
+                      <ol className="cr-shortlist-list">
+                        {shortlistRanking.map((entry) => {
+                          const a = entry.application;
+                          const already = Boolean(a.shortlisted);
+                          const checked = already || shortlistPicked.includes(a.application_id);
+                          return (
+                            <li key={a.application_id} className={checked ? "picked" : ""}>
+                              <label>
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  disabled={already}
+                                  onChange={(e) => setShortlistPicked((current) => e.target.checked
+                                    ? [...current, a.application_id]
+                                    : current.filter((id) => id !== a.application_id))}
+                                />
+                                <strong>{a.candidate_name || "Candidate"}</strong>
+                              </label>
+                              <span className="cr-shortlist-value">
+                                {shortlistCriteria === "skills"
+                                  ? (entry.ranked
+                                    ? `Matches ${entry.match.matched}/${checkedRequiredSkills.length} required skills`
+                                    : "No verified required skills")
+                                  : entry.overall !== null ? `${entry.overall}/100 overall` : "No reviewed marks"}
+                              </span>
+                              {already && <span className="cr-evidence-badge">Already shortlisted</span>}
+                            </li>
+                          );
+                        })}
+                      </ol>
+                    ) : (
+                      <p className="cr-footnote">This job has no open applicants to shortlist.</p>
+                    )}
+                    {shortlistError && <p className="cr-field-error" role="alert">{shortlistError}</p>}
+                    <div className="cr-shortlist-actions">
+                      <span>{shortlistNew.length} new candidate{shortlistNew.length === 1 ? "" : "s"} selected</span>
+                      <button type="button" className="cr-outline-btn" onClick={closeShortlist} disabled={shortlistBusy}>Cancel</button>
+                      <button type="button" className="cr-primary cr-small" onClick={confirmShortlist}
+                              disabled={!shortlistNew.length || shortlistBusy} aria-busy={shortlistBusy}>
+                        {shortlistBusy ? "Saving…" : `Confirm shortlist (${shortlistNew.length})`}
+                      </button>
+                    </div>
+                  </section>
+                )}
                 {filterJob !== "all" && (
                   <div className="cr-required-skill-strip">
                     <strong>Required skills</strong>
@@ -1660,7 +1824,7 @@ export default function HiringWorkspace({ role, onLogout }) {
                             {a.results_shared && a.latest_assessment && (
                               <small className="cr-latest-assessment">
                                 {a.latest_assessment.overall == null
-                                  ? "Awaiting review"
+                                  ? (a.latest_assessment.result_status === "not_verified" ? "Not verified · review completed" : "Awaiting review")
                                   : `${a.latest_assessment.overall}/100${a.latest_assessment.level ? ` · ${a.latest_assessment.level}` : ""}`}
                               </small>
                             )}

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api } from "./api.js";
+import { api, getToken, sendExitBeacon } from "./api.js";
 import useBrowserRecognition from "./useBrowserRecognition.js";
 import useCameraAnalysis from "./useCameraAnalysis.js";
 import useCameraStream from "./useCameraStream.js";
@@ -72,6 +72,12 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
       ? "precheck"
       : invite?.consent_required ? "consent" : "loading",
   );
+  // One attempt (IS-07): this page visit's id goes with every /start, so the
+  // server can tell a retry in this visit from opening the interview again.
+  const visitIdRef = useRef("");
+  if (!visitIdRef.current) visitIdRef.current = newVisitId();
+  const visitId = visitIdRef.current;
+  const [endedReason, setEndedReason] = useState("");
   const [proctorLevel, setProctorLevel] = useState(initialLevel);
   const [proctorMeta, setProctorMeta] = useState({
     consent_version: "ai-interview-proctoring-v1",
@@ -184,8 +190,9 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
     setStage("loading");
     setServerError("");
     try {
-      const data = await api(`/interviews/${inviteId}/start`, { method: "POST" });
+      const data = await api(`/interviews/${inviteId}/start`, { method: "POST", body: { visit_id: visitId } });
       if (!mountedRef.current) return;
+      if (data.ended_reason) setEndedReason(data.ended_reason);
       if (data.proctor_precheck_required) {
         setStage("precheck");
         return;
@@ -393,7 +400,7 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
         // Saved on an earlier attempt whose reply was lost: resync and go on.
         if (error?.status === 409) {
           try {
-            const data = await api(`/interviews/${inviteId}/start`, { method: "POST" });
+            const data = await api(`/interviews/${inviteId}/start`, { method: "POST", body: { visit_id: visitId } });
             if (data.finished || (data.question && data.question.turn_id !== turnId)) {
               pendingAnswer.current = null;
               if (Array.isArray(data.history)) setHistory(data.history);
@@ -517,6 +524,57 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
     onExit?.();
   };
 
+  // ------------------------------------------------------------ one attempt (IS-07)
+  // Leaving a started interview ends it: the answers given so far are
+  // submitted for review and it cannot be resumed.
+  const stageRef = useRef(stage);
+  stageRef.current = stage;
+  const leftRef = useRef(false);
+  const attemptLive = () => stageRef.current === "interview" && phaseRef.current !== PHASES.FINISHED && !leftRef.current;
+
+  const leaveInterview = async () => {
+    setConfirmLeave(false);
+    if (attemptLive()) {
+      leftRef.current = true;
+      try {
+        await api(`/interviews/${inviteId}/leave`, { method: "POST", body: { visit_id: visitId } });
+      } catch {
+        // The server also ends an interview whose page has gone quiet.
+      }
+      onFinished?.();
+    }
+    exit();
+  };
+
+  // Closing or reloading the tab is leaving too.
+  useEffect(() => {
+    const onPageHide = () => {
+      if (!attemptLive()) return;
+      leftRef.current = true;
+      sendExitBeacon(`/interviews/${inviteId}/leave`, { visit_id: visitId, authorization: getToken() || "" });
+    };
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      window.removeEventListener("pagehide", onPageHide);
+      // Leaving inside the app (another page opened) ends the attempt as well.
+      if (attemptLive()) {
+        leftRef.current = true;
+        api(`/interviews/${inviteId}/leave`, { method: "POST", body: { visit_id: visitId } }).catch(() => {});
+      }
+    };
+  }, [inviteId, visitId]);
+
+  // While the page is open, tell the server the candidate is still here, so a
+  // long pause between questions is not taken for leaving.
+  useEffect(() => {
+    if (stage !== "interview") return undefined;
+    const beat = () => {
+      api(`/interviews/${inviteId}/heartbeat`, { method: "POST", body: { visit_id: visitId } }).catch(() => {});
+    };
+    const timer = setInterval(beat, 60_000);
+    return () => clearInterval(timer);
+  }, [stage, inviteId, visitId]);
+
   const questionNo = state.question?.turn_no || state.questionCount || 0;
   const maxNo = state.maxQuestions || maxQuestions;
   const isFirstQuestion = history.length === 0;
@@ -578,8 +636,8 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
               <DeadlineText deadlineAt={invite?.deadline_at} t={t} className="vi-deadline" />
             </p>
           </div>
-          {stage === "interview" && state.phase === PHASES.IDLE && (
-            <button type="button" className="btn ghost sm" onClick={exit}>
+          {stage === "interview" && state.phase === PHASES.IDLE && !confirmLeave && (
+            <button type="button" className="btn ghost sm" onClick={() => setConfirmLeave(true)}>
               {t("pauseExit")}
             </button>
           )}
@@ -685,8 +743,8 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
             <div className="vi-done-mark" aria-hidden="true">
               ✓
             </div>
-            <h2>{t("completeTitle")}</h2>
-            <p>{t("completeBody")}</p>
+            <h2>{endedReason === "left" ? t("endedLeftTitle") : t("completeTitle")}</h2>
+            <p>{endedReason === "left" ? t("endedLeftBody") : t("completeBody")}</p>
             <div className="vi-actions">
               <button type="button" className="btn" onClick={exit}>
                 {t("backToWorkspace")}
@@ -900,7 +958,7 @@ export default function VoiceInterview({ invite, onExit, onFinished }) {
                   <span>{needsCamera ? (camera.live ? t("cameraOn") : t("cameraOff")) : t("noCamera")}</span>
                 </span>
                 {confirmLeave ? (
-                  <LeaveConfirm t={t} onLeave={exit} onStay={() => setConfirmLeave(false)} />
+                  <LeaveConfirm t={t} onLeave={leaveInterview} onStay={() => setConfirmLeave(false)} />
                 ) : (
                   <button
                     type="button"
@@ -1113,6 +1171,16 @@ function PrimaryControl({ phase, t, onSkip, onStartNow, onDone }) {
       <span>{label}</span>
     </button>
   );
+}
+
+/** Random id for one page visit of the interview (IS-07). */
+function newVisitId() {
+  try {
+    if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID().replace(/-/g, "");
+  } catch {
+    /* fall back below */
+  }
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
 }
 
 /** Inline leave confirmation; focus moves into it and Escape closes it. */

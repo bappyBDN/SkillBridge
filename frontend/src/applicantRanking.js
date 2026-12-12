@@ -99,3 +99,45 @@ export function sortApplicants(applications, {
     })
     .map(({ application }) => application);
 }
+
+// Stages that end an application; they are never shortlisted.
+export const SHORTLIST_CLOSED_STAGES = ["withdrawn", "hired", "rejected", "closed", "offer_declined"];
+
+/**
+ * The applicants a shortlist could hold, best first, for one criterion
+ * (IS-12): "overall" ranks by the overall mark of shared, reviewed results;
+ * "skills" by how many selected required skills are verified, then their
+ * average. Applicants with nothing to rank on for that criterion come last
+ * and are marked ``ranked: false``; they can still be picked by hand.
+ */
+export function rankForShortlist(applications, { criteria = "overall", selectedSkills = [] } = {}) {
+  const open = (applications || []).filter(
+    (application) => !SHORTLIST_CLOSED_STAGES.includes(String(application?.status || "")),
+  );
+  const ranked = sortApplicants(open, {
+    sortBy: criteria === "skills" ? "skills" : "overall",
+    selectedSkills,
+    includeUnassessed: true,
+  });
+  return ranked.map((application) => {
+    const overall = overallScore(application);
+    const match = skillMatchSummary(application, selectedSkills);
+    const hasValue = criteria === "skills"
+      ? hasSharedAssessment(application) && selectedSkills.length > 0 && match.matched > 0
+      : overall !== null;
+    return { application, overall, match, ranked: hasValue };
+  });
+}
+
+/**
+ * Proposed shortlist: the ids of the top ``count`` applicants that can be
+ * ranked on the criterion. Only a proposal; the company reviews and edits it
+ * before anything is saved.
+ */
+export function proposeShortlist(applications, { count = 5, criteria = "overall", selectedSkills = [] } = {}) {
+  const limit = Math.max(0, Math.floor(Number(count) || 0));
+  return rankForShortlist(applications, { criteria, selectedSkills })
+    .filter((entry) => entry.ranked)
+    .slice(0, limit)
+    .map((entry) => entry.application.application_id);
+}

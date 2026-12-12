@@ -3,59 +3,9 @@ import { api } from "./api.js";
 import Avatar from "./Avatar.jsx";
 import CvUpdatePanel from "./CvUpdatePanel.jsx";
 import { DICT, useErrorText, useFormat, useLangValue, useT } from "./i18n.js";
-import { normalizeProject, PROJECT_DEFAULTS, projectsForSave, splitTechnologies } from "./profileFields.js";
+import { hasProfileDetails, ITEM_DEFAULTS, LIST_KEYS, normalizeProject, profileForSave, profileFromCv, splitTechnologies } from "./profileFields.js";
 import { setUnsavedChanges } from "./unsavedChanges.js";
 import { checkProfilePhoto } from "./photoCheck.js";
-
-const SCALAR_FIELDS = ["headline", "phone", "location", "summary", "linkedin", "github", "portfolio"];
-const LIST_KEYS = {
-  education: (item) => [item.institution, item.degree],
-  experience: (item) => [item.company, item.title],
-  projects: (item) => [item.name],
-  skills: (item) => [item.name],
-  certifications: (item) => [item.name, item.issuer],
-  achievements: (item) => [item.title],
-  languages: (item) => [item.name],
-  volunteer: (item) => [item.organization, item.role],
-};
-const itemKey = (key, item) =>
-  LIST_KEYS[key](item || {}).map((part) => String(part || "").trim().toLowerCase()).join("|");
-
-// Fold a newer CV's extraction into the form: fill empty text
-// fields, and add list entries that are not already present. Nothing is
-// removed, so manual edits survive; the candidate still has to press Save.
-function mergeCvSuggestion(current, incoming) {
-  const next = { ...current };
-  let added = 0;
-  for (const field of SCALAR_FIELDS) {
-    const value = String(incoming[field] || "").trim();
-    if (value && !String(current[field] || "").trim()) {
-      next[field] = value;
-      added += 1;
-    }
-  }
-  for (const key of Object.keys(LIST_KEYS)) {
-    const items = (incoming[key] || []).map((item) =>
-      key === "projects"
-        ? normalizeProject(item)
-        : key === "skills"
-          ? { ...DEFAULTS.skills, ...item, status: "claimed" }
-          : { ...DEFAULTS[key], ...item },
-    );
-    const seen = new Set((current[key] || []).map((item) => itemKey(key, item)));
-    const fresh = items.filter((item) => {
-      const id = itemKey(key, item);
-      if (!id.replace(/\|/g, "") || seen.has(id)) return false;
-      seen.add(id);
-      return true;
-    });
-    if (fresh.length) {
-      next[key] = [...(current[key] || []), ...fresh];
-      added += fresh.length;
-    }
-  }
-  return { profile: next, added };
-}
 
 const EMPTY_PROFILE = {
   name: "",
@@ -86,17 +36,7 @@ const SECTIONS = [
   "certifications", "projects", "languages", "references", "club", "links",
 ];
 
-const DEFAULTS = {
-  education: { institution: "", degree: "", field: "", location: "", start_year: "", end_year: "", grade: "", details: "" },
-  experience: { company: "", title: "", location: "", employment_type: "", start_date: "", end_date: "", current: false, duration_months: 0, description: "", achievements: [], technologies: [] },
-  projects: PROJECT_DEFAULTS,
-  skills: { name: "", category: "Other", status: "claimed" },
-  certifications: { name: "", issuer: "", issue_date: "", expiry_date: "", credential_id: "", credential_url: "" },
-  achievements: { title: "", description: "", date: "" },
-  languages: { name: "", proficiency: "" },
-  references: { name: "", relationship: "", email: "", phone: "" },
-  volunteer: { organization: "", role: "", start_date: "", end_date: "", description: "" },
-};
+const DEFAULTS = ITEM_DEFAULTS;
 
 const normalizeUrl = (value) => {
   const url = String(value || "").trim();
@@ -214,22 +154,24 @@ function CandidateProfileWorkspace({ onSaved, onAvatarChanged, ownerKey, draftMo
   }));
   const addItem = (key) => update(key, [...(profile[key] || []), { ...DEFAULTS[key] }]);
   const removeItem = (key, index) => update(key, profile[key].filter((_, current) => current !== index));
-  // Several CV uploads can resolve back to back; merge against the latest form.
   const profileRef = useRef(profile);
   profileRef.current = profile;
+  // A new CV replaces the CV details on the form; it never merges with the
+  // previous CV (IS-08). Nothing is stored until Save profile (IS-10).
   const applyCvSuggestion = (incoming, result) => {
-    const merged = mergeCvSuggestion(profileRef.current, incoming || {});
-    const count = merged.added;
-    profileRef.current = merged.profile;
-    setProfile(merged.profile);
-    if (result?.extraction) setReview(result.extraction);
+    const next = profileFromCv(profileRef.current, incoming || {});
+    profileRef.current = next;
+    setProfile(next);
+    setReview(result?.extraction || { low_confidence_fields: [], missing_fields: [] });
     if (draftMode && result?.document?.id) {
       setMethod(result.method);
       setCvSource({ method: result.method, document_id: result.document.id });
     }
     setError(null);
-    setMessage(count ? tp("cvMerged") : tp("cvNothingNew"));
+    setMessage(tp("cvReplaced"));
   };
+  // The first CV fills an empty profile without asking; any later CV asks first.
+  const cvNeedsConfirm = () => hasProfileDetails(profileRef.current);
 
   const refreshAvatar = async () => {
     try {
@@ -306,7 +248,7 @@ function CandidateProfileWorkspace({ onSaved, onAvatarChanged, ownerKey, draftMo
     const savedSnapshot = snapshotOf(profile);
     try {
       if (draftMode) {
-        const saved = await api("/candidate/profile/draft", { method: "PUT", body: { ...profile, ...cvSource, projects: projectsForSave(profile.projects) } });
+        const saved = await api("/candidate/profile/draft", { method: "PUT", body: { ...profileForSave(profile), ...cvSource } });
         setBaseline(savedSnapshot);
         if (saved.completeness) setCompleteness(saved.completeness);
         if (saved.extraction) setReview(saved.extraction);
@@ -319,7 +261,8 @@ function CandidateProfileWorkspace({ onSaved, onAvatarChanged, ownerKey, draftMo
           setMessage(tp("draftSaved"));
         }
       } else {
-        const saved = await api("/candidate/profile", { method: "PUT", body: { ...profile, projects: projectsForSave(profile.projects) } });
+        // Only the editable fields: the API refuses read-only extras such as "updated" (IS-09).
+        const saved = await api("/candidate/profile", { method: "PUT", body: profileForSave(profile) });
         setBaseline(savedSnapshot);
         setUnsavedChanges(DIRTY_KEY, false);
         if (saved.completeness) setCompleteness(saved.completeness);
@@ -368,7 +311,7 @@ function CandidateProfileWorkspace({ onSaved, onAvatarChanged, ownerKey, draftMo
   );
 
   const itemName = (key, item) =>
-    LIST_KEYS[key](item || {}).map((part) => String(part || "").trim()).filter(Boolean).join(" — ") || "—";
+    (LIST_KEYS[key] || (() => []))(item || {}).map((part) => String(part || "").trim()).filter(Boolean).join(" — ") || "—";
 
   // labelKey selects the singular label (l_*); fields are [name, labelKey, type].
   const collectionEditor = (key, section, labelKey, fields) => {
@@ -699,7 +642,8 @@ function CandidateProfileWorkspace({ onSaved, onAvatarChanged, ownerKey, draftMo
         <p className="muted">{tp("selfReported")}</p>
       </aside>
       <form className="profile-editor" onSubmit={(event) => event.preventDefault()}>
-        <CvUpdatePanel draftMode={draftMode} onSuggestion={applyCvSuggestion} onBusyChange={setCvBusy} />
+        <CvUpdatePanel draftMode={draftMode} onSuggestion={applyCvSuggestion} onBusyChange={setCvBusy}
+                       needsConfirm={cvNeedsConfirm} />
         {error && <p className="err" role="alert">{errorText(error)}</p>}
         {message && <p className="success-note" role="status">{message}</p>}
         {draftMode && method.startsWith("cv") && (

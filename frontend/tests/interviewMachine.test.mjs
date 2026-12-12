@@ -357,4 +357,7 @@ test("deadline helpers use 1-3 day invitations and expire cleanly", () => {
   assert.equal(canStartInterview({ status: "invited", deadline_at: threeDays }, now), true);
   assert.equal(canStartInterview({ status: "submitted", deadline_at: threeDays }, now), false);
   assert.equal(canStartInterview({ status: "invited", deadline_at: now / 1000 - 1 }, now), false);
+  // One attempt (IS-07): a started interview is never offered again.
+  assert.equal(canStartInterview({ status: "in_progress", deadline_at: threeDays }, now), false);
+  assert.equal(canStartInterview({ status: "invited", can_start: false, deadline_at: threeDays }, now), false);
 });

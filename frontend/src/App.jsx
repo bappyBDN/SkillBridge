@@ -19,7 +19,7 @@ import { fmt, formatDate, formatDateTime } from "./format.js";
 import { BRAND, BrandMark } from "./brand.jsx";
 import { useModalIsolation } from "./modalA11y.js";
 import { browserContext, displayMediaOptions, exitFullscreen, fullscreenElement, fullscreenSupported, isMobileOrTablet, mediaDevicesAvailable, missingBrowserFeatures, onFullscreenChange, requestFullscreen, screenCaptureAvailable, sharedDisplaySurface } from "./browserSupport.js";
-import { confirmDiscardUnsaved } from "./unsavedChanges.js";
+import { confirmDiscardUnsaved, hasUnsavedChanges } from "./unsavedChanges.js";
 import { statusTone } from "./status.js";
 import ConfirmDialog from "./ConfirmDialog.jsx";
 import { canRespondToInvite, canWithdrawApplication, humanizeStatus, inviteAwaitingResponse, inviteDeadlinePassed, normalizeInvites } from "./applications.js";
@@ -1339,6 +1339,8 @@ function Profile({ st, onDone, onEditProfile }) {
                     ? `Needs practice · ${item.score}%`
                     : item.status === "pending_review"
                       ? "Pending human review"
+                      : item.status === "not_verified"
+                        ? "Not verified · review completed"
                       : item.status === "ready_to_verify"
                         ? "Ready to verify"
                         : item.status === "question_bank_pending"
@@ -1512,6 +1514,7 @@ function Gap({ onStart, refreshKey, actionLabel }) {
     if (item.status === "verified") return `Verified · ${item.score}%`;
     if (item.status === "needs_practice") return `Needs practice · ${item.score}%`;
     if (item.status === "pending_review") return "Pending human review";
+    if (item.status === "not_verified") return "Not verified · review completed";
     if (item.status === "ready_to_verify") return "Ready to verify";
     if (item.status === "covered_by_fundamental") return "Covered by fundamentals";
     if (item.status === "question_bank_pending") return "Practice bank pending";
@@ -4342,7 +4345,7 @@ function IdentityCheck({ cameraStream, avatarUrl, status, onChange, onAvatarUplo
   );
 }
 
-function Exam({ kind, st, refresh, afterResult, afterLabel }) {
+function Exam({ kind, st, refresh, afterResult, afterLabel, onEditProfile }) {
   const t = useT();
   const [active, setActive] = useState(null);
   const [err, setErr] = useState(null);
@@ -5034,6 +5037,18 @@ function Exam({ kind, st, refresh, afterResult, afterLabel }) {
     </>
   );
   if (kind === "post" && done.length === 0) return <p className="note">{t("needPre")}</p>;
+  // The exam is built from the profile's skills (IS-11): with none, say so
+  // before the candidate sets up camera, screen sharing and full screen.
+  const profileSkillCount = (st.profile_skill_items || []).length;
+  if (!(st.confirmed || []).length) return (
+    <section className="portal-panel exam-no-skills" role="status" aria-labelledby="exam-no-skills-title">
+      <h2 id="exam-no-skills-title">{t("examNoSkillsTitle")}</h2>
+      <p>{profileSkillCount ? t("examNoAssessableSkills") : t("examNoSkillsBody")}</p>
+      {onEditProfile && (
+        <button type="button" className="btn" onClick={onEditProfile}>{t("examEditSkills")}</button>
+      )}
+    </section>
+  );
   return renderSetup({
     resume: false,
     title: initialMode ? "Initial Exam Setup" : "Profile retake exam",
@@ -6371,6 +6386,8 @@ function CandidatePortal({ st, refresh, tick, setTick, onLogout }) {
     canLeave: () => confirmDiscardUnsaved(t("unsavedChangesConfirm")),
   });
   const openedFromLink = useRef(routeExplicit);
+  // Bumped to reload a page from the server after its unsaved edits are discarded (IS-10).
+  const [pageKey, setPageKey] = useState(0);
   const [interviewInvite, setInterviewInvite] = useState(null);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [journeyView, setJourneyView] = useState(() => {
@@ -6501,8 +6518,12 @@ function CandidatePortal({ st, refresh, tick, setTick, onLogout }) {
     ACCOUNT: W.groupAccount,
   };
   const go = (id, param = "") => {
-    // Unsaved profile edits ask before they are discarded (FUNC-12).
-    if (id !== section && !confirmDiscardUnsaved(t("unsavedChangesConfirm"))) return;
+    // Unsaved profile edits ask before they are discarded (FUNC-12), also when
+    // the same page is opened again; that reloads the saved data, so the page
+    // never shows unsaved edits as if they were stored (IS-10).
+    const hadUnsaved = hasUnsavedChanges();
+    if (hadUnsaved && !confirmDiscardUnsaved(t("unsavedChangesConfirm"))) return;
+    if (hadUnsaved && id === section) setPageKey((key) => key + 1);
     navigate(id, param);
     closeNotifications();
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -6765,6 +6786,7 @@ function CandidatePortal({ st, refresh, tick, setTick, onLogout }) {
           {section === "profile" && (
             <>
               <CandidateProfileOnboarding
+                key={pageKey}
                 ownerKey={st.user?.email}
                 onSaved={async () => {
                   await refresh();
@@ -7018,6 +7040,7 @@ function ProfileJourneyRouter({ st, refresh, onEditProfile, tick, v, setV }) {
           kind="pre"
           st={st}
           refresh={refresh}
+          onEditProfile={onEditProfile}
           afterResult={() => setV("gap")}
           afterLabel="View results & gap"
         />
@@ -7028,6 +7051,7 @@ function ProfileJourneyRouter({ st, refresh, onEditProfile, tick, v, setV }) {
           kind="post"
           st={st}
           refresh={refresh}
+          onEditProfile={onEditProfile}
           afterResult={() => setV("passport")}
           afterLabel="Skill Passport"
         />

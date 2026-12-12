@@ -1008,21 +1008,25 @@ def test_honesty_score_default_review_and_decision():
     assert saved.status_code == 200, saved.text
     assert saved.json()["honesty"]["score"] == 80
 
-    missing_reason = client.post(
+    # The review note is optional (IS-04): a decision without one is accepted and recorded.
+    without_reason = client.post(
         "/api/admin/integrity/attempts/" + attempt_id + "/honesty",
         json={"decision": "approved", "reason": ""},
         headers=admin_headers,
     )
-    assert missing_reason.status_code == 422
+    assert without_reason.status_code == 200, without_reason.text
+    assert without_reason.json()["honesty"]["status"] == "approved"
+    assert without_reason.json()["honesty"]["reviewed_at"]
 
-    approved = client.post(
+    assert without_reason.json()["honesty"]["score"] == 80
+
+    # A completed decision is not repeated (IS-13); the first one stays on record.
+    repeated = client.post(
         "/api/admin/integrity/attempts/" + attempt_id + "/honesty",
         json={"decision": "approved", "reason": "Timeline reviewed; score accepted."},
         headers=admin_headers,
     )
-    assert approved.status_code == 200, approved.text
-    assert approved.json()["honesty"]["status"] == "approved"
-    assert approved.json()["honesty"]["score"] == 80
+    assert repeated.status_code == 409, repeated.text
 
     reloaded = client.get("/api/admin/integrity/attempts/" + attempt_id, headers=admin_headers).json()
     assert reloaded["honesty"]["source"] == "admin"

@@ -3,7 +3,7 @@ import json, time, uuid, os, re, secrets, csv, io, logging, base64
 from contextlib import contextmanager
 from typing import Annotated, Optional, List, Literal
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Response
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from main import (current_user, one, allr, run, audit, QBYID, db, DATABASE_URL,
                   COOLDOWN_HOURS, MAX_ATTEMPTS_90D, profile_skill_entries,
                   attempt_evaluations, upsert_answer_evaluation,
@@ -213,7 +213,20 @@ class CandidatePreferences(ProfileModel):
     locations: List[Text100] = Field(default_factory=list, max_length=10)
     show_photo_to_employers: bool = False
 
+# Read-only values that GET /api/candidate/profile returns alongside the
+# editable fields. A client that sends the loaded profile back unchanged must
+# not be refused for them (IS-09); they are dropped, never stored.
+PROFILE_READ_ONLY_FIELDS = ("updated",)
+
+
 class CandidateProfileUpdate(ProfileModel):
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_read_only(cls, data):
+        if isinstance(data, dict):
+            data = {key: value for key, value in data.items() if key not in PROFILE_READ_ONLY_FIELDS}
+        return data
+
     name: str = Field(default="", max_length=120)
     email: str = Field(default="", max_length=254)
     headline: str = Field(default="", max_length=180)
@@ -1628,13 +1641,17 @@ def company_assessment_summary(candidate_id, attempt=_NO_ATTEMPT):
     except (TypeError, ValueError):
         return None
     published=bool(result.get("finalized"))
+    # A finished human review that did not publish (invalidated or honesty
+    # rejected) is no longer "awaiting review" (IS-13).
+    reviewed_not_verified=bool(not published and (result.get("publication") or {}).get("terminal"))
     topics={}
     if published:
         topics={key:{"score":value.get("score"),"level":value.get("level")}
                 for key,value in (result.get("topics") or {}).items() if isinstance(value,dict)}
     return {"attempt_id":att["id"],"overall":result.get("overall") if published else None,
             "level":result.get("level") if published else None,"topics":topics,
-            "finished":att["finished"],"result_status":"published" if published else "awaiting_reviews"}
+            "finished":att["finished"],
+            "result_status":"published" if published else "not_verified" if reviewed_not_verified else "awaiting_reviews"}
 
 @router.post("/api/company/assessments")
 def request_company_assessment(body:CompanyAssessmentCreate,user=Depends(current_user)):
@@ -2008,13 +2025,18 @@ def create_company_job(body: CompanyJobInput, user=Depends(current_user)):
     return {"id": jid, "status": "draft", "revision": 1, "eligibility": eligibility}
 
 
+# A published job can be edited too (IS-05): it stays live, and every edit is a
+# new revision in the job's History. Closed jobs are final.
+EDITABLE_JOB_STATUSES = ("draft", "needs_changes", "paused", "pending_review", "published")
+
+
 @router.patch("/api/company/jobs/{job_id}")
 def update_company_job(job_id: str, body: CompanyJobInput, user=Depends(current_user)):
     company = company_for_access(user)
     require_company_permission(user, company, "owner", "recruiter")
     job = company_job(company["id"], job_id)
-    if job["status"] not in ("draft", "needs_changes", "paused"):
-        raise HTTPException(409, "Only draft, needs-changes or paused jobs can be edited")
+    if job["status"] not in EDITABLE_JOB_STATUSES:
+        raise HTTPException(409, "A closed job cannot be edited")
     if body.salary_min is not None and body.salary_max is not None and body.salary_max < body.salary_min:
         raise HTTPException(422, "Salary maximum must be greater than salary minimum")
     validate_job_deadline(body.deadline)
@@ -2030,7 +2052,7 @@ def update_company_job(job_id: str, body: CompanyJobInput, user=Depends(current_
     snapshot = {"title": body.title, "description": body.description, **body.model_dump(), "status": job["status"]}
     run("INSERT INTO job_revisions(id,job_id,revision,snapshot_json,actor_id,created) VALUES (?,?,?,?,?,?)",
         (uuid.uuid4().hex, job_id, revision, json.dumps(snapshot), user["id"], now))
-    audit(user["id"], "company_job_updated", job_id)
+    audit(user["id"], "company_job_updated", f"{job_id}:{job['status']}:r{revision}")
     return {"id": job_id, "revision": revision, "status": job["status"]}
 
 
@@ -2410,6 +2432,10 @@ def update_application_stage(application_id: str, body: ApplicationStageUpdate, 
     target = body.stage
     if target not in APPLICATION_TRANSITIONS.get(current, set()):
         raise HTTPException(409, "This pipeline transition is not allowed")
+    if target == "in_review" and not application_has_submitted_assessment(application_id):
+        # IS-13: "In review" means there is candidate evidence to review.
+        raise HTTPException(409, "This candidate has not shared or submitted an assessment yet, "
+                                 "so the application cannot move to In review.")
     if target in ("rejected", "hired", "offer_declined", "closed") and len(body.reason.strip()) < 3:
         raise HTTPException(422, "A structured human decision reason is required for this stage")
     now = time.time()
@@ -2430,6 +2456,23 @@ def update_application_stage(application_id: str, body: ApplicationStageUpdate, 
         _notify(info["candidate_id"], "application_stage", title + ": " + (info["title"] or "your application"),
                 message, "applications", dedupe_key=f"application_stage:{application_id}:{current}->{target}:{int(now)}")
     return {"application_id": application_id, "from": current, "stage": target}
+
+
+def application_has_submitted_assessment(application_id: str) -> bool:
+    """Whether the candidate has evidence for review on this application (IS-13):
+    a finished assessment they shared with the company, or a submitted AI
+    interview for it. Without one the application cannot be "In review"."""
+    row = one("SELECT candidate_id,results_shared FROM applications WHERE id=?", (application_id,))
+    if not row:
+        return False
+    if row["results_shared"] and one("SELECT id FROM attempts WHERE user_id=? AND status='done' LIMIT 1",
+                                     (row["candidate_id"],)):
+        return True
+    try:
+        return bool(one("SELECT id FROM ai_interview_invites WHERE application_id=? "
+                        "AND status IN ('submitted','in_review','approved','rejected') LIMIT 1", (application_id,)))
+    except Exception:  # the interview tables are created by their own module
+        return False
 
 
 # Rejection is allowed from every review stage (always with a human reason);
@@ -3377,9 +3420,12 @@ def admin_honesty_review(attempt_id: str, body: HonestyReviewInput, user=Depends
     score = int(body.score) if body.score is not None else (
         int(existing["score"]) if existing else auto_score)
     decision = body.decision
+    if existing and decision != "pending" and existing["status"] == decision and int(existing["score"]) == score:
+        # IS-13: a completed decision is not repeated; the first one stays on record.
+        raise HTTPException(409, f"The honesty score is already {decision}")
+    # The review note is optional (IS-04): the decision itself is recorded,
+    # with the reviewer and time, whether or not a note is written.
     reason = body.reason.strip()
-    if decision in ("approved", "rejected") and len(reason) < 3:
-        raise HTTPException(422, "A reason is required to approve or reject the honesty score")
     now = time.time()
     reviewed_at = None
     reviewer_id = user["id"]

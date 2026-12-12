@@ -381,8 +381,14 @@ export function formatClock(ms) {
 }
 
 /** True only when the invite is open and before its deadline. */
+/**
+ * Whether the candidate may open the interview now. It is one attempt
+ * (IS-07): an interview that was started and left cannot be resumed, so only
+ * an invited, unexpired interview can be started.
+ */
 export function canStartInterview(invite, now = Date.now()) {
   const status = String(invite?.status || "").toLowerCase();
-  if (!["invited", "in_progress"].includes(status)) return false;
+  if (status !== "invited") return false;
+  if (invite?.can_start === false) return false;
   return deadlineRemaining(invite?.deadline_at, now) > 0;
 }
