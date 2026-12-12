@@ -10,6 +10,39 @@
   persistent PostgreSQL. Do not use local SQLite or local file storage there.
   The Compose instructions below are specifically for a VM, not Cloud Run.
 
+## Cloud Run with Neon PostgreSQL: settings that avoid `PoolTimeout` / `database_busy`
+
+`PoolTimeout: couldn't get a connection` and `503 database_busy` mean a request
+waited too long for a database connection. The app now waits up to
+`PG_POOL_TIMEOUT_SECONDS` (default 10), replaces connections the database closed
+while idle, and the browser retries a busy read once. Also check these settings:
+
+1. **Use Neon's pooled connection string** (host contains `-pooler`) in
+   `DATABASE_URL`. Direct connections are limited (about 100 on small computes);
+   every Cloud Run instance opens up to `PG_POOL_MAX` of them, and the start-up
+   question-bank seed opens its own.
+2. **Keep the connection budget:** instances × `WEB_CONCURRENCY` × `PG_POOL_MAX`
+   must stay below the database limit. For example `--max-instances=5`,
+   `WEB_CONCURRENCY=1`, `PG_POOL_MAX=10`.
+3. **Match Cloud Run concurrency to the pool:** set `--concurrency=40` (the
+   default 80 lets more requests wait for 10 connections than can be served).
+4. **Neon auto-suspend:** the first request after a pause waits for the database
+   to wake (1–5 s). Raise or disable auto-suspend on the Neon branch for
+   production, or keep `--min-instances=1` so the app keeps its pool warm.
+5. **CPU:** `--cpu-boost` speeds up cold starts; `--no-cpu-throttling` lets the
+   pool and background clean-up run between requests.
+6. **Question-bank seed:** after the first deploy set
+   `SEED_QUESTION_BANK_ON_BOOT=false`, so a new instance does not re-run the seed
+   (hundreds of statements) while it serves users.
+
+Example:
+
+```bash
+gcloud run services update talent-forge-v1 --region=YOUR_REGION \
+  --concurrency=40 --min-instances=1 --max-instances=5 --cpu-boost --no-cpu-throttling \
+  --update-env-vars=PG_POOL_MAX=10,PG_POOL_TIMEOUT_SECONDS=10,WEB_CONCURRENCY=1,SEED_QUESTION_BANK_ON_BOOT=false
+```
+
 ## Compute Engine prerequisites
 
 Use a Linux VM with Docker Engine and the Docker Compose v2 plugin installed.

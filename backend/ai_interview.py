@@ -4053,8 +4053,8 @@ def admin_decision(invite_id: str, body: DecisionBody, user=Depends(main.current
                  invite.get("proctor_rule_version") or INTEGRITY.rule_version(),
                  invite_id, now, now),
             )
-            for row in main.allr("SELECT text,must_ask,position FROM ai_interview_custom_questions "
-                                 "WHERE invite_id=? ORDER BY position", (invite_id,)):
+            for row in conn.execute("SELECT text,must_ask,position FROM ai_interview_custom_questions "
+                                    "WHERE invite_id=? ORDER BY position", (invite_id,)).fetchall():
                 conn.execute(
                     "INSERT INTO ai_interview_custom_questions(id,invite_id,text,must_ask,position,created_at) "
                     "VALUES (?,?,?,?,?,?)",

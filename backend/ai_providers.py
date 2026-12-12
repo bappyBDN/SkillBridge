@@ -637,6 +637,136 @@ def _normalize_item(field: str, item: Any, index: int, evidence: list) -> dict:
     return normalized
 
 
+_SCALAR_LIMITS = {
+    "name": 120, "email": 254, "phone": 40, "headline": 180,
+    "location": 160, "summary": 3000, "linkedin": 300,
+    "github": 300, "portfolio": 300,
+}
+_EXTRA_COLLECTIONS = {
+    "references": ("name", {"name", "relationship", "email", "phone"}),
+    "volunteer": ("organization", {"organization", "role", "start_date", "end_date", "description"}),
+}
+_ALLOWED_JOB_TYPES = ("Internship", "Full-time", "Part-time", "Contract", "Temporary")
+_ALLOWED_WORK_MODES = ("", "Any", "Remote", "Hybrid", "On-site")
+
+
+def _fit_text(value: Any, limit: int) -> str:
+    if value is None or isinstance(value, (dict, list)):
+        return ""
+    text = value if isinstance(value, str) else str(value)
+    return text.strip()[:limit]
+
+
+def _fit_text_list(value: Any, items: int = 30, length: int = 160) -> list:
+    if isinstance(value, str):
+        value = [part for part in re.split(r"[,;\n]", value)]
+    if not isinstance(value, list):
+        return []
+    out = []
+    for entry in value:
+        if isinstance(entry, (str, int, float)) and not isinstance(entry, bool):
+            text = str(entry).strip()[:length]
+            if text:
+                out.append(text)
+    return out[:items]
+
+
+def _fit_item(field: str, item: Any) -> Optional[dict]:
+    """One list entry reshaped to the schema: plain strings become the entry's
+    name, unknown keys are dropped, values are cut to their limits."""
+    defaults = PROFILE_OBJECT_DEFAULTS[field]
+    aliases = PROFILE_ITEM_ALIASES.get(field, {})
+    limits = PROFILE_ITEM_LIMITS[field][1]
+    if isinstance(item, (str, int, float)) and not isinstance(item, bool):
+        key = "title" if field == "achievements" else "institution" if field == "education" else (
+            "title" if field == "experience" else "name")
+        item = {key: str(item)}
+    if not isinstance(item, dict):
+        return None
+    fitted: dict = {}
+    for key, value in item.items():
+        if key == "source_snippet":
+            if isinstance(value, str) and value.strip():
+                fitted["source_snippet"] = value.strip()[:600]
+            continue
+        canonical = aliases.get(key, key)
+        if canonical not in defaults or (canonical in fitted and canonical != key):
+            continue
+        default = defaults[canonical]
+        if isinstance(default, bool):
+            fitted[canonical] = value if isinstance(value, bool) else str(value).strip().lower() in {"true", "yes", "1", "present", "current"}
+        elif canonical == "duration_months":
+            try:
+                fitted[canonical] = max(0, min(int(float(value or 0)), limits.get(canonical, 600)))
+            except (TypeError, ValueError):
+                fitted[canonical] = 0
+        elif isinstance(default, list):
+            fitted[canonical] = _fit_text_list(value)
+        else:
+            fitted[canonical] = _fit_text(value, limits.get(canonical, 300))
+    if field == "skills":
+        fitted["status"] = "claimed"
+    return fitted
+
+
+def fit_profile_shape(data: dict) -> dict:
+    """Repair the shape of a profile (from the CV parser or an AI provider) so a
+    long or slightly malformed CV never fails the whole upload: lists are cut to
+    their maximum, plain-string entries become objects, unknown keys and empty
+    entries are dropped, and text is cut to its limit. Values are never invented.
+    """
+    fitted = dict(data)
+    for field, limit in _SCALAR_LIMITS.items():
+        fitted[field] = _fit_text(data.get(field), limit)
+    for field in PROFILE_LIST_FIELDS:
+        raw = data.get(field)
+        items = raw if isinstance(raw, list) else []
+        out, seen = [], set()
+        for entry in items:
+            item = _fit_item(field, entry)
+            if item is None:
+                continue
+            # Repeated skills/languages are dropped; other entries (even an
+            # empty row the candidate is still filling in) are kept as they are.
+            if field in ("skills", "languages"):
+                name = str(item.get("name") or "").strip().lower()
+                if name and name in seen:
+                    continue
+                if name:
+                    seen.add(name)
+            out.append(item)
+        fitted[field] = out[:PROFILE_ITEM_LIMITS[field][0]]
+    for field, (main_key, allowed) in _EXTRA_COLLECTIONS.items():
+        raw = data.get(field)
+        out = []
+        for entry in raw if isinstance(raw, list) else []:
+            if isinstance(entry, str):
+                entry = {main_key: entry}
+            if not isinstance(entry, dict):
+                continue
+            item = {key: _fit_text(entry.get(key), 300) for key in allowed}
+            if any(item.values()):
+                out.append(item)
+        fitted[field] = out[:20]
+    prefs = data.get("preferences") if isinstance(data.get("preferences"), dict) else {}
+    mode = prefs.get("work_mode") if isinstance(prefs.get("work_mode"), str) else ""
+    fitted["preferences"] = {
+        "job_types": [value for value in dict.fromkeys(_fit_text_list(prefs.get("job_types"), 10, 40))
+                      if value in _ALLOWED_JOB_TYPES][:5],
+        "work_mode": mode if mode in _ALLOWED_WORK_MODES else "",
+        "locations": _fit_text_list(prefs.get("locations"), 10, 100),
+    }
+    evidence = []
+    for entry in data.get("evidence") if isinstance(data.get("evidence"), list) else []:
+        if not isinstance(entry, dict):
+            continue
+        field, snippet = entry.get("field"), entry.get("source_snippet")
+        if isinstance(field, str) and field.strip() and isinstance(snippet, str) and snippet.strip():
+            evidence.append({"field": field.strip()[:120], "source_snippet": snippet.strip()[:600]})
+    fitted["evidence"] = evidence[:500]
+    return fitted
+
+
 def normalize_profile(data: dict) -> dict:
     """Normalize provider data to TalentForge's canonical profile shape."""
     if not isinstance(data, dict):
@@ -649,6 +779,9 @@ def normalize_profile(data: dict) -> dict:
     missing = required - set(data)
     if missing:
         raise ValueError(f"profile schema: missing keys {sorted(missing)}")
+    # Repair what can be repaired (too many entries, over-long text, string
+    # entries) instead of failing the whole CV; the checks below stay as a guard.
+    data = fit_profile_shape(data)
 
     profile = empty_profile()
 

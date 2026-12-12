@@ -247,7 +247,11 @@ class PgCompatConnection:
 _pg_pool = None
 _pg_pool_lock = threading.Lock()
 PG_POOL_MAX = max(2, int(os.getenv("PG_POOL_MAX", "20")))
-PG_POOL_TIMEOUT_SECONDS = max(0.5, float(os.getenv("PG_POOL_TIMEOUT_SECONDS", "3")))
+# Long enough for a serverless database (Neon) to wake from auto-suspend and
+# for a new TLS connection from Cloud Run; still fails fast under real overload.
+PG_POOL_TIMEOUT_SECONDS = max(0.5, float(os.getenv("PG_POOL_TIMEOUT_SECONDS", "10")))
+# Recycle connections before the database or its pooler drops them.
+PG_POOL_MAX_LIFETIME_SECONDS = max(60.0, float(os.getenv("PG_POOL_MAX_LIFETIME_SECONDS", "1800")))
 
 
 def _connection_pool():
@@ -263,7 +267,11 @@ def _connection_pool():
                     min_size=1,
                     max_size=PG_POOL_MAX,
                     max_idle=240,
+                    max_lifetime=PG_POOL_MAX_LIFETIME_SECONDS,
                     timeout=PG_POOL_TIMEOUT_SECONDS,
+                    # A connection closed by the server while idle (Neon
+                    # suspends computes) is replaced before it is handed out.
+                    check=ConnectionPool.check_connection,
                     open=False,
                     # Autocommit keeps single statements cheap. Multi-statement
                     # critical sections use transaction(), which issues BEGIN.
@@ -279,7 +287,7 @@ def _connection_pool():
 class DatabaseBusy(HTTPException):
     """Every pooled connection is in use: fail fast instead of opening more."""
     def __init__(self):
-        super().__init__(503, "database_busy")
+        super().__init__(503, "database_busy", headers={"Retry-After": "2"})
 
 
 def db():
@@ -3166,23 +3174,37 @@ def extract_profile_fields(raw_text: str, identity: Optional[dict] = None):
         add_evidence("achievements", item, 0.50, line)
 
     # ---- Languages ----
+    # A language is a short name ("Bangla", "English (Fluent)", "English -
+    # Native"); other text that ran into this section is skipped, and the list
+    # stops at the profile limit (20) so a long section cannot fail the upload.
+    seen_languages = set()
     for line in sections.get("languages", [])[:10]:
-        parts = re.split(r"[,|•·;]", line)
+        parts = re.split(r"[,|•·;/]", line)
         for part in parts:
-            name = part.strip(" -•*")
+            name = part.strip(" -•*–—:\t")
             if not (2 <= len(name) <= 40):
                 continue
-            # Strip proficiency in parentheses
+            # Strip proficiency in parentheses or after a dash/colon
             prof = ""
             pm = re.search(r"\(([^)]+)\)", name)
             if pm:
                 prof = pm.group(1).strip()
                 name = name[: pm.start()].strip()
-            if not name:
+            else:
+                dm = re.match(r"^(.{2,30}?)\s*[-–—:]\s*(.{2,30})$", name)
+                if dm:
+                    name, prof = dm.group(1).strip(), dm.group(2).strip()
+            if (not name or len(name.split()) > 3 or re.search(r"[\d@]|https?:|www\.", name)
+                    or name.lower() in seen_languages):
                 continue
+            seen_languages.add(name.lower())
             item = {"name": name[:60], "proficiency": prof[:40]}
             profile["languages"].append(item)
             add_evidence("languages", item, 0.55, part)
+            if len(profile["languages"]) >= 20:
+                break
+        if len(profile["languages"]) >= 20:
+            break
 
     from ai_providers import normalize_profile
 
@@ -3716,10 +3738,17 @@ def _extract_cv_upload(u: dict, filename: str, file_bytes: bytes) -> dict:
     # Same identity check as the legacy /api/cv flow (SB-004): read from the raw
     # CV before redaction; only the derived signal is kept, never the raw name.
     identity_signal = _cv_identity_signal(u, raw_text)
-    deterministic_profile, deterministic_evidence = extract_profile_fields(
-        raw_text,
-        identity=identity,
-    )
+    try:
+        deterministic_profile, deterministic_evidence = extract_profile_fields(
+            raw_text,
+            identity=identity,
+        )
+    except Exception:
+        # The offline parser is a helper: an unusual CV layout must never fail
+        # the upload. The AI extraction (or an empty, editable draft) is used.
+        log.exception("Offline CV parser failed; continuing without it")
+        from ai_providers import empty_profile
+        deterministic_profile, deterministic_evidence = empty_profile(), []
     suggested_name = _cv_name_suggestion(raw_text, identity["name"])
     if suggested_name:
         deterministic_evidence.append({
@@ -5422,7 +5451,19 @@ def start_attempt(b: Optional[StartAttempt] = None, u=Depends(current_user)):
             if not latest_review:
                 raise HTTPException(409, "result_awaiting_review")
             import assessment_workflow as workflow
-            latest_state = workflow.review_state(done[0]["id"])
+            # Read with this transaction's connection: opening more connections
+            # while holding one can exhaust the pool when many exams start at once.
+            latest_id = done[0]["id"]
+            latest_state = workflow.review_state(
+                latest_id,
+                attempt=conn.execute("SELECT * FROM attempts WHERE id=?", (latest_id,)).fetchone(),
+                academic=conn.execute("SELECT decision,reason,reviewer_id,reviewed_at FROM admin_attempt_reviews "
+                                      "WHERE attempt_id=?", (latest_id,)).fetchone(),
+                honesty=conn.execute("SELECT auto_score,score,status,reason,reviewer_id,reviewed_at "
+                                     "FROM attempt_honesty_reviews WHERE attempt_id=?", (latest_id,)).fetchone(),
+                evaluations=conn.execute("SELECT question_id,status,final_marks FROM answer_evaluations "
+                                         "WHERE attempt_id=?", (latest_id,)).fetchall(),
+            )
             # A rejected honesty review is terminal (like an invalidated result):
             # the candidate may appeal and/or retake instead of waiting forever.
             if (latest_review["decision"] == "approved" and not latest_state["ready"]

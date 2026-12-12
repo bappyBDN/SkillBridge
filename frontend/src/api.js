@@ -110,7 +110,14 @@ export async function api(path, { method = "GET", body, form, responseType, sign
   let payload;
   if (form) payload = form;
   else if (body !== undefined) { headers["Content-Type"] = "application/json"; payload = JSON.stringify(body); }
-  const res = await fetch(url, { method, headers, body: payload, signal });
+  let res = await fetch(url, { method, headers, body: payload, signal });
+  // A busy or waking database answers 503 database_busy with Retry-After:
+  // reads are retried once after a short wait instead of showing an error.
+  if (res.status === 503 && method === "GET" && !signal?.aborted) {
+    const wait = Math.min(5, Math.max(1, Number(res.headers?.get?.("Retry-After")) || 2));
+    await new Promise((resolve) => setTimeout(resolve, wait * 1000));
+    if (!signal?.aborted) res = await fetch(url, { method, headers, body: payload, signal });
+  }
   let data = null;
   if (res.ok && responseType === "blob") return res.blob();
   try { data = await res.json(); } catch { /* empty */ }

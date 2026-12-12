@@ -71,6 +71,25 @@ test("an empty upload failure always has a useful message, even without statusTe
   } finally { globalThis.fetch = previousFetch; delete globalThis.localStorage; }
 });
 
+test("a busy database is retried once for reads, never for writes", async () => {
+  const previousFetch = globalThis.fetch;
+  globalThis.localStorage = { getItem: () => "test-token" };
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return calls === 1
+      ? new Response(JSON.stringify({ detail: "database_busy" }), { status: 503, headers: { "Retry-After": "1" } })
+      : new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  try {
+    assert.deepEqual(await api("/me"), { ok: true });
+    assert.equal(calls, 2);
+    calls = 0;
+    await assert.rejects(api("/cv/profile-extract", { method: "POST", form: new FormData() }));
+    assert.equal(calls, 1);
+  } finally { globalThis.fetch = previousFetch; delete globalThis.localStorage; }
+});
+
 /* ---------- exit beacon uses the configured API base ---------- */
 import { apiUrl as buildApiUrl, isCrossOriginApi, sendExitBeacon } from "../src/api.js";
 
