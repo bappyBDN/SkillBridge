@@ -50,4 +50,12 @@ if (typeof Promise.allSettled !== "function") {
     );
 }
 
-createRoot(document.getElementById("root")).render(<App />);
+// Public documentation is independent of session/workspace state. Normal links
+// preserve the existing hash router and make /doc directly reloadable.
+const DocumentationPage = React.lazy(() => import("./DocumentationPage.jsx"));
+const isDocumentationPage = /^\/doc\/?$/.test(window.location.pathname);
+createRoot(document.getElementById("root")).render(
+  isDocumentationPage
+    ? <React.Suspense fallback={<main className="wrap" role="status">Opening the product guide…</main>}><DocumentationPage /></React.Suspense>
+    : <App />,
+);

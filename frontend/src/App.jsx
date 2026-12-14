@@ -7163,6 +7163,7 @@ function Shell({ lang, setLang }) {
         </nav>
       )}
       <span className="grow" />
+      {!authed && <a className="sb-top-signin" href="/doc">Docs</a>}
       <div className="seg" role="group" aria-label="Language">
         <button
           className={lang === "en" ? "on" : ""}
