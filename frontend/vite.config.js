@@ -65,6 +65,25 @@ function copyFaceApiModels() {
   };
 }
 
+// The single-container host uses StaticFiles(html=True), not an SPA fallback.
+// Give the public /doc route a real index so direct navigation and refresh work
+// there as well as on Vercel/nginx/Vite. Keep the API/static server unchanged.
+function buildDocumentationEntry() {
+  let outputDirectory;
+  return {
+    name: "build-documentation-entry",
+    apply: "build",
+    configResolved(config) {
+      outputDirectory = resolve(config.root, config.build.outDir);
+    },
+    closeBundle() {
+      const destination = resolve(outputDirectory, "doc");
+      mkdirSync(destination, { recursive: true });
+      cpSync(resolve(outputDirectory, "index.html"), resolve(destination, "index.html"));
+    },
+  };
+}
+
 // Vendor splitting (NFR-24). Heavy exam-only libraries stay in their own lazy
 // chunks (they are only reached through dynamic import()), React is cached
 // separately from app code.
@@ -78,7 +97,7 @@ function manualChunks(id) {
 }
 
 export default defineConfig({
-  plugins: [react(), copyMediaPipeWasm(), copyMediaPipeModels(), copyFaceApiModels()],
+  plugins: [react(), copyMediaPipeWasm(), copyMediaPipeModels(), copyFaceApiModels(), buildDocumentationEntry()],
   server: { port: 5173, proxy: { "/api": { target: "http://127.0.0.1:8000", ws: true } } },
   build: {
     // Supported-browser floor (BRW-11): color-mix(), <dialog>, :has() and
