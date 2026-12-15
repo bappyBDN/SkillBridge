@@ -79,7 +79,7 @@ async function mockApp(page, role, options = {}) {
 
 const serverItem = (id, created, extra = {}) => ({ id, kind: "application_stage", title: `Update ${id}`, body: `Body ${id}`, link: "applications", created, read_at: null, ...extra });
 const bell = (page) => page.getByRole("button", { name: "Notifications", exact: true });
-const candidatePanel = (page) => page.getByRole("region", { name: "Assessment notifications" });
+const candidatePanel = (page) => page.locator("#candidate-notifications");
 
 test("candidate bell merges server notifications, marks them read and navigates by link", async ({ page }) => {
   const { errors, calls } = await mockApp(page, "candidate", {

@@ -8,6 +8,15 @@ const photo = {
 };
 const cv = { name: "resume.txt", mimeType: "text/plain", buffer: Buffer.from("Skills: Python, SQL\nBuilt dashboards.") };
 
+// The sample profile already has details, so a new CV asks before it
+// replaces them (IS-08). Confirm, as a candidate would.
+async function uploadCv(page) {
+  await page.locator(".cv-update-input").setInputFiles(cv);
+  const dialog = page.getByRole("dialog", { name: "Replace your profile with this CV?" });
+  await dialog.getByRole("button", { name: "Confirm", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+}
+
 async function openProfile(page, { status = "not_created", failPhoto = false, failCv = false } = {}) {
   const errors = [];
   const calls = [];
@@ -28,6 +37,11 @@ async function openProfile(page, { status = "not_created", failPhoto = false, fa
     window.requestIdleCallback = () => 0;
     window.cancelIdleCallback = () => {};
   });
+  // The fixture is a tiny synthetic PNG, not a face. Make the on-device face
+  // model unavailable so the upload follows its documented fallback (the
+  // identity check repeats the face check later). The face rules themselves
+  // are unit-tested in photoFaceRules.
+  await page.route("**/face-api/model/**", (route) => route.abort());
   await page.route("**/api/**", async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname.replace(/^\/api/, "");
@@ -83,14 +97,21 @@ async function openProfile(page, { status = "not_created", failPhoto = false, fa
   return { errors, calls };
 }
 
-test("manual drafts can extract a selected CV without losing edits or publishing", async ({ page }) => {
+test("manual drafts keep edits until the candidate confirms a CV replacement, and never publish", async ({ page }) => {
   const { errors, calls } = await openProfile(page);
   const snapshot = page.locator(".profile-section-card").filter({ has: page.getByRole("heading", { name: /Career Snapshot/ }) });
   await snapshot.getByRole("button", { name: "Edit", exact: true }).click();
   await page.getByLabel("Summary", { exact: true }).fill("Keep my unsaved manual summary.");
+  // Cancelling the replacement keeps every unsaved edit and uploads nothing.
   await page.locator(".cv-update-input").setInputFiles(cv);
-  await expect(page.getByText(/Read offline in/)).toBeVisible();
+  const dialog = page.getByRole("dialog", { name: "Replace your profile with this CV?" });
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(snapshot.getByRole("textbox", { name: "Summary", exact: true })).toHaveValue("Keep my unsaved manual summary.");
+  expect(calls.some((call) => call.path === "/cv/profile-update")).toBe(false);
+  // Confirming replaces the CV details with the new CV (IS-08), still as a draft.
+  await uploadCv(page);
+  await expect(page.getByText(/Read offline in/)).toBeVisible();
+  await expect(snapshot.getByRole("textbox", { name: "Summary", exact: true })).toHaveValue("Extracted summary.");
   await expect(snapshot.getByRole("textbox", { name: "Professional headline", exact: true })).toHaveValue("Data analyst");
   const extraction = calls.find((call) => call.path === "/cv/profile-update");
   expect(extraction.raw).toContain('filename="resume.txt"');
@@ -99,7 +120,7 @@ test("manual drafts can extract a selected CV without losing edits or publishing
   await page.getByRole("button", { name: "Save draft", exact: true }).click();
   await expect(page.getByText("Draft saved.", { exact: true })).toBeVisible();
   const saved = JSON.parse(calls.filter((call) => call.path === "/candidate/profile/draft" && call.method === "PUT").at(-1).raw);
-  expect(saved.summary).toBe("Keep my unsaved manual summary.");
+  expect(saved.summary).toBe("Extracted summary.");
   expect(saved.document_id).toBe("new-cv");
   expect(saved.method).toBe("cv_offline");
   expect(saved.skills.map((skill) => skill.name)).toContain("Python");
@@ -135,7 +156,7 @@ test("failed photo uploads clear the preview and allow retrying the same file", 
 
 test("confirmed manual profiles retain CV extraction without the draft flag", async ({ page }) => {
   const { errors, calls } = await openProfile(page, { status: "confirmed" });
-  await page.locator(".cv-update-input").setInputFiles(cv);
+  await uploadCv(page);
   await expect(page.getByText(/Read offline in/)).toBeVisible();
   expect(calls.find((call) => call.path === "/cv/profile-update").raw).not.toContain('name="draft_mode"');
   await expect(page.getByRole("button", { name: "Save draft", exact: true })).toHaveCount(0);
@@ -144,11 +165,11 @@ test("confirmed manual profiles retain CV extraction without the draft flag", as
 
 test("CV extraction failures leave the manual profile editable", async ({ page }) => {
   const { errors } = await openProfile(page, { status: "draft", failCv: true });
-  await page.locator(".cv-update-input").setInputFiles(cv);
+  await uploadCv(page);
   await expect(page.getByText("Could not store the CV. Please try again.", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Upload CV", exact: true })).toBeEnabled();
   await expect(page.getByRole("button", { name: "Save draft", exact: true })).toBeEnabled();
-  await page.locator(".cv-update-input").setInputFiles(cv);
+  await uploadCv(page);
   await expect(page.getByText(/Read offline in/)).toBeVisible();
   expect(errors).toEqual([]);
 });

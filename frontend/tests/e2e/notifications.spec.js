@@ -32,8 +32,7 @@ async function candidateWorkspace(page, attempts, { lang = "en" } = {}) {
 }
 
 const bell = (page) => page.getByRole("button", { name: "Notifications", exact: true });
-const panel = (page) => page.getByRole("region", { name: "Assessment notifications" });
-const count = (page) => panel(page).locator(".assessment-notification-count");
+const panel = (page) => page.locator("#candidate-notifications");
 const items = (page) => panel(page).locator(".assessment-notification-item");
 const score = (page) => panel(page).locator(".assessment-notification-score");
 const dot = (page) => page.locator(".tf-dot");
@@ -48,7 +47,7 @@ test("a candidate with no attempt history gets no badge and an empty state", asy
   await expect(dot(page)).toHaveCount(0);
   await openNotifications(page);
   await expect(panel(page).getByText(/No assessment updates yet/)).toBeVisible();
-  await expect(count(page)).toHaveCount(0);
+  await expect(items(page)).toHaveCount(0);
   await expect(score(page)).toHaveCount(0);
   expect(errors).toEqual([]);
 });
@@ -63,7 +62,7 @@ test("unfinished, abandoned and first-review attempts never ring the bell", asyn
   await expect(dot(page)).toHaveCount(0);
   await openNotifications(page);
   await expect(panel(page).getByText(/No assessment updates yet/)).toBeVisible();
-  await expect(count(page)).toHaveCount(0);
+  await expect(items(page)).toHaveCount(0);
   await expect(items(page)).toHaveCount(0);
   expect(errors).toEqual([]);
 });
@@ -84,7 +83,6 @@ test("a published result shows one notification with its real score", async ({ p
   ]);
   await expect(dot(page)).toHaveCount(1);
   await openNotifications(page);
-  await expect(count(page)).toHaveText("1");
   await expect(items(page)).toHaveCount(1);
   await expect(panel(page).getByText("Reassessment", { exact: true })).toBeVisible();
   await expect(panel(page).getByText("Assessment approved", { exact: true })).toBeVisible();
@@ -205,7 +203,6 @@ test("every notification is listed, newest first, with a complete count", async 
     finished: 1763150000 + index * 100,
   })));
   await openNotifications(page);
-  await expect(count(page)).toHaveText("4");
   await expect(items(page)).toHaveCount(4);
   await expect(items(page).first().locator(".assessment-notification-score")).toHaveText("64 / 100");
   await expect(items(page).last().locator(".assessment-notification-score")).toHaveText("61 / 100");
@@ -217,8 +214,8 @@ test("notification copy follows the candidate's language", async ({ page }) => {
     { id: "published", kind: "pre", status: "done", overall: 86, review_decision: "approved", finalized: true, reviewed_at: 1763200000, finished: 1763150000 },
   ], { lang: "bn" });
   await page.getByRole("button", { name: "বিজ্ঞপ্তি", exact: true }).click();
-  await expect(page.getByRole("region", { name: "Assessment notifications" })).toBeVisible();
-  await expect(page.getByRole("heading", { name: "মূল্যায়নের আপডেট" })).toBeVisible();
+  await expect(page.locator("#candidate-notifications")).toBeVisible();
+  await expect(page.locator("#candidate-notifications").getByRole("heading", { name: "বিজ্ঞপ্তি", level: 2 })).toBeVisible();
   await expect(page.getByText("মূল্যায়ন অনুমোদিত", { exact: true })).toBeVisible();
   await expect(page.locator(".assessment-notification-score")).toHaveText("86 / 100");
   expect(errors).toEqual([]);

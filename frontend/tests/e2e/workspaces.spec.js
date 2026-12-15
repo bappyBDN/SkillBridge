@@ -126,9 +126,9 @@ test("candidate search, latest result, notifications and mobile navigation work"
   // Visual artifact only; Chromium can refuse a full-page capture under load.
   await page.screenshot({ path: testInfo.outputPath("candidate-overview.png"), fullPage: true }).catch(() => {});
   await page.getByRole("button", { name: "Notifications", exact: true }).click();
-  const notifications = page.getByRole("region", { name: "Assessment notifications" });
+  const notifications = page.locator("#candidate-notifications");
   await expect(notifications).toBeVisible();
-  await expect(notifications.locator(".assessment-notification-count")).toHaveText("2");
+  await expect(notifications.locator(".assessment-notification-item")).toHaveCount(2);
   await expect(notifications.getByText("Awaiting review")).toHaveCount(0);
   await expect(notifications.getByText("— / 100")).toHaveCount(0);
   await page.getByRole("button", { name: "Close", exact: true }).first().click();
@@ -136,7 +136,9 @@ test("candidate search, latest result, notifications and mobile navigation work"
   await page.getByRole("textbox", { name: "Search pages" }).fill("jobs");
   await page.keyboard.press("Enter");
   await expect(page.getByRole("heading", { name: "Find jobs" })).toBeVisible();
-  await page.getByRole("button", { name: /Apply/, exact: false }).first().click();
+  // Jobs open a details view first; Apply lives there.
+  await page.getByRole("button", { name: "View details", exact: true }).first().click();
+  await page.getByRole("button", { name: "Apply now", exact: true }).click();
   await expect(page.getByText("Application submitted.")).toBeVisible();
   await noOverflow(page);
   expect(errors).toEqual([]);
