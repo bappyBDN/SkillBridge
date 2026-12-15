@@ -2,9 +2,9 @@
 
 ## Exam setup and placement
 
-- **Initial exam** replaces the former job-specific option: 40 approved questions (20 fundamentals, 16 CV-skill questions, 4 project/scenario probes), with a 2,400-second server budget, including for demo accounts. Selection uses the confirmed CV/profile and department, not the prototype job's skill list. `POST /api/assessment/initial-blueprint` is the descriptive URL; `/job-blueprint` remains an alias for older clients.
+- **Initial exam** replaces the former job-specific option: 40 approved questions (20 fundamentals, 16 CV-skill questions, 4 project/scenario probes), with a 2,400-second server budget, including for demo accounts. Selection uses the confirmed CV/profile and department, not the legacy single-role job profile. `POST /api/assessment/initial-blueprint` is the descriptive URL; `/job-blueprint` remains an alias for older clients.
 - **Profile exam** is now the retake flow: 25 fundamentals plus 5 questions per covered confirmed CV skill. Its duration is calculated from its selected questions. Academic/honesty review, cooldown, attempt caps and credit requirements are unchanged. Previously saved exams retain their questions and deadline.
-- Setup has exactly two browser permission steps in camera-free R0: screen sharing and full-screen, each triggered by its own user click. Start remains disabled until both are active on a supported, online desktop browser. No webcam, facial identity check, microphone or live camera monitoring is used in R0. Cancelling permission shows retry instructions; browser permissions cannot be granted automatically by the app.
+- Every exam is proctored (`docs/PROCTORED_EXAM.md`): camera, microphone, entire-screen sharing, full-screen, monitoring consent and a face check (or an acknowledged manual identity review), each requested by its own user click. Start stays disabled until all are active and the on-device face and phone models have loaded on a supported, online desktop browser. Cancelling a permission shows retry instructions; browser permissions cannot be granted automatically by the app.
 - Resume posts the saved attempt ID directly without generating another blueprint. It preserves answers, question position and the original timer; an expired saved attempt finishes rather than starting an adaptive replacement. A completed earlier retake no longer hides setup for a later eligible retake.
 - Missing bank quotas are displayed explicitly. Neither exam silently falls back to the old 10-question adaptive format. The live assessment provides a **Quit assessment** action even if screen sharing has stopped; quitting ends without a score.
 
@@ -39,7 +39,7 @@ After publication, **Explain my study plan with AI** optionally uses the existin
 
 The new tables are additive/idempotent on startup. Existing academic-only approvals require a separate honesty approval before verified publication; previously created passports without a matching dual-approved release no longer verify. Original question/answer records are preserved. Release and learning snapshots are included in account export and removed on account deletion.
 
-The redesigned public passport includes topic scores, question counts, separate academic/honesty scores, dates, revision, signature status, revocable verification link and print/save-PDF controls. It remains explicitly labelled as an R0 prototype, not an accredited qualification.
+The redesigned public passport includes topic scores, question counts, separate academic/honesty scores, dates, revision, signature status, revocable verification link and print/save-PDF controls. It is explicitly labelled in the UI as not an accredited qualification or a hiring decision.
 
 ## Verification
 

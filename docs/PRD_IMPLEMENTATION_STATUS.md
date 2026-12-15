@@ -1,59 +1,59 @@
-# PRD implementation status
+# Production implementation status
 
-## Delivered in feature/prd-postgres-enterprise
-- PostgreSQL 16 is the default Docker Compose database, with a health check and persistent volume.
-- FastAPI database helpers support PostgreSQL through psycopg 3 and retain SQLite fallback for engine tests.
-- Candidate/company role selection at registration; admin is not self-assignable.
-- Company profile, job publishing, candidate applications and opt-in result sharing APIs.
-- Recruiter application list is company-scoped; assessment scores are omitted unless the candidate opted in.
-- Admin-only overview, user list and company-specific assessment request list.
-- Idempotent synthetic demo seed for candidate, recruiter, admin and three explicitly mock jobs.
-- Existing skill-assessment journey remains available to candidates.
+Status of the TalentForge platform on `main` (December 2026). The live service runs on
+Google Cloud Run with Neon PostgreSQL. Earlier branch-by-branch notes are in the git history.
 
-## Delivered in `feature/ocr-creation-for-user-profile`
-- PDF/DOCX CV parsing retains OCR fallback, private file storage and owner-scoped extraction evidence.
-- Groq extraction validates the configured model and falls back to Gemini using the shared canonical profile schema.
-- Candidates can edit a private draft, keep a CV name separate from account identity, and explicitly confirm before profile creation.
-- Provider failures use the deterministic parser only when it finds profile information; unusable extraction returns a clear error.
+## Delivered and running in production
 
-## Next implementation slices
-1. Add Alembic migrations, authorization tests, rate limits, email verification and structured error handling.
-2. Add admin score-review queue, immutable official results and candidate appeals.
-3. Add PII-redaction tests and optional pgvector RAG.
-4. Add payment-provider abstraction and idempotent webhook handling for paid retakes.
-5. Add safe isolated code execution, backups, observability, accessibility and privacy/legal review.
+**Platform**
+- FastAPI + PostgreSQL (psycopg 3 connection pool with health checks and recycling); SQLite only for tests and local runs.
+- Single-container Cloud Run image (`Dockerfile`, `serve.py`) with CSP, HSTS and Permissions-Policy headers; liveness `/api/health` and readiness `/api/ready`.
+- Roles: candidate, company (Owner, Recruiter, Hiring Manager, Viewer) and permission-scoped platform admins; admin accounts are never self-assigned.
+- Sign-in with email/password or Google (server-side ID-token verification); SMTP password reset; session list and revocation. Two-step verification is turned off by product decision.
+- Rate limits on authentication, attempt events, AI and upload endpoints; append-only audit log; tenant-scoped company queries.
+
+**Candidate**
+- CV upload (PDF/DOCX/TXT/MD), OCR for scanned PDFs (English + Bangla), PII redaction, schema-validated AI profile draft with an offline parser fallback, candidate confirmation.
+- Proctored Initial exam and Profile retakes assembled from the approved question bank (GraphRAG-assisted selection), server-owned timers, SQL sandbox.
+- Results after academic **and** honesty review, learning plan from reviewed resources, signed and revocable Skill Passport, appeals.
+- Job marketplace, applications with candidate-controlled result sharing, AI interviews, live interviews, notifications, data export and account deletion.
+
+**Company**
+- Organisation verification, job drafts with review-gated publishing and deadlines, applicant pipeline and stages, evidence-based ranking, notes, team access.
+- Shortlist → AI voice interview (planned from the redacted CV and job; the AI never scores) or built-in live video room (WebRTC).
+- Interview results, video and integrity report only when an admin allows it.
+
+**Admin**
+- Accounts, companies and jobs moderation; question governance and GraphRAG index; assessment and integrity review; interview review, honesty score and sharing; AI usage and budget; audit.
+
+**AI and integrations**
+- Hosted LLM providers with failover (Groq, DeepSeek, Gemini; OpenAI and Grok supported), JSON schema validation, token caps, a spend ledger.
+- Groq Whisper speech-to-text and Gemini TTS for interviews; on-device MediaPipe/face-api vision models for proctoring.
+- Role-scoped agent copilots with a draft approval queue; read-only MCP server (stdio and Streamable HTTP).
+
+**Quality**
+- CI on every push:
+  - backend tests on SQLite and PostgreSQL 16, 78% coverage floor
+  - frontend lint, unit tests and build
+  - Playwright on Chromium, Firefox and WebKit
+  - blocking `pip-audit` for high/critical advisories
+- SQA rounds SB-001..SB-011, IS-01..IS-17 and IS-01..IS-13 fixed with regression tests (`SQA_REMEDIATION.md`).
+
+## Known limitations and next work
+
+| Area | Current state | Next step |
+|---|---|---|
+| Validation | No real-employer pilot, fairness/adverse-impact study or score-validity study | Controlled pilot with measured screening time and reviewer agreement |
+| Content | Seed question bank and demo employers are synthetic and labelled MOCK | Curated production question bank per role |
+| Schema changes | Additive, idempotent migrations at start-up; no Alembic | Alembic migrations |
+| Retrieval | Knowledge graph + keyword search; no dense embeddings | Measure recall, then consider pgvector |
+| Code questions | Graded from stored references with human review; no executable sandbox | Isolated code-execution sandbox |
+| Payments | Invoice records only | Payment provider with idempotent webhooks |
+| Enterprise | No SAML/OIDC SSO, no upload virus scanning | Add both before enterprise customers |
+| Operations | Structured JSON logs and Cloud Error Reporting; backup procedure documented (`OPERATIONS.md`) | Metrics/tracing dashboards and scheduled restore drills |
 
 ## Safety and correctness decisions
 - Integrity events are review signals, not proof of cheating or automatic failure.
 - No inference of honesty, ability, personality or intent from facial expression, voice tone, blinking or demographic traits.
 - Candidate result sharing is opt-in and revocable.
-- Seeded identities, companies and jobs are synthetic and labelled as demo content.
-- Demo credentials are unsuitable for production. Seeding is opt-in, refuses to run with `ENV=production`, and never ships a hardcoded password.
-
-## SQA review remediation (13 Nov 2026)
-Defect-by-defect status for SB-001 … SB-011 is tracked in
-[`SQA_REMEDIATION.md`](./SQA_REMEDIATION.md). Summary: SB-002, SB-003, SB-004,
-SB-006, SB-007, SB-008 and SB-011 are fixed; SB-005 and SB-009 were already
-correct and are now regression-guarded; SB-010 is mitigated with corrected
-advisory wording; SB-001's mechanism is fixed with translation of the landing
-and candidate surfaces remaining in progress.
-
-
-## Company / Recruiter workspace — PRD v2.0 implementation branch
-
-Branch: `feature/company-recruiter-workspace` · Draft PR #2
-
-### Delivered in this slice
-- Responsive company dashboard, job management, applicant pipeline, applicant detail drawer, recruiter notes, analytics, team access and company settings.
-- Organisation verification submission/status, platform verification decision endpoint and audit events.
-- Structured job draft fields, revision snapshots, review-gated publishing, pause/close controls and platform moderation endpoints.
-- Tenant-scoped company memberships with Owner, Recruiter, Hiring Manager and Viewer permissions.
-- Application stage transitions with reason capture and private notes.
-- Phase-two assessment configuration saved as a platform-review request; not delivered to candidates until approval and delivery integration exist.
-
-### Explicit boundaries / remaining PRD work
-- Company verification and job moderation decisions require an authorised Admin workflow; UI shows the review state and blocks public publishing/applicant access until verified.
-- Invitation delivery is manual-token based until a verified email provider is configured.
-- Candidate profile/CV evidence, immutable application snapshots, selected result-version consent, candidate notifications, and assessment execution/score integration are not yet implemented by this slice.
-- Billing, invoices, subscription management, advanced team invitations/expiry, company-domain verification, audit-log viewer, export controls and production-grade security testing remain open.
-- This branch is not a claim that the entire 38-page PRD is production-complete.
+- Seeded identities, companies and jobs are synthetic and labelled as demo content; seeding refuses to run with `ENV=production` and never ships a hardcoded password.

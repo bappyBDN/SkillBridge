@@ -1,11 +1,10 @@
-# SkillBridge Global R0 - OPTIONAL single-container image (frontend + API in one process).
+# TalentForge single-container image (frontend + API in one process).
 #
-# NOT used by the supported deployments:
+# This is the production image on Google Cloud Run (docs/GCP_DEPLOYMENT.md).
+# serve.py serves the built SPA and /api on $PORT and adds the security headers
+# (CSP, HSTS, Permissions-Policy) itself. Alternatives:
 #   - render.yaml builds backend/Dockerfile (API only); the SPA is hosted on Vercel.
 #   - docker-compose*.yml build backend/Dockerfile + frontend/Dockerfile (nginx).
-# Use this image only for a local smoke test or behind a proxy that adds the
-# security headers (CSP, HSTS, Permissions-Policy), e.g. deploy/Caddyfile:
-# serve.py mounts the built SPA without the nginx/Vercel header set.
 #
 #   docker build -t skillbridge .
 #   docker run -e ENV=development -e SECRET_KEY="$(openssl rand -hex 32)" -p 8000:8000 skillbridge

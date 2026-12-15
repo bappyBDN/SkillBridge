@@ -44,4 +44,4 @@ npm audit
 
 ## Deployment smoke test still required
 
-Use real staging accounts to repeat CV upload → admin preview → apply → company preview, then invite → accept → change role → revoke → re-invite. Test the deployed Vercel/Render API origin, PostgreSQL and production settings (`ENV=production`). Browser-local screen sharing, camera/microphone integrations, external AI/model downloads, billing and experimental phase-two delivery are not certified by these UI tests. Existing roadmap/prototype limitations are not removed by this redesign.
+Use real staging accounts to repeat CV upload → admin preview → apply → company preview, then invite → accept → change role → revoke → re-invite. Test the deployed Cloud Run origin, Neon PostgreSQL and production settings (`ENV=production`). Browser-local screen sharing, camera/microphone integrations, external AI/model downloads, billing and experimental phase-two delivery are not certified by these UI tests. Known limitations listed in the README still apply.

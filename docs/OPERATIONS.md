@@ -6,15 +6,22 @@ fail from integrity flags; scores only from `backend/engine.py`).
 
 ## 1. Deployment topology
 
+**Live production (talent-forge-v1):** one Cloud Run service built from the root
+`Dockerfile` (React build + FastAPI in one image, `serve.py` adds the security
+headers) and Neon PostgreSQL. Setup and pool settings: `docs/GCP_DEPLOYMENT.md`.
+The other rows are supported alternatives.
+
 | Piece | Hosted on | Config | Notes |
 |---|---|---|---|
-| React SPA | Vercel (root directory `frontend`) | `frontend/vercel.json`, env `VITE_API_BASE_URL` | Static build. Security headers, SPA rewrite and asset caching come from `vercel.json`. |
-| FastAPI API | Render web service (Docker) | `render.yaml`, `backend/Dockerfile`, `backend/start.sh` | `uvicorn serve:app`. Free plan: one instance, sleeps when idle. |
+| SPA + API (live) | Google Cloud Run (single container) | root `Dockerfile`, `backend/serve.py`, Cloud Run env / Secret Manager | `serve.py` serves the built SPA and `/api` on `$PORT` and adds the CSP/HSTS/Permissions-Policy headers itself (NFR-19). |
+| React SPA (alternative) | Vercel (root directory `frontend`) | `frontend/vercel.json`, env `VITE_API_BASE_URL` | Static build. Security headers, SPA rewrite and asset caching come from `vercel.json`. |
+| FastAPI API (alternative) | Render web service (Docker) | `render.yaml`, `backend/Dockerfile`, `backend/start.sh` | `uvicorn serve:app`. Free plan: one instance, sleeps when idle. |
 | Database | Neon PostgreSQL | `DATABASE_URL` (Render dashboard, `sync: false`) | Source of truth for users, attempts, question bank, CVs/photos (`STORAGE_BACKEND=database`). |
 | Self-host option | Any Docker host | `docker-compose.yml` (Neon or `--profile localdb` Postgres), `docker-compose.sqlite.yml` | nginx (`frontend/nginx.conf`) serves the SPA and proxies `/api` and `/mcp` to the backend on one origin. |
-| Single-container option (not used by render.yaml or compose) | Any Docker host | root `Dockerfile` | Builds the SPA into the API image; `serve.py` serves both on `$PORT` (default 8000). It does not add the nginx/Vercel security headers, so run it only for smoke tests or behind a proxy that adds them (`deploy/Caddyfile`). |
+| Single-container on other hosts | Any Docker host | root `Dockerfile` | The same image as Cloud Run; `serve.py` serves both on `$PORT` (default 8000) with the security headers. |
 
-Request path on the hosted stack: browser -> Vercel (SPA) and browser -> Render
+Request path in production: browser -> Cloud Run -> uvicorn (`serve:app`, same origin for SPA and API) -> Neon.
+On the Vercel + Render alternative: browser -> Vercel (SPA) and browser -> Render
 router -> uvicorn (API, cross-origin, allowed by `CORS_ORIGINS`).
 
 ## 2. Environment variables

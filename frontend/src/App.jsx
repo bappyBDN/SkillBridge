@@ -161,7 +161,7 @@ function LpIcon({ children }) {
       height="1em"
       fill="none"
       stroke="currentColor"
-      strokeWidth="1.7"
+      strokeWidth="1.5"
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
@@ -375,167 +375,126 @@ function Landing({ onAuthed }) {
     <main className="lp">
       <section className="lp-hero" id="top" aria-labelledby="lp-hero-title">
         <div className="lp-hero-copy">
-          <span className="lp-eyebrow">
-            <i /> {H.eyebrow}
-          </span>
+          <p className="lp-eyebrow">{H.eyebrow}</p>
           <h1 id="lp-hero-title">
-            {H.heroA1}
-            <br />
-            {H.heroA2}
-            <br />
-            <em>
-              {H.heroB1}
-              <br />
-              {H.heroB2}
-            </em>
+            <span>{H.heroA}</span>
+            <span className="lp-hero-second">{H.heroB}</span>
           </h1>
           <p className="lp-hero-lead">{H.lead}</p>
           <div className="lp-hero-actions">
             <button
               type="button"
-              className="lp-btn lp-btn-mint"
+              className="lp-btn lp-btn-primary"
               onClick={() => openAuth("register", "candidate")}
             >
               <LpI.upload />
               {H.ctaUpload}
-              <LpI.arrow />
             </button>
             <button
               type="button"
-              className="lp-btn lp-btn-ghost"
+              className="lp-btn lp-btn-secondary"
               onClick={() => openAuth("register", "company")}
             >
               {H.ctaHiring}
               <LpI.arrow />
             </button>
           </div>
-          <div className="lp-hero-trust">
-            <span>
-              <LpI.check /> {H.trustFree}
-            </span>
-            <span>
-              <LpI.check /> {H.trustTests}
-            </span>
-            <span>
-              <LpI.check /> {H.trustLang}
-            </span>
-          </div>
+          <p className="lp-hero-trust">
+            <span>{H.trustFree}</span>
+            <span>{H.trustTests}</span>
+            <span>{H.trustLang}</span>
+          </p>
         </div>
+
         <div className="lp-hero-visual">
-          <span className="lp-visual-note">{H.sample}</span>
-          <div className="lp-score-card">
-            <div className="lp-score-top">
+          <p className="lp-visual-note">{H.sample}</p>
+          <article className="lp-passport" aria-label={H.passportTitle}>
+            <header className="lp-passport-head">
+              <div>
+                <small>{BRAND.name}</small>
+                <strong>{H.passportTitle}</strong>
+              </div>
+              <span className="lp-seal" aria-hidden="true">
+                <svg viewBox="0 0 64 64">
+                  <circle cx="32" cy="32" r="29" />
+                  <circle cx="32" cy="32" r="23" />
+                  <path d="M22 33l7 7 14-15" />
+                </svg>
+              </span>
+            </header>
+            <div className="lp-passport-holder">
               <span className="lp-avatar">SA</span>
-              <div className="lp-score-who">
+              <div>
                 <strong>{H.candidateName}</strong>
                 <small>{H.candidateRole}</small>
               </div>
-              <span className="lp-verified">
-                <LpI.check /> {H.verified}
-              </span>
+              <div className="lp-passport-score">
+                <b>82</b>
+                <small>{H.scoreLabel}</small>
+              </div>
             </div>
-            <div className="lp-score-main">
-              <b>82</b>
-              <span>
-                <small>/ 100</small>
-                <em>{H.scoreLabel}</em>
-              </span>
-            </div>
-            <ul className="lp-bars">
-              <li>
-                <div>
-                  <b>SQL</b>
-                  <span>
-                    88 · <em>{H.verified}</em>
+            <ul className="lp-skill-lines">
+              {[
+                ["SQL", 88],
+                ["Excel", 91],
+                ["Power BI", 74],
+              ].map(([name, value]) => (
+                <li key={name}>
+                  <span>{name}</span>
+                  <span className="lp-line" aria-hidden="true">
+                    <i style={{ width: value + "%" }} />
                   </span>
-                </div>
-                <div className="lp-bar">
-                  <i style={{ width: "88%" }} />
-                </div>
-              </li>
-              <li>
-                <div>
-                  <b>Excel</b>
-                  <span>
-                    91 · <em>{H.verified}</em>
-                  </span>
-                </div>
-                <div className="lp-bar">
-                  <i style={{ width: "91%" }} />
-                </div>
-              </li>
-              <li>
-                <div>
-                  <b>Power BI</b>
-                  <span>
-                    74 · <em>{H.verified}</em>
-                  </span>
-                </div>
-                <div className="lp-bar">
-                  <i style={{ width: "74%" }} />
-                </div>
-              </li>
-              <li className="lp-bar-pending">
-                <div>
-                  <b>Python</b>
-                  <span>{H.fromCv}</span>
-                </div>
-                <div className="lp-bar lp-bar-ghost" />
+                  <b>{value}</b>
+                </li>
+              ))}
+              <li className="lp-claimed">
+                <span>Python</span>
+                <span className="lp-line" aria-hidden="true" />
+                <small>{H.fromCv}</small>
               </li>
             </ul>
-            <div className="lp-score-foot">
-              <span>{H.cvRead}</span>
-              <button
-                type="button"
-                className="lp-score-link"
-                onClick={() => openAuth("register", "candidate")}
-              >
-                {H.takeTest} <LpI.arrow />
-              </button>
-            </div>
-          </div>
+            <footer className="lp-passport-foot">
+              <span>{H.passportIssued}</span>
+              <code>{H.passportId}</code>
+            </footer>
+          </article>
           <div className="lp-shortlist">
-            <span className="lp-shortlist-icon">
-              <LpI.briefcase />
-            </span>
+            <LpI.briefcase />
             <div>
               <strong>{H.shortlisted}</strong>
               <small>{H.meets}</small>
             </div>
           </div>
+          <p className="lp-line-legend">
+            <span><i className="lp-key-solid" />{H.legendSolid}</span>
+            <span><i className="lp-key-dashed" />{H.legendDashed}</span>
+          </p>
         </div>
       </section>
 
       <section className="lp-section lp-why" aria-labelledby="lp-why-title">
-        <p className="lp-kicker">{H.whyKicker}</p>
-        <h2 id="lp-why-title" className="lp-h2">
-          {H.whyA}
-          <br />
-          <em>{H.whyB}</em>
-        </h2>
-        <div className="lp-why-grid">
-          <article className="lp-why-card">
-            <span className="lp-why-icon lp-icon-rose">
-              <LpI.person />
-            </span>
-            <h3>{H.why1T}</h3>
-            <p>{H.why1B}</p>
-          </article>
-          <article className="lp-why-card">
-            <span className="lp-why-icon lp-icon-amber">
-              <LpI.clock />
-            </span>
-            <h3>{H.why2T}</h3>
-            <p>{H.why2B}</p>
-          </article>
-          <article className="lp-why-card lp-why-card-dark">
-            <span className="lp-why-icon">
-              <LpI.shield />
-            </span>
-            <h3>{H.why3T}</h3>
-            <p>{H.why3B}</p>
-          </article>
+        <div className="lp-why-intro">
+          <p className="lp-kicker">{H.whyKicker}</p>
+          <h2 id="lp-why-title" className="lp-h2">
+            {H.whyA}
+            <span className="lp-h2-second">{H.whyB}</span>
+          </h2>
         </div>
+        <ol className="lp-why-list">
+          {[
+            [H.why1T, H.why1B],
+            [H.why2T, H.why2B],
+            [H.why3T, H.why3B],
+          ].map(([title, body], index) => (
+            <li key={title} className={index === 2 ? "lp-why-answer" : ""}>
+              <span className="lp-why-num">{String(index + 1).padStart(2, "0")}</span>
+              <div>
+                <h3>{title}</h3>
+                <p>{body}</p>
+              </div>
+            </li>
+          ))}
+        </ol>
       </section>
 
       <section
@@ -547,9 +506,7 @@ function Landing({ onAuthed }) {
           <div>
             <p className="lp-kicker">{H.howKicker}</p>
             <h2 id="lp-how-title" className="lp-h2">
-              {H.howA}
-              <br />
-              {H.howB}
+              {H.howA} {H.howB}
             </h2>
           </div>
           <div className="lp-tabs" role="tablist" aria-label={H.howKicker}>
@@ -573,21 +530,22 @@ function Landing({ onAuthed }) {
             </button>
           </div>
         </div>
-        <div className="lp-steps" role="tabpanel">
+        <ol className="lp-steps" role="tabpanel">
           {steps.map((step, index) => (
-            <article className="lp-step" key={step.t}>
+            <li className="lp-step" key={step.t}>
+              <span className="lp-step-rule" aria-hidden="true" />
               <span className="lp-step-num">
                 {String(index + 1).padStart(2, "0")}
               </span>
               <h3>{step.t}</h3>
               <p>{step.b}</p>
-            </article>
+            </li>
           ))}
-        </div>
+        </ol>
         <div className="lp-how-cta">
           <button
             type="button"
-            className="lp-btn lp-btn-dark"
+            className="lp-btn lp-btn-primary"
             onClick={() =>
               openAuth("register", journey === "hiring" ? "company" : "candidate")
             }
@@ -596,91 +554,69 @@ function Landing({ onAuthed }) {
             <LpI.arrow />
           </button>
           <span>{H.howNote}</span>
+          <a className="lp-guide-link" href="/doc">
+            {H.guideLink} <LpI.arrow />
+          </a>
         </div>
       </section>
 
       <section className="lp-section lp-score-section" aria-labelledby="lp-score-title">
         <div className="lp-score" id="skill-score">
           <div className="lp-score-copy">
-          <p className="lp-kicker">{H.scoreKicker}</p>
-          <h2 id="lp-score-title" className="lp-h2">
-            {H.scoreA}
-          </h2>
-          <p className="lp-lead">{H.scoreLead}</p>
-          <div className="lp-score-features">
-            <div>
-              <span className="lp-feature-icon">
-                <LpI.listCheck />
-              </span>
-              <div>
-                <b>{H.scoreF1T}</b>
-                <p>{H.scoreF1B}</p>
-              </div>
-            </div>
-            <div>
-              <span className="lp-feature-icon">
-                <LpI.badge />
-              </span>
-              <div>
-                <b>{H.scoreF2T}</b>
-                <p>{H.scoreF2B}</p>
-              </div>
-            </div>
-            <div>
-              <span className="lp-feature-icon">
-                <LpI.lock />
-              </span>
-              <div>
-                <b>{H.scoreF3T}</b>
-                <p>{H.scoreF3B}</p>
-              </div>
-            </div>
-            <div>
-              <span className="lp-feature-icon">
-                <LpI.trend />
-              </span>
-              <div>
-                <b>{H.scoreF4T}</b>
-                <p>{H.scoreF4B}</p>
-              </div>
-            </div>
+            <p className="lp-kicker">{H.scoreKicker}</p>
+            <h2 id="lp-score-title" className="lp-h2">
+              {H.scoreA}
+            </h2>
+            <p className="lp-lead">{H.scoreLead}</p>
+            <dl className="lp-score-features">
+              {[
+                [LpI.listCheck, H.scoreF1T, H.scoreF1B],
+                [LpI.badge, H.scoreF2T, H.scoreF2B],
+                [LpI.lock, H.scoreF3T, H.scoreF3B],
+                [LpI.trend, H.scoreF4T, H.scoreF4B],
+              ].map(([Icon, title, body]) => (
+                <div key={title}>
+                  <dt>
+                    <Icon />
+                    {title}
+                  </dt>
+                  <dd>{body}</dd>
+                </div>
+              ))}
+            </dl>
           </div>
-        </div>
-        <div className="lp-score-panel">
-          <div className="lp-donut">
-            <svg viewBox="0 0 160 160" aria-hidden="true">
-              <circle className="lp-donut-track" cx="80" cy="80" r="62" />
-              <circle
-                className="lp-donut-value"
-                cx="80"
-                cy="80"
-                r="62"
-                strokeDasharray="319.2 389.6"
-              />
-            </svg>
-            <div>
-              <b>82</b>
-              <span>{H.ringLabel}</span>
+          <div className="lp-score-panel">
+            <div className="lp-donut">
+              <svg viewBox="0 0 160 160" aria-hidden="true">
+                <circle className="lp-donut-track" cx="80" cy="80" r="62" />
+                <circle
+                  className="lp-donut-value"
+                  cx="80"
+                  cy="80"
+                  r="62"
+                  strokeDasharray="319.2 389.6"
+                />
+              </svg>
+              <div>
+                <b>82</b>
+                <span>{H.ringLabel}</span>
+              </div>
             </div>
+            <dl className="lp-legend">
+              <div>
+                <dt><i className="lp-key-solid" />{H.legendVerified}</dt>
+                <dd>3</dd>
+              </div>
+              <div>
+                <dt><i className="lp-key-dashed" />{H.legendCv}</dt>
+                <dd>6</dd>
+              </div>
+              <div>
+                <dt><i className="lp-key-next" />{H.legendNext}</dt>
+                <dd>{H.nextSkill}</dd>
+              </div>
+            </dl>
           </div>
-          <div className="lp-legend">
-            <div>
-              <i className="dot-green" />
-              <span>{H.legendVerified}</span>
-              <b>3</b>
-            </div>
-            <div>
-              <i className="dot-hollow" />
-              <span>{H.legendCv}</span>
-              <b>6</b>
-            </div>
-            <div>
-              <i className="dot-amber" />
-              <span>{H.legendNext}</span>
-              <b>{H.nextSkill}</b>
-            </div>
-          </div>
-        </div>
         </div>
       </section>
 
@@ -693,9 +629,7 @@ function Landing({ onAuthed }) {
           <div>
             <p className="lp-kicker">{H.recKicker}</p>
             <h2 id="lp-hire-title" className="lp-h2">
-              {H.recA}
-              <br />
-              <em>{H.recB}</em>
+              {H.recA} <span className="lp-h2-second">{H.recB}</span>
             </h2>
           </div>
           <p className="lp-lead">{H.recLead}</p>
@@ -707,8 +641,8 @@ function Landing({ onAuthed }) {
               <small>{H.roleSub}</small>
             </div>
             <div className="lp-role-chips">
-              <span className="lp-chip lp-chip-mint">{H.chipSql}</span>
-              <span className="lp-chip lp-chip-mint">{H.chipExcel}</span>
+              <span className="lp-chip">{H.chipSql}</span>
+              <span className="lp-chip">{H.chipExcel}</span>
               <span className="lp-chip">{H.chipDhaka}</span>
               <span className="lp-chip lp-chip-live">
                 <i /> {H.chipNow}
@@ -720,112 +654,63 @@ function Landing({ onAuthed }) {
               <thead>
                 <tr>
                   <th>{H.thCandidate}</th>
-                  <th>{H.thScore}</th>
+                  <th className="lp-num">{H.thScore}</th>
                   <th>{H.thVerified}</th>
-                  <th>{H.thMet}</th>
+                  <th className="lp-num">{H.thMet}</th>
                   <th>{H.thStage}</th>
                 </tr>
               </thead>
               <tbody>
-                <tr>
-                  <td data-label={H.thCandidate}>
-                    <span className="lp-row-person">
-                      <span className="lp-row-avatar av-mint">SA</span>
-                      <strong>{H.c1}</strong>
-                    </span>
-                  </td>
-                  <td data-label={H.thScore}>
-                    <span className="lp-score-chip">82</span>
-                  </td>
-                  <td data-label={H.thVerified}>
-                    SQL 88 · Excel 91 · Power BI 74
-                  </td>
-                  <td data-label={H.thMet}>3 / 3</td>
-                  <td data-label={H.thStage}>
-                    <span className="lp-stage lp-stage-short">
-                      {H.stageShortlisted}
-                    </span>
-                  </td>
-                </tr>
-                <tr>
-                  <td data-label={H.thCandidate}>
-                    <span className="lp-row-person">
-                      <span className="lp-row-avatar av-lilac">NJ</span>
-                      <strong>{H.c2}</strong>
-                    </span>
-                  </td>
-                  <td data-label={H.thScore}>
-                    <span className="lp-score-chip">79</span>
-                  </td>
-                  <td data-label={H.thVerified}>
-                    Excel 90 · SQL 76 · Power BI 71
-                  </td>
-                  <td data-label={H.thMet}>3 / 3</td>
-                  <td data-label={H.thStage}>
-                    <span className="lp-stage lp-stage-interview">
-                      {H.stageInterview}
-                    </span>
-                  </td>
-                </tr>
-                <tr>
-                  <td data-label={H.thCandidate}>
-                    <span className="lp-row-person">
-                      <span className="lp-row-avatar av-sand">RH</span>
-                      <strong>{H.c3}</strong>
-                    </span>
-                  </td>
-                  <td data-label={H.thScore}>
-                    <span className="lp-score-chip">75</span>
-                  </td>
-                  <td data-label={H.thVerified}>SQL 81 · Excel 85</td>
-                  <td data-label={H.thMet}>2 / 3</td>
-                  <td data-label={H.thStage}>
-                    <span className="lp-stage">{H.stageNew}</span>
-                  </td>
-                </tr>
-                <tr>
-                  <td data-label={H.thCandidate}>
-                    <span className="lp-row-person">
-                      <span className="lp-row-avatar av-sky">TI</span>
-                      <strong>{H.c4}</strong>
-                    </span>
-                  </td>
-                  <td data-label={H.thScore}>
-                    <span className="lp-score-chip">71</span>
-                  </td>
-                  <td data-label={H.thVerified}>SQL 72 · Power BI 77</td>
-                  <td data-label={H.thMet}>2 / 3</td>
-                  <td data-label={H.thStage}>
-                    <span className="lp-stage">{H.stageNew}</span>
-                  </td>
-                </tr>
+                {[
+                  ["SA", H.c1, 82, "SQL 88 · Excel 91 · Power BI 74", "3 / 3", H.stageShortlisted, "short"],
+                  ["NJ", H.c2, 79, "Excel 90 · SQL 76 · Power BI 71", "3 / 3", H.stageInterview, "interview"],
+                  ["RH", H.c3, 75, "SQL 81 · Excel 85", "2 / 3", H.stageNew, "new"],
+                  ["TI", H.c4, 71, "SQL 72 · Power BI 77", "2 / 3", H.stageNew, "new"],
+                ].map(([initials, name, score, skills, met, stage, kind]) => (
+                  <tr key={initials}>
+                    <td data-label={H.thCandidate}>
+                      <span className="lp-row-person">
+                        <span className="lp-row-avatar">{initials}</span>
+                        <strong>{name}</strong>
+                      </span>
+                    </td>
+                    <td data-label={H.thScore} className="lp-num">
+                      <span className="lp-score-cell">
+                        <b>{score}</b>
+                        <span className="lp-line" aria-hidden="true">
+                          <i style={{ width: score + "%" }} />
+                        </span>
+                      </span>
+                    </td>
+                    <td data-label={H.thVerified}>{skills}</td>
+                    <td data-label={H.thMet} className="lp-num">{met}</td>
+                    <td data-label={H.thStage}>
+                      <span className={"lp-stage lp-stage-" + kind}>
+                        <i />
+                        {stage}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>
           <p className="lp-table-note">{H.sampleData}</p>
         </div>
         <div className="lp-hire-features">
-          <div>
-            <LpI.filter />
-            <div>
-              <b>{H.recF1T}</b>
-              <p>{H.recF1B}</p>
+          {[
+            [LpI.filter, H.recF1T, H.recF1B],
+            [LpI.search, H.recF2T, H.recF2B],
+            [LpI.stages, H.recF3T, H.recF3B],
+          ].map(([Icon, title, body]) => (
+            <div key={title}>
+              <Icon />
+              <div>
+                <b>{title}</b>
+                <p>{body}</p>
+              </div>
             </div>
-          </div>
-          <div>
-            <LpI.search />
-            <div>
-              <b>{H.recF2T}</b>
-              <p>{H.recF2B}</p>
-            </div>
-          </div>
-          <div>
-            <LpI.stages />
-            <div>
-              <b>{H.recF3T}</b>
-              <p>{H.recF3B}</p>
-            </div>
-          </div>
+          ))}
         </div>
         <div className="lp-audience">
           <article className="lp-audience-card">
@@ -840,7 +725,7 @@ function Landing({ onAuthed }) {
             </ul>
             <button
               type="button"
-              className="lp-btn lp-btn-dark"
+              className="lp-btn lp-btn-primary"
               onClick={() => openAuth("register", "candidate")}
             >
               {L.candidateCta} <LpI.arrow />
@@ -858,7 +743,7 @@ function Landing({ onAuthed }) {
             </ul>
             <button
               type="button"
-              className="lp-btn lp-btn-mint"
+              className="lp-btn lp-btn-light"
               onClick={() => openAuth("register", "company")}
             >
               {L.companyCta} <LpI.arrow />
@@ -879,9 +764,7 @@ function Landing({ onAuthed }) {
         <div className="lp-faq-intro">
           <p className="lp-kicker">{H.faqKicker}</p>
           <h2 id="lp-faq-title" className="lp-h2">
-            {H.faqA}
-            <br />
-            {H.faqB}
+            {H.faqA} {H.faqB}
           </h2>
           {SUPPORT_EMAIL ? (
             <p className="lp-faq-support">
@@ -889,6 +772,9 @@ function Landing({ onAuthed }) {
               <a className="lp-support-mail" href={`mailto:${SUPPORT_EMAIL}`}>{SUPPORT_EMAIL}</a>
             </p>
           ) : null}
+          <a className="lp-guide-link" href="/doc">
+            {H.guideLink} <LpI.arrow />
+          </a>
         </div>
         <div className="lp-faq-list">
           {H.faqs.map((item, index) => {
@@ -917,25 +803,26 @@ function Landing({ onAuthed }) {
         <div className="lp-cta">
           <h2 id="lp-cta-title">
             {H.ctaA}
-            <br />
-            <em>{H.ctaB}</em>
+            <span>{H.ctaB}</span>
           </h2>
-          <p>{H.ctaLead}</p>
-          <div className="lp-cta-actions">
-            <button
-              type="button"
-              className="lp-btn lp-btn-mint"
-              onClick={() => openAuth("register", "candidate")}
-            >
-              {H.howCta} <LpI.arrow />
-            </button>
-            <button
-              type="button"
-              className="lp-btn lp-btn-ghost"
-              onClick={() => openAuth("register", "company")}
-            >
-              {H.startHiring}
-            </button>
+          <div>
+            <p>{H.ctaLead}</p>
+            <div className="lp-cta-actions">
+              <button
+                type="button"
+                className="lp-btn lp-btn-light"
+                onClick={() => openAuth("register", "candidate")}
+              >
+                {H.howCta} <LpI.arrow />
+              </button>
+              <button
+                type="button"
+                className="lp-btn lp-btn-outline-light"
+                onClick={() => openAuth("register", "company")}
+              >
+                {H.startHiring}
+              </button>
+            </div>
           </div>
         </div>
       </section>
@@ -953,6 +840,7 @@ function Landing({ onAuthed }) {
               <a href="#how-it-works">{H.footHow}</a>
               <a href="#skill-score">{H.footScore}</a>
               <a href="#for-recruiters">{H.footRec}</a>
+              <a href="/doc">{H.guideLink}</a>
             </div>
             <div>
               <b>{H.footAccount}</b>
@@ -7163,7 +7051,7 @@ function Shell({ lang, setLang }) {
         </nav>
       )}
       <span className="grow" />
-      {!authed && <a className="sb-top-signin" href="/doc">Docs</a>}
+      {!authed && <a className="sb-top-guide" href="/doc">{t("landing").home.guideLink}</a>}
       <div className="seg" role="group" aria-label="Language">
         <button
           className={lang === "en" ? "on" : ""}

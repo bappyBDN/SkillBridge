@@ -78,7 +78,7 @@ body { font-family: var(--ds-font-sans); color: var(--ds-text); background: var(
   box-shadow: none;
 }
 :is(.candidate-shell, .cr-app, .ad-app) :focus-visible { outline: 2px solid var(--ds-focus); outline-offset: 2px; }
-:is(.candidate-sidebar, .cr-sidebar, .ad-sidebar, .welcome-banner, .lp-hero, .sb-top-landing) :focus-visible { outline-color: var(--ds-focus-on-dark); }
+:is(.candidate-sidebar, .cr-sidebar, .ad-sidebar, .welcome-banner) :focus-visible { outline-color: var(--ds-focus-on-dark); }
 /* Inputs that hide their own outline show the ring on their wrapper. */
 :is(.cr-search, .ad-q-search, .tf-search, .ws-command-input):focus-within {
   border-color: var(--ds-brand-500);
@@ -578,13 +578,6 @@ p.err { padding: var(--ds-space-2) var(--ds-space-3); border: 1px solid var(--ds
 .exam3-pg { min-height: var(--ds-control-md); font-size: var(--ds-text-sm); border-radius: var(--ds-radius-md); }
 
 /* ---- 21. Landing: credible, quiet labels; AA text on light sections ---- */
-:is(.lp-kicker, .lp-audience-tag) { font-size: var(--ds-text-sm); font-weight: var(--ds-weight-semibold); letter-spacing: 0; text-transform: none; }
-.lp-h2 em { color: var(--ds-text-muted); }
-:is(.lp-score-who small, .lp-score-main small, .lp-bars span, .lp-shortlist small, .lp-score-features p, .lp-donut span, .lp-role-head small, .lp-table th, .lp-stage, .lp-table-note, .lp-hire-features p, .lp-values p, .lp-faq-support, .lp-faq-item > div p, .lp-footer-brand p, .lp-footer-cols > b, .lp-footer-bottom, .lp-score-main em) { color: var(--ds-text-muted); }
-.lp-table td:not(:first-child)::before { color: var(--ds-text-muted); }
-:is(.lp-bar-pending span, .lp-shortlist-icon, .lp-icon-amber, .lp-stage-short) { color: var(--ds-warning-text); }
-.lp-why-icon { color: var(--ds-danger-text); }
-.lp-table th { text-transform: none; letter-spacing: 0; font-weight: var(--ds-weight-medium); }
 
 /* ---- 22. Auth dialog ---------------------------------------------------- */
 .sb-kicker { color: var(--ds-text-muted); font-size: var(--ds-text-sm); font-weight: var(--ds-weight-medium); letter-spacing: 0; text-transform: none; margin-bottom: var(--ds-space-1); }

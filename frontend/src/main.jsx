@@ -11,6 +11,7 @@ import "./exam-room.css";
 import "./cv-update.css";
 import "./interview.css";
 import "./design-system.css";
+import "./landing.css";
 import "./app-shell.css";
 import "./jobs.css";
 

@@ -9,7 +9,7 @@
 | Date | 18 November 2026 |
 | Owner | SkillBridge engineering |
 | Status | Proposed - not implemented |
-| Related | AGENTS.md, README.md, docs/PROCTORED_EXAM.md, docs/R0_TRACEABILITY.md |
+| Related | AGENTS.md, README.md, docs/PROCTORED_EXAM.md |
 
 ---
 
